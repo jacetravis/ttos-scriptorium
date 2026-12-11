@@ -30,6 +30,7 @@ import {
   quadMeanError,
   restoredGeometryIsStale,
   sanitizeZipName,
+  claimArchivePath,
   sha256Hex,
   sourceId,
   storedRasterSize,
@@ -52,6 +53,7 @@ import {
   geometryFingerprint,
   knownAspect,
   latestCandidate,
+  lineageParent,
   materializeBoundaries,
   normalizeBatch,
   regressionNotes,
@@ -454,6 +456,11 @@ test("duplicate filenames get distinct collision-safe output names", () => {
   const b = outputFilename("Card.PNG", sourceId("abc123abc123abcd", 2), "corrected-master");
   assert.notEqual(a, b);
   assert.equal(sanitizeZipName("../../etc/passwd"), "passwd");
+  assert.equal(sanitizeZipName("CON.png"), "_CON.png");
+  assert.equal(sanitizeZipName("nested/../../secret.txt"), "secret.txt");
+  const used = new Set<string>();
+  assert.equal(claimArchivePath(used, "A.png"), "A.png");
+  assert.equal(claimArchivePath(used, "a.png"), "a-2.png");
   const zip = zipStore([
     { name: "../../etc/passwd", data: new Uint8Array([1, 2, 3]) },
     { name: "manifest.json", data: new TextEncoder().encode("{}") },
@@ -1728,9 +1735,23 @@ test("the open profile does not retarget photographs assigned elsewhere", () => 
   };
   const foreign = { ...home, id: "foreign", profileRevisionId: other.id, resolved: false };
   batch.candidates = [home, foreign];
+  assert.equal(latestCandidate(batch, "a"), null);
+  const same = structuredClone(base);
+  same.id = "same-settings";
+  batch.revisions = [base, same];
+  batch.activeRevisionId = same.id;
   assert.equal(latestCandidate(batch, "a")?.id, "home");
   const migrated = normalizeBatch({ ...emptyBatch(), revisions: [base], assignments: { a: base.id }, sources: [], anchors: {}, evidence: [], candidates: [] });
   assert.equal(migrated.assignments.a, "profile-default");
+  const changed = createRevision("a", base);
+  changed.boundaries[0].sensitivity = 90;
+  batch.revisions = [base, changed];
+  batch.activeRevisionId = changed.id;
+  batch.assignments = {};
+  assert.equal(latestCandidate(batch, "a"), null);
+  const lineage = lineageParent({ ...batch, revisions: [other, base] }, { ...other, id: "unsaved-draft" });
+  assert.equal(lineage.parentId, other.id);
+  assert.notEqual(lineage.parentId, base.id);
 });
 
 

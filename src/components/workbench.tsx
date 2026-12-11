@@ -596,6 +596,16 @@ function FinalizePanel() {
               ))}
             </select>
           </label>
+          <label className="mt-2 block text-sm">
+            Kind
+            <select className="field mt-1" value={layer.mode ?? "independent"} onChange={(event) => patchLayer(layer.id, { mode: event.target.value as "independent" | "partition" | "registered" | "tight" | "master" })}>
+              <option value="independent">Independent mask</option>
+              <option value="partition">Complementary partition</option>
+              <option value="registered">Registered region</option>
+              <option value="tight">Tight isolated region</option>
+              <option value="master">Corrected master</option>
+            </select>
+          </label>
           <label className="mt-2 flex items-center gap-2 text-sm">
             <input type="checkbox" checked={!!layer.tight} onChange={(event) => patchLayer(layer.id, { tight: event.target.checked })} />
             Tight crop, origin recorded

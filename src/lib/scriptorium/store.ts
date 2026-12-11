@@ -22,6 +22,7 @@ import {
   geometryFingerprint,
   knownAspect,
   latestCandidate,
+  lineageParent,
   normalizeBatch,
   normalizeRevision,
   primaryBoundary,
@@ -150,8 +151,9 @@ function cloneRev(rev: CalibrationRevision): CalibrationRevision {
 
 function commit(batch: BatchState, draft: CalibrationRevision): { batch: BatchState; draft: CalibrationRevision } {
   const snapshot = cloneRev(draft);
-  snapshot.version = batch.revisions.length + 1;
-  snapshot.parentId = batch.revisions.at(-1)?.id ?? null;
+  const lineage = lineageParent(batch, draft);
+  snapshot.version = lineage.version;
+  snapshot.parentId = lineage.parentId;
   snapshot.id = `cal_${snapshot.version}_${Math.random().toString(36).slice(2, 7)}`;
   snapshot.createdAt = new Date().toISOString();
   return {
@@ -785,9 +787,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const ordered = measured.slice().sort((a, b) => Math.abs((b.corners![2].x - b.corners![0].x) * (b.corners![2].y - b.corners![0].y)) - Math.abs((a.corners![2].x - a.corners![0].x) * (a.corners![2].y - a.corners![0].y)));
     const outer = ordered[0];
     const inner = ordered[ordered.length - 1];
-    const layers = [
-      { id: "layer-frame", role: "frame", boundaryId: outer.id, subtractBoundaryId: inner.id, tight: false, enabled: true },
-      { id: "layer-interior", role: "interior", boundaryId: inner.id, subtractBoundaryId: null, tight: false, enabled: true },
+    const layers: LayerDef[] = [
+      { id: "layer-frame", role: "frame", boundaryId: outer.id, subtractBoundaryId: inner.id, tight: false, enabled: true, mode: "partition" },
+      { id: "layer-interior", role: "interior", boundaryId: inner.id, subtractBoundaryId: null, tight: false, enabled: true, mode: "partition" },
     ];
     set({
       draft: { ...draft, layers },
@@ -887,14 +889,14 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       role,
       boundaryId: draft.boundaries[0]?.id ?? "",
       subtractBoundaryId: null,
-      tight: false,
+      mode: "independent",
       enabled: true,
     };
     const layers = [...draft.layers, layer];
     set({
       draft: { ...draft, layers },
       batch: { ...get().batch, composition: layers, frozen: null, exports: [] },
-      note: "Layer added. It is not called complementary until the masks cover the outer boundary once each.",
+      note: "Layer added as an independent mask. It is not a complementary partition unless you set that kind.",
     });
   },
   patchLayer: (id, patch) => {
@@ -1235,15 +1237,15 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   },
   undoCalibration: () => {
     const { batch, draft } = get();
-    const parent = draft?.parentId ? batch.revisions.find((item) => item.id === draft.parentId) : undefined;
+    const parent = draft?.parentId ? batch.revisions.find((item) => item.id === draft.parentId && item.profileId === draft.profileId) : undefined;
     if (!parent) {
-      set({ error: "There is no earlier calibration revision." });
+      set({ error: "There is no earlier revision of this profile." });
       return;
     }
     set({
-      draft: structuredClone(parent),
+      draft: { ...structuredClone(parent), layers: batch.composition ?? parent.layers },
       batch: { ...batch, activeRevisionId: parent.id, frozen: null, exports: [], detectionFingerprint: null, geometryFingerprint: null },
-      note: "Restored the previous calibration revision. Uploads remain. Any frozen plan was invalidated.",
+      note: "Restored the previous revision of this profile. Other profiles were not changed.",
     });
     void persist(get());
   },

@@ -53,8 +53,9 @@ export function zipStore(files: Array<{ name: string; data: Uint8Array }>): Uint
   const parts: Uint8Array[] = [];
   const central: Uint8Array[] = [];
   let offset = 0;
+  const used = new Set<string>();
   for (const file of files) {
-    const name = sanitizeZipName(file.name);
+    const name = claimArchivePath(used, file.name);
     const nameBytes = new TextEncoder().encode(name);
     const crc = crc32(file.data);
     const local = concat([
@@ -111,13 +112,45 @@ export function zipStore(files: Array<{ name: string; data: Uint8Array }>): Uint
   return concat([...parts, centralBlob, end]);
 }
 
-/** One optional role directory, then a file name. Parent traversal collapses to the file name. */
+const RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function cleanPathSegment(part: string): string {
+  const clean = part.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").replace(/^\.+$/, "") || "file";
+  return (RESERVED_NAME.test(clean) ? `_${clean}` : clean).slice(0, 80);
+}
+
+/** One optional role directory, then a file name. Traversal, reserved names, and empty segments are removed. */
 export function sanitizeZipName(name: string): string {
   const raw = name.split(/[/\\]/).filter(Boolean);
-  const dangerous = raw.some((part) => part === ".." || part === "." || part.startsWith("\\"));
-  const kept = dangerous || raw.length < 2 ? raw.slice(-1) : raw.slice(-2);
-  const clean = kept.map((part) => part.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || "file");
+  const traversed = raw.some((part) => part === "." || part === "..");
+  const safe = raw.filter((part) => part !== "." && part !== "..");
+  const kept = traversed || safe.length < 2 ? safe.slice(-1) : safe.slice(-2);
+  const clean = (kept.length ? kept : ["file"]).map(cleanPathSegment);
   return clean.join("/").slice(0, 160);
+}
+
+/** Case-insensitive unique path. Sanitizes first. */
+export function claimArchivePath(used: Set<string>, name: string): string {
+  const safe = sanitizeZipName(name);
+  const key = (value: string) => value.toLowerCase();
+  if (!used.has(key(safe))) {
+    used.add(key(safe));
+    return safe;
+  }
+  const slash = safe.lastIndexOf("/");
+  const dir = slash >= 0 ? safe.slice(0, slash + 1) : "";
+  const file = slash >= 0 ? safe.slice(slash + 1) : safe;
+  const dot = file.lastIndexOf(".");
+  const stem = dot > 0 ? file.slice(0, dot) : file;
+  const ext = dot > 0 ? file.slice(dot) : "";
+  let index = 2;
+  let next = `${dir}${stem}-${index}${ext}`;
+  while (used.has(key(next))) {
+    index += 1;
+    next = `${dir}${stem}-${index}${ext}`;
+  }
+  used.add(key(next));
+  return next;
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array {

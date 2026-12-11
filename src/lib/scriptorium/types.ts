@@ -79,15 +79,19 @@ export type BoundaryDef = {
   overlayColor: string;
 };
 
+export type CompositionMode = "independent" | "partition" | "registered" | "tight" | "master";
+
 export type LayerDef = {
   id: string;
   role: string;
   /** Boundary included in this mask, measured per photograph. */
   boundaryId: string;
-  /** When set, this layer is that boundary minus this one. Both are this photograph's corners. */
+  /** Optional hole. A hole does not by itself make the layer a complementary partition. */
   subtractBoundaryId?: string | null;
   /** False keeps the shared canvas. True is a tight copy with the origin recorded, not a new resample. */
   tight?: boolean;
+  /** Independent masks may overlap. Only "partition" is checked for exclusive ownership. */
+  mode?: CompositionMode;
   enabled: boolean;
 };
 
@@ -237,7 +241,7 @@ export type FrozenSource = {
   warnings: string[];
   uncertain: boolean;
   /** Canvas-space masks from this source's own corners. Empty keeps a single file. */
-  layers?: Array<{ role: string; polygon: Point[]; subtract?: Point[] | null; tight?: boolean }>;
+  layers?: Array<{ role: string; polygon: Point[]; subtract?: Point[] | null; tight?: boolean; mode?: CompositionMode }>;
 };
 
 export type FrozenPlan = {

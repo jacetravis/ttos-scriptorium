@@ -147,7 +147,37 @@ export function emptyBatch(): BatchState {
 }
 
 export function activeRevision(batch: BatchState): CalibrationRevision | null {
-  return batch.revisions.find((r) => r.id === batch.activeRevisionId) ?? null;
+  return batch.revisions.find((revision) => revision.id === batch.activeRevisionId) ?? null;
+}
+
+export function lineageParent(batch: BatchState, draft: CalibrationRevision): { parentId: string | null; version: number } {
+  const editing = batch.revisions.find((revision) => revision.id === draft.id && revision.profileId === draft.profileId);
+  if (editing) return { parentId: editing.id, version: editing.version + 1 };
+  const family = batch.revisions.filter((revision) => revision.profileId === draft.profileId);
+  const previous = family.at(-1);
+  return { parentId: previous?.id ?? null, version: (previous?.version ?? 0) + 1 };
+}
+
+/** Settings that make an older observation still usable. A different profile never matches. */
+export function revisionDependency(revision: CalibrationRevision): string {
+  return JSON.stringify({
+    profileId: revision.profileId,
+    expectation: revision.expectation,
+    aspect: revision.aspect,
+    turns: revision.orientationTurns,
+    tolerance: revision.angularToleranceDeg,
+    boundaries: revision.boundaries.map((boundary) => ({
+      id: boundary.id,
+      sensitivity: boundary.sensitivity,
+      colorTolerance: boundary.colorTolerance,
+      searchRadius: boundary.searchRadius,
+      enabled: boundary.enabled,
+      policy: boundary.policy,
+      corners: boundary.corners,
+      offsetGlobal: boundary.offsetGlobal,
+      offsetPerEdge: boundary.offsetPerEdge,
+    })),
+  });
 }
 
 export function latestProfileRevisions(batch: BatchState): CalibrationRevision[] {
@@ -228,7 +258,10 @@ export function normalizeRevision(rev: CalibrationRevision): CalibrationRevision
     expectation,
     orientationTurns: rev.orientationTurns ?? 0,
     angularToleranceDeg: rev.angularToleranceDeg ?? 5,
-    layers: rev.layers ?? [],
+    layers: (rev.layers ?? []).map((layer) => ({
+      ...layer,
+      mode: layer.mode ?? (layer.tight ? "tight" : "independent"),
+    })),
     profileId: rev.profileId || (rev.profileName && rev.profileName !== "Default" ? `profile-${rev.profileName}` : "profile-default"),
     profileName: rev.profileName || "Default",
   };
@@ -1210,19 +1243,22 @@ export function remeasureBatch(batch: BatchState, rasters: Map<string, Raster>):
 
 export function latestCandidate(batch: BatchState, sourceId: string, boundaryId?: string): Candidate | null {
   const revision = revisionForSource(batch, sourceId);
-  const family = new Set(
-    batch.revisions.filter((item) => revision && item.profileId === revision.profileId).map((item) => item.id),
+  if (!revision) return null;
+  const family = batch.revisions.filter((item) => item.profileId === revision.profileId);
+  const usableIds = new Set(
+    family.filter((item) => item.id === revision.id || revisionDependency(item) === revisionDependency(revision)).map((item) => item.id),
   );
   const list = batch.candidates.filter(
-    (candidate) => candidate.sourceId === sourceId && (!boundaryId || candidate.boundaryId === boundaryId) && (!family.size || family.has(candidate.profileRevisionId)),
+    (candidate) => candidate.sourceId === sourceId && (!boundaryId || candidate.boundaryId === boundaryId) && usableIds.has(candidate.profileRevisionId),
   );
   if (!list.length) return null;
-  const current = revision ? list.filter((candidate) => candidate.profileRevisionId === revision.id) : [];
+  const current = list.filter((candidate) => candidate.profileRevisionId === revision.id);
   const pool = current.length ? current : list;
   if (boundaryId) return pool[pool.length - 1];
-  const cropId = revision ? cropBoundary(revision).id : null;
-  const preferred = cropId ? pool.filter((candidate) => candidate.boundaryId === cropId) : [];
-  return (preferred.length ? preferred : pool)[ (preferred.length ? preferred : pool).length - 1 ];
+  const cropId = cropBoundary(revision).id;
+  const preferred = pool.filter((candidate) => candidate.boundaryId === cropId);
+  const chosen = preferred.length ? preferred : pool;
+  return chosen[chosen.length - 1];
 }
 
 export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort"): { ok: true; batch: BatchState } | { ok: false; reason: string } {

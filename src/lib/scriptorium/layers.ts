@@ -121,9 +121,9 @@ export function sourceLayerPolygons(input: {
   observations: Array<{ boundaryId: string; corners: Quad | null }>;
   homography: number[] | null;
   canvas: { x0: number; y0: number } | null;
-}): { masks: Array<{ role: string; polygon: Point[]; subtract: Point[] | null; tight: boolean }>; missing: string[] } {
+}): { masks: Array<{ role: string; polygon: Point[]; subtract: Point[] | null; tight: boolean; mode: LayerDef["mode"] }>; missing: string[] } {
   const missing: string[] = [];
-  const masks: Array<{ role: string; polygon: Point[]; subtract: Point[] | null; tight: boolean }> = [];
+  const masks: Array<{ role: string; polygon: Point[]; subtract: Point[] | null; tight: boolean; mode: LayerDef["mode"] }> = [];
   const homography = input.homography;
   const canvas = input.canvas;
   for (const layer of input.layers) {
@@ -146,7 +146,13 @@ export function sourceLayerPolygons(input: {
       }
       subtract = mapQuad(hole, homography, canvas);
     }
-    masks.push({ role: layer.role, polygon: mapQuad(include, homography, canvas), subtract, tight: !!layer.tight });
+    masks.push({
+      role: layer.role,
+      polygon: mapQuad(include, homography, canvas),
+      subtract,
+      tight: !!layer.tight,
+      mode: layer.mode ?? (layer.tight ? "tight" : "independent"),
+    });
   }
   return { masks, missing };
 }

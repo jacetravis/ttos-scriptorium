@@ -105,19 +105,25 @@ export async function executeFrozenPlan(
         raster: placed.raster,
       });
     }
-    const claimed = (item.layers ?? []).some((layer) => layer.subtract && layer.subtract.length >= 3);
-    const registered = outputs.filter(
-      (output) => output.sourceId === item.sourceId && output.role !== "corrected-master" && (output.originX ?? 0) === 0 && (output.originY ?? 0) === 0,
-    );
-    if (claimed && registered.length >= 2) {
-      const verdict = exactPartition(
-        raster,
-        registered.map((output) => output.raster),
+    const partition = (item.layers ?? []).filter((layer) => layer.mode === "partition");
+    if (partition.length >= 2) {
+      const registered = outputs.filter(
+        (output) =>
+          output.sourceId === item.sourceId &&
+          partition.some((layer) => layer.role === output.role) &&
+          (output.originX ?? 0) === 0 &&
+          (output.originY ?? 0) === 0,
       );
-      if (!verdict.exact) {
-        throw new Error(
-          `${original.filename} was marked as a complementary partition, but ${verdict.overlap} pixels overlap, ${verdict.missing} are missing, and ${verdict.outside} sit outside the master. The archive was not released.`,
+      if (registered.length >= 2) {
+        const verdict = exactPartition(
+          raster,
+          registered.map((output) => output.raster),
         );
+        if (!verdict.exact) {
+          throw new Error(
+            `${original.filename} is a complementary partition, but ${verdict.overlap} pixels overlap, ${verdict.missing} are missing, and ${verdict.outside} sit outside the master. The archive was not released. An independent mask is not checked this way.`,
+          );
+        }
       }
     }
   }
