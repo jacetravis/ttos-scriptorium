@@ -32,6 +32,7 @@ import type {
   EvidenceScore,
   FrozenPlan,
   GateResult,
+  LayerDef,
   Provenance,
   Quad,
   Raster,
@@ -101,6 +102,7 @@ export function createRevision(sourceReferenceId: string | null, parent: Calibra
     orientationTurns: 0,
     angularToleranceDeg: 5,
     layers: parent?.layers?.map((layer) => ({ ...layer })) ?? [],
+    profileId: parent?.profileId ?? "profile-default",
     profileName: parent?.profileName ?? "Default",
     createdAt: new Date().toISOString(),
   };
@@ -126,6 +128,8 @@ export function emptyBatch(): BatchState {
     exports: [],
     exclusions: [],
     assignments: {},
+    pins: {},
+    composition: null,
     boundaryReport: null,
     instrumentation: {
       analysisPasses: 0,
@@ -144,6 +148,31 @@ export function emptyBatch(): BatchState {
 
 export function activeRevision(batch: BatchState): CalibrationRevision | null {
   return batch.revisions.find((r) => r.id === batch.activeRevisionId) ?? null;
+}
+
+export function latestProfileRevisions(batch: BatchState): CalibrationRevision[] {
+  const seen = new Map<string, CalibrationRevision>();
+  for (const revision of batch.revisions) seen.set(revision.profileId || "profile-default", revision);
+  return [...seen.values()];
+}
+
+/** The revision that actually applies to this photograph. The open profile is not a substitute. */
+export function revisionForSource(batch: BatchState, sourceId: string): CalibrationRevision | null {
+  const pin = batch.pins?.[sourceId];
+  if (pin) {
+    const pinned = batch.revisions.find((revision) => revision.id === pin);
+    if (pinned) return pinned;
+  }
+  const assigned = batch.assignments?.[sourceId];
+  const profileId = assigned || "profile-default";
+  const chain = batch.revisions.filter((revision) => (revision.profileId || "profile-default") === profileId);
+  if (chain.length) return chain[chain.length - 1];
+  return activeRevision(batch);
+}
+
+export function outputLayers(batch: BatchState, revision: CalibrationRevision): LayerDef[] {
+  if (batch.composition && batch.composition.length) return batch.composition;
+  return revision.layers ?? [];
 }
 
 export function primaryBoundary(rev: CalibrationRevision): BoundaryDef {
@@ -200,17 +229,27 @@ export function normalizeRevision(rev: CalibrationRevision): CalibrationRevision
     orientationTurns: rev.orientationTurns ?? 0,
     angularToleranceDeg: rev.angularToleranceDeg ?? 5,
     layers: rev.layers ?? [],
+    profileId: rev.profileId || (rev.profileName && rev.profileName !== "Default" ? `profile-${rev.profileName}` : "profile-default"),
     profileName: rev.profileName || "Default",
   };
 }
 
 export function normalizeBatch(batch: BatchState): BatchState {
   const blank = emptyBatch();
+  const revisions = (batch.revisions ?? []).map(normalizeRevision);
+  const assignments = { ...(batch.assignments ?? {}) };
+  for (const [sourceId, token] of Object.entries(assignments)) {
+    if (revisions.some((revision) => revision.profileId === token)) continue;
+    const revision = revisions.find((item) => item.id === token);
+    if (revision) assignments[sourceId] = revision.profileId;
+  }
   return {
     ...blank,
     ...batch,
-    revisions: (batch.revisions ?? []).map(normalizeRevision),
-    assignments: batch.assignments ?? {},
+    revisions,
+    assignments,
+    pins: batch.pins ?? {},
+    composition: batch.composition ?? null,
     boundaryReport: batch.boundaryReport ?? null,
     instrumentation: { ...blank.instrumentation, ...(batch.instrumentation ?? {}) },
   };
@@ -236,19 +275,26 @@ export function detectionFingerprint(rev: CalibrationRevision, sources?: Array<{
 }
 
 export function batchDetectionFingerprint(batch: BatchState): string {
-  const rev = activeRevision(batch);
-  if (!rev) return "";
+  const latest = latestProfileRevisions(batch);
+  if (!latest.length) return "";
   return JSON.stringify({
-    base: JSON.parse(detectionFingerprint(rev, batch.sources)) as unknown,
     assignments: batch.assignments ?? {},
-    profiles: batch.revisions.map((item) => ({
-      id: item.id,
+    pins: batch.pins ?? {},
+    profiles: latest.map((item) => ({
+      profileId: item.profileId,
+      revision: item.id,
       name: item.profileName || "Default",
-      expectation: item.expectation,
-      sensitivity: item.boundaries[0]?.sensitivity ?? 0,
-      tolerance: item.angularToleranceDeg ?? 5,
+      base: JSON.parse(detectionFingerprint(item, batch.sources)) as unknown,
     })),
   });
+}
+
+export function batchGeometryFingerprint(batch: BatchState): string {
+  const latest = latestProfileRevisions(batch);
+  const active = activeRevision(batch) ?? latest[0];
+  if (!active) return "";
+  if (latest.length <= 1) return geometryFingerprint(active, batch.anchors);
+  return JSON.stringify(latest.map((revision) => [revision.profileId, geometryFingerprint(revision, batch.anchors)]));
 }
 
 export function geometryFingerprint(rev: CalibrationRevision, anchors: Record<string, Anchor>): string {
@@ -814,10 +860,18 @@ export async function analyzeBatch(
   const guides = new Map<string, { scales?: number[]; insets?: MarginFractions[] }>();
   let cohortNote = "";
   const previousInner = new Map<string, Quad | null>();
-  const profileFor = (sourceId: string) => batch.revisions.find((item) => item.id === batch.assignments?.[sourceId]) ?? revision;
-  const analyzedIds = new Set(batch.sources.filter((source) => !batch.exclusions.includes(source.id)).map((source) => profileFor(source.id).id));
-  const priorSame = batch.candidates.filter((candidate) => analyzedIds.has(candidate.profileRevisionId));
-  let candidates = batch.candidates.filter((candidate) => !analyzedIds.has(candidate.profileRevisionId));
+  const profileFor = (sourceId: string) => revisionForSource(batch, sourceId) ?? revision;
+  const analyzedProfiles = new Set(
+    batch.sources.filter((source) => !batch.exclusions.includes(source.id)).map((source) => profileFor(source.id).profileId),
+  );
+  const priorSame = batch.candidates.filter((candidate) => {
+    const owner = batch.revisions.find((item) => item.id === candidate.profileRevisionId);
+    return owner ? analyzedProfiles.has(owner.profileId) : analyzedProfiles.has(revision.profileId);
+  });
+  let candidates = batch.candidates.filter((candidate) => {
+    const owner = batch.revisions.find((item) => item.id === candidate.profileRevisionId);
+    return owner ? !analyzedProfiles.has(owner.profileId) : false;
+  });
 
   for (let pass = 1; pass <= requested; pass++) {
     const passCandidates: Candidate[] = [];
@@ -1031,7 +1085,10 @@ export async function analyzeBatch(
 
   const regressions = regressionNotes(
     priorSame,
-    candidates.filter((candidate) => analyzedIds.has(candidate.profileRevisionId)),
+    candidates.filter((candidate) => {
+      const owner = batch.revisions.find((item) => item.id === candidate.profileRevisionId);
+      return owner ? analyzedProfiles.has(owner.profileId) : false;
+    }),
     working.boundaries.map((boundary) => boundary.id),
   );
   const next: BatchState = {
@@ -1045,7 +1102,7 @@ export async function analyzeBatch(
     stopReport,
     phase: "review",
     detectionFingerprint: "",
-    geometryFingerprint: geometryFingerprint(working, batch.anchors),
+    geometryFingerprint: "",
     boundaryReport: [report, cohortNote, regressions.length ? `Regressions: ${regressions.join(" ")}` : ""].filter(Boolean).join(" "),
     frozen: null,
     exports: [],
@@ -1055,6 +1112,7 @@ export async function analyzeBatch(
     },
   };
   next.detectionFingerprint = batchDetectionFingerprint(next);
+  next.geometryFingerprint = batchGeometryFingerprint(next);
   return { batch: next, passesRun, stopReport, revision: working };
 }
 
@@ -1092,13 +1150,13 @@ export function exceptionGroups(batch: BatchState): Array<{ gate: string; source
 
 /** Recompute mapping, coverage, and scores from current corners without a new detection. */
 export function remeasureBatch(batch: BatchState, rasters: Map<string, Raster>): BatchState {
-  const revision = activeRevision(batch);
-  if (!revision) return batch;
+  if (!batch.revisions.length) return batch;
   const candidates: Candidate[] = [];
   const added: Evidence[] = [];
   for (const source of batch.sources) {
     const raster = rasters.get(source.id);
-    if (!raster) continue;
+    const revision = revisionForSource(batch, source.id);
+    if (!raster || !revision) continue;
     const primaryId = primaryBoundary(revision).id;
     for (const boundary of revision.boundaries) {
       const anchor = anchorFor(batch.anchors, source.id, boundary.id, primaryId);
@@ -1142,7 +1200,7 @@ export function remeasureBatch(batch: BatchState, rasters: Map<string, Raster>):
     ...batch,
     candidates,
     evidence: batch.evidence.concat(added),
-    geometryFingerprint: geometryFingerprint(revision, batch.anchors),
+    geometryFingerprint: batchGeometryFingerprint(batch),
     frozen: null,
     exports: [],
     phase: batch.phase === "import" ? "calibrate" : "review",
@@ -1151,14 +1209,20 @@ export function remeasureBatch(batch: BatchState, rasters: Map<string, Raster>):
 }
 
 export function latestCandidate(batch: BatchState, sourceId: string, boundaryId?: string): Candidate | null {
-  const list = batch.candidates.filter((candidate) => candidate.sourceId === sourceId && (!boundaryId || candidate.boundaryId === boundaryId));
+  const revision = revisionForSource(batch, sourceId);
+  const family = new Set(
+    batch.revisions.filter((item) => revision && item.profileId === revision.profileId).map((item) => item.id),
+  );
+  const list = batch.candidates.filter(
+    (candidate) => candidate.sourceId === sourceId && (!boundaryId || candidate.boundaryId === boundaryId) && (!family.size || family.has(candidate.profileRevisionId)),
+  );
   if (!list.length) return null;
-  if (boundaryId) return list[list.length - 1];
-  const revision = activeRevision(batch);
+  const current = revision ? list.filter((candidate) => candidate.profileRevisionId === revision.id) : [];
+  const pool = current.length ? current : list;
+  if (boundaryId) return pool[pool.length - 1];
   const cropId = revision ? cropBoundary(revision).id : null;
-  const preferred = cropId ? list.filter((candidate) => candidate.boundaryId === cropId) : [];
-  const pool = preferred.length ? preferred : list;
-  return pool[pool.length - 1];
+  const preferred = cropId ? pool.filter((candidate) => candidate.boundaryId === cropId) : [];
+  return (preferred.length ? preferred : pool)[ (preferred.length ? preferred : pool).length - 1 ];
 }
 
 export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort"): { ok: true; batch: BatchState } | { ok: false; reason: string } {
@@ -1167,7 +1231,7 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
   if (batch.detectionFingerprint !== batchDetectionFingerprint(batch)) {
     return { ok: false, reason: "Detection settings changed after the last analysis. Run analysis again before freezing." };
   }
-  if (batch.geometryFingerprint !== geometryFingerprint(revision, batch.anchors)) {
+  if (batch.geometryFingerprint !== batchGeometryFingerprint(batch)) {
     return { ok: false, reason: "Corners, ratio, or offsets changed after the last measurement. Re-measure before freezing." };
   }
   const included = batch.sources.filter((s) => !batch.exclusions.includes(s.id));
@@ -1175,7 +1239,9 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
   const waived: string[] = [];
   const frozenSources: FrozenPlan["sources"] = [];
   for (const source of included) {
-    const output = cropBoundary(revision);
+    const sourceRevision = revisionForSource(batch, source.id) ?? revision;
+    const output = cropBoundary(sourceRevision);
+    const layers = outputLayers(batch, sourceRevision);
     const candidate = latestCandidate(batch, source.id, output.id);
     if (!candidate) return { ok: false, reason: `${source.filename} has no analysis record for ${output.label}. Run analysis again.` };
     const mandatory = candidate.gates.filter((g) => g.level === "mandatory" && !g.pass);
@@ -1198,9 +1264,9 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
     if (candidate.aspectProvenance === "unset") {
       return { ok: false, reason: `${source.filename} has no aspect ratio.` };
     }
-    for (const boundary of revision.boundaries) {
+    for (const boundary of sourceRevision.boundaries) {
       if (!boundary.enabled || boundary.id === output.id) continue;
-      const layered = (revision.layers ?? []).some((layer) => layer.enabled && (layer.boundaryId === boundary.id || layer.subtractBoundaryId === boundary.id));
+      const layered = layers.some((layer) => layer.enabled && (layer.boundaryId === boundary.id || layer.subtractBoundaryId === boundary.id));
       const needed = boundary.policy === "required" || boundary.roles.includes("output-critical") || layered;
       if (!needed) continue;
       const other = latestCandidate(batch, source.id, boundary.id);
@@ -1220,11 +1286,11 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
     }
     const homography = candidate.homography;
     const canvas = candidate.canvas;
-    const observations = revision.boundaries.map((boundary) => ({
+    const observations = sourceRevision.boundaries.map((boundary) => ({
       boundaryId: boundary.id,
       corners: latestCandidate(batch, source.id, boundary.id)?.corners ?? null,
     }));
-    const builtLayers = sourceLayerPolygons({ layers: revision.layers ?? [], observations, homography, canvas });
+    const builtLayers = sourceLayerPolygons({ layers, observations, homography, canvas });
     const layerWarnings = builtLayers.missing;
     if (decision === "strict" && layerWarnings.length) return { ok: false, reason: layerWarnings.join(" ") };
     frozenSources.push({

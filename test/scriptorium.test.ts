@@ -11,7 +11,7 @@ import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src
 import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
 import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
-import { carveLayers, carveMask, complementaryCoverage, compositeOver, compositePartition, rgbaEqual, sourceLayerPolygons, tightCrop } from "../src/lib/scriptorium/layers.ts";
+import { carveLayers, carveMask, complementaryCoverage, compositeOver, compositePartition, exactPartition, rgbaEqual, sourceLayerPolygons, tightCrop } from "../src/lib/scriptorium/layers.ts";
 import {
   applyH,
   canonicalizeQuad,
@@ -53,8 +53,10 @@ import {
   knownAspect,
   latestCandidate,
   materializeBoundaries,
+  normalizeBatch,
   regressionNotes,
   remeasureBatch,
+  revisionForSource,
   tryFreeze,
 } from "../src/lib/scriptorium/plan.ts";
 import { resetTelemetry, telemetry } from "../src/lib/scriptorium/resample.ts";
@@ -1600,13 +1602,17 @@ test("unresolved photographs group by the first failing gate", () => {
     importOrder: 1,
   });
   batch.sources.push({ ...batch.sources[0], id: "s2", filename: "two.png", importOrder: 2 });
+  const rev = createRevision(null, null);
+  rev.boundaries[0].id = "b1";
+  batch.revisions = [rev];
+  batch.activeRevisionId = rev.id;
   const gate = (id: string, pass: boolean) => ({ id, level: "review" as const, pass, detail: id });
   const candidate = (sourceId: string, resolved: boolean) =>
     ({
       id: sourceId,
       sourceId,
       boundaryId: "b1",
-      profileRevisionId: "cal",
+      profileRevisionId: rev.id,
       pass: 1,
       corners: null,
       userAdjusted: false,
@@ -1624,10 +1630,6 @@ test("unresolved photographs group by the first failing gate", () => {
       warnings: [],
     });
   batch.candidates = [candidate("s1", false), candidate("s2", false)];
-  const rev = createRevision(null, null);
-  rev.boundaries[0].id = "b1";
-  batch.revisions = [rev];
-  batch.activeRevisionId = rev.id;
   const groups = exceptionGroups(batch);
   assert.equal(groups.length, 1);
   assert.equal(groups[0].gate, "edge-support");
@@ -1669,6 +1671,68 @@ test("the production PNG path keeps straight alpha exactly", async () => {
   const back = await decodeStraightPng(await encodeStraightPng(raster));
   assert.equal(rgbaEqual(raster, back), true);
 });
+
+test("the open profile does not retarget photographs assigned elsewhere", () => {
+  const batch = emptyBatch();
+  const base = createRevision("a", null);
+  const other = createRevision("b", null);
+  other.profileId = "profile-other";
+  other.profileName = "Other";
+  other.expectation = { mode: "exact", count: 2 };
+  const source = {
+    id: "a",
+    filename: "a.png",
+    sha256: "a".repeat(64),
+    byteLength: 1,
+    width: 8,
+    height: 8,
+    exifOrientation: 1,
+    orientationMapping: "exif-1",
+    viewTurns: 0 as const,
+    orientationPipeline: "scriptorium-orient-2",
+    importOrder: 1,
+  };
+  batch.sources = [source, { ...source, id: "b", filename: "b.png", importOrder: 2 }];
+  batch.revisions = [base, other];
+  batch.activeRevisionId = other.id;
+  batch.assignments = { b: "profile-other" };
+  assert.equal(revisionForSource(batch, "a")?.profileId, "profile-default");
+  assert.equal(revisionForSource(batch, "a")?.expectation.count, 1);
+  assert.equal(revisionForSource(batch, "b")?.expectation.count, 2);
+  const refined = createRevision("a", base);
+  refined.expectation = { mode: "exact", count: 3 };
+  batch.revisions = [base, other, refined];
+  batch.activeRevisionId = other.id;
+  assert.equal(revisionForSource(batch, "a")?.id, refined.id);
+  assert.equal(revisionForSource(batch, "b")?.id, other.id);
+  const home = {
+    id: "home",
+    sourceId: "a",
+    boundaryId: base.boundaries[0].id,
+    profileRevisionId: base.id,
+    pass: 1,
+    corners: null,
+    userAdjusted: false,
+    homography: null,
+    inverseHomography: null,
+    aspectProvenance: "known" as const,
+    referenceSize: null,
+    canvas: null,
+    coverage: null,
+    contour: null,
+    cornerRadiusPx: null,
+    score: { version: "scriptorium-evidence-1" as const, components: { edgeSupport: null, sampleSeparation: null, residual: null, coverage: null, consistency: null }, aggregate: null, note: "" },
+    gates: [],
+    resolved: true,
+    warnings: [],
+  };
+  const foreign = { ...home, id: "foreign", profileRevisionId: other.id, resolved: false };
+  batch.candidates = [home, foreign];
+  assert.equal(latestCandidate(batch, "a")?.id, "home");
+  const migrated = normalizeBatch({ ...emptyBatch(), revisions: [base], assignments: { a: base.id }, sources: [], anchors: {}, evidence: [], candidates: [] });
+  assert.equal(migrated.assignments.a, "profile-default");
+});
+
 
 
 

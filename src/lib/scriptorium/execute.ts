@@ -1,5 +1,5 @@
 import { outputFilename, sha256Hex } from "./io.ts";
-import { carveMask, tightCrop } from "./layers.ts";
+import { carveMask, exactPartition, tightCrop } from "./layers.ts";
 import { quadIssues } from "./geometry.ts";
 import { resampleMaster, telemetry } from "./resample.ts";
 import type { BatchState, ExportResult, FrozenPlan, Raster } from "./types.ts";
@@ -17,6 +17,21 @@ export async function executeFrozenPlan(
 ): Promise<{ outputs: ExecutedOutput[]; finalResamples: number }> {
   const before = telemetry.finalResamples;
   const outputs: ExecutedOutput[] = [];
+  const usedNames = new Set<string>();
+  const uniqueName = (name: string) => {
+    if (!usedNames.has(name)) {
+      usedNames.add(name);
+      return name;
+    }
+    const dot = name.lastIndexOf(".");
+    const stem = dot >= 0 ? name.slice(0, dot) : name;
+    const ext = dot >= 0 ? name.slice(dot) : "";
+    let index = 2;
+    while (usedNames.has(`${stem}-${index}${ext}`)) index += 1;
+    const next = `${stem}-${index}${ext}`;
+    usedNames.add(next);
+    return next;
+  };
   for (const item of plan.sources) {
     const issues = quadIssues(item.corners);
     if (issues.length) {
@@ -40,7 +55,7 @@ export async function executeFrozenPlan(
     const pngBytes = await encodePng(raster);
     const decodedNote = item.uncertain ? "best-effort or estimated" : "strict";
     const sha = await sha256Hex(pngBytes);
-    const filename = outputFilename(original.filename, item.sourceId, "corrected-master");
+    const filename = uniqueName(outputFilename(original.filename, item.sourceId, "corrected-master"));
     outputs.push({
       planId: plan.id,
       sourceId: item.sourceId,
@@ -68,12 +83,12 @@ export async function executeFrozenPlan(
       const carved = carveMask(raster, layer.polygon, layer.subtract ?? null);
       const placed = layer.tight ? tightCrop(carved) : { raster: carved, originX: 0, originY: 0 };
       const layerBytes = await encodePng(placed.raster);
-      const layerName = outputFilename(original.filename, item.sourceId, layer.role);
+      const layerName = uniqueName(`${layer.role}/${outputFilename(original.filename, item.sourceId, layer.role)}`);
       outputs.push({
         planId: plan.id,
         sourceId: item.sourceId,
         role: layer.role,
-        filename: `${layer.role}/${layerName}`,
+        filename: layerName,
         width: placed.raster.width,
         height: placed.raster.height,
         sha256: await sha256Hex(layerBytes),
@@ -89,6 +104,21 @@ export async function executeFrozenPlan(
         pngBytes: layerBytes,
         raster: placed.raster,
       });
+    }
+    const claimed = (item.layers ?? []).some((layer) => layer.subtract && layer.subtract.length >= 3);
+    const registered = outputs.filter(
+      (output) => output.sourceId === item.sourceId && output.role !== "corrected-master" && (output.originX ?? 0) === 0 && (output.originY ?? 0) === 0,
+    );
+    if (claimed && registered.length >= 2) {
+      const verdict = exactPartition(
+        raster,
+        registered.map((output) => output.raster),
+      );
+      if (!verdict.exact) {
+        throw new Error(
+          `${original.filename} was marked as a complementary partition, but ${verdict.overlap} pixels overlap, ${verdict.missing} are missing, and ${verdict.outside} sit outside the master. The archive was not released.`,
+        );
+      }
     }
   }
   return { outputs, finalResamples: telemetry.finalResamples - before };

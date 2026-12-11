@@ -14,6 +14,7 @@ import {
   anchorKey,
   blankBoundary,
   batchDetectionFingerprint,
+  batchGeometryFingerprint,
   boundaryById,
   createRevision,
   detectionFingerprint,
@@ -24,6 +25,7 @@ import {
   normalizeBatch,
   normalizeRevision,
   primaryBoundary,
+  revisionForSource,
   remeasureBatch,
   suggestAspect,
   tryFreeze,
@@ -115,7 +117,10 @@ type WorkState = {
   freeze: (decision: "strict" | "best-effort") => void;
   setComplement: () => void;
   useAsReference: () => void;
-  forkProfile: (name: string, sourceId?: string) => void;
+  forkProfile: (name: string, sourceId?: string, groupIds?: string[]) => void;
+  assignProfile: (sourceIds: string[], profileId: string) => void;
+  renameProfile: (profileId: string, name: string) => void;
+  openProfile: (profileId: string) => void;
   addLayer: () => void;
   patchLayer: (id: string, patch: Partial<LayerDef>) => void;
   removeLayer: (id: string) => void;
@@ -786,7 +791,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     ];
     set({
       draft: { ...draft, layers },
-      batch: { ...batch, frozen: null, exports: [] },
+      batch: { ...batch, composition: layers, frozen: null, exports: [] },
       note: "Frame is the outer boundary minus the inner one, both from each photograph's own corners. Interior is the inner boundary. Both stay on the shared canvas. Nothing was resampled.",
     });
     remeasureNow(set, get);
@@ -800,27 +805,71 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       note: "This photograph is now the reference. Its coordinates were not copied onto the others.",
     });
   },
-  forkProfile: (name, sourceId) => {
+  forkProfile: (name, sourceId, groupIds) => {
     const { draft, batch, activeId } = get();
     const id = sourceId ?? activeId;
     if (!draft || !id) return;
-    const previousId = batch.activeRevisionId;
-    const committed = commit(batch, { ...draft, profileName: name.trim() || "Condition" });
-    const nextId = committed.batch.activeRevisionId;
-    if (!nextId) return;
+    const profileId = `profile_${Math.random().toString(36).slice(2, 8)}`;
+    const committed = commit(batch, {
+      ...draft,
+      profileId,
+      profileName: name.trim() || "Condition",
+      sourceReferenceId: id,
+    });
+    const members = (groupIds?.length ? groupIds : [id]).filter((member) => batch.sources.some((source) => source.id === member));
     const assignments = { ...(batch.assignments ?? {}) };
-    if (previousId) {
-      for (const source of batch.sources) {
-        if (source.id !== id && !assignments[source.id]) assignments[source.id] = previousId;
-      }
+    const pins = { ...(batch.pins ?? {}) };
+    for (const member of members) {
+      assignments[member] = profileId;
+      delete pins[member];
     }
-    assignments[id] = nextId;
     set({
-      batch: { ...committed.batch, assignments, frozen: null, exports: [], detectionFingerprint: null },
-      draft: committed.draft,
+      batch: {
+        ...committed.batch,
+        assignments,
+        pins,
+        referenceSourceId: id,
+        frozen: null,
+        exports: [],
+        detectionFingerprint: null,
+      },
+      draft: { ...committed.draft, sourceReferenceId: id },
       activeId: id,
       stage: "calibrate",
-      note: `${committed.draft.profileName} applies to this photograph. The others stay on their previous profile until you assign them. Corners were not copied.`,
+      note: `${committed.draft.profileName} uses this photograph as its reference. ${members.length} assigned. Other profiles were not edited.`,
+    });
+  },
+  assignProfile: (sourceIds, profileId) => {
+    const batch = get().batch;
+    const assignments = { ...(batch.assignments ?? {}) };
+    const pins = { ...(batch.pins ?? {}) };
+    for (const id of sourceIds) {
+      assignments[id] = profileId;
+      delete pins[id];
+    }
+    set({
+      batch: { ...batch, assignments, pins, frozen: null, detectionFingerprint: null },
+      note: "Those photographs now use that profile. Run analysis again. Thresholds were not relaxed.",
+    });
+  },
+  renameProfile: (profileId, name) => {
+    const clean = name.trim() || "Profile";
+    const batch = get().batch;
+    const draft = get().draft;
+    set({
+      batch: { ...batch, revisions: batch.revisions.map((revision) => (revision.profileId === profileId ? { ...revision, profileName: clean } : revision)) },
+      draft: draft && draft.profileId === profileId ? { ...draft, profileName: clean } : draft,
+      note: `Profile renamed to ${clean}. Assignments were not changed.`,
+    });
+  },
+  openProfile: (profileId) => {
+    const batch = get().batch;
+    const latest = [...batch.revisions].reverse().find((revision) => revision.profileId === profileId);
+    if (!latest) return;
+    set({
+      batch: { ...batch, activeRevisionId: latest.id },
+      draft: { ...structuredClone(latest), layers: batch.composition ?? latest.layers },
+      note: `Editing ${latest.profileName}. Output masks stay with the batch, not this profile. Other photographs keep their assignment.`,
     });
   },
   addLayer: () => {
@@ -830,34 +879,42 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ error: "Twelve layers is the working limit." });
       return;
     }
+    const taken = new Set(draft.layers.map((layer) => layer.role));
+    let role = `layer-${draft.layers.length + 1}`;
+    while (taken.has(role)) role = `${role}-2`;
     const layer: LayerDef = {
       id: `layer_${Math.random().toString(36).slice(2, 7)}`,
-      role: `layer-${draft.layers.length + 1}`,
+      role,
       boundaryId: draft.boundaries[0]?.id ?? "",
       subtractBoundaryId: null,
       tight: false,
       enabled: true,
     };
+    const layers = [...draft.layers, layer];
     set({
-      draft: { ...draft, layers: [...draft.layers, layer] },
-      batch: { ...get().batch, frozen: null, exports: [] },
+      draft: { ...draft, layers },
+      batch: { ...get().batch, composition: layers, frozen: null, exports: [] },
       note: "Layer added. It is not called complementary until the masks cover the outer boundary once each.",
     });
   },
   patchLayer: (id, patch) => {
     const draft = get().draft;
     if (!draft) return;
+    const taken = new Set(draft.layers.filter((layer) => layer.id !== id).map((layer) => layer.role));
+    const nextRole = patch.role && taken.has(patch.role) ? `${patch.role}-2` : patch.role;
+    const layers = draft.layers.map((layer) => (layer.id === id ? { ...layer, ...patch, role: nextRole ?? layer.role } : layer));
     set({
-      draft: { ...draft, layers: draft.layers.map((layer) => (layer.id === id ? { ...layer, ...patch } : layer)) },
-      batch: { ...get().batch, frozen: null, exports: [] },
+      draft: { ...draft, layers },
+      batch: { ...get().batch, composition: layers, frozen: null, exports: [] },
     });
   },
   removeLayer: (id) => {
     const draft = get().draft;
     if (!draft) return;
+    const layers = draft.layers.filter((layer) => layer.id !== id);
     set({
-      draft: { ...draft, layers: draft.layers.filter((layer) => layer.id !== id) },
-      batch: { ...get().batch, frozen: null, exports: [] },
+      draft: { ...draft, layers },
+      batch: { ...get().batch, composition: layers, frozen: null, exports: [] },
     });
   },
   freeze: (decision) => {
@@ -919,7 +976,10 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         waivedGates: plan.waivedGates,
         resampling: "One geometric resampling per included master. Layers are masks of that master.",
         png: "Straight alpha, filter 0. Not written through canvas premultiplication. A browser may still premultiply when it displays the file.",
-        outputs: verified.map(({ pngBytes: _png, raster: _raster, ...rest }) => rest),
+        outputs: verified.map(({ pngBytes: _png, raster: _raster, ...rest }) => {
+          const profile = revisionForSource(get().batch, rest.sourceId);
+          return { ...rest, profileId: profile?.profileId ?? null, profileRevisionId: profile?.id ?? null, profileName: profile?.profileName ?? null };
+        }),
       };
       files.push({ name: "quality-report.json", data: new TextEncoder().encode(JSON.stringify(quality, null, 2)) });
       if (options?.includeOriginals) {
@@ -1301,7 +1361,11 @@ export function detectionStale(batch: BatchState, draft: CalibrationRevision | n
 }
 
 export function geometryStale(batch: BatchState, draft: CalibrationRevision | null): boolean {
+  if (!batch.geometryFingerprint) return true;
   const rev = draft ?? activeRevision(batch);
-  if (!rev || !batch.geometryFingerprint) return true;
-  return geometryFingerprint(rev, batch.anchors) !== batch.geometryFingerprint;
+  if (!rev) return true;
+  const revisions = batch.revisions.some((item) => item.id === rev.id)
+    ? batch.revisions.map((item) => (item.id === rev.id ? rev : item))
+    : [...batch.revisions, rev];
+  return batchGeometryFingerprint({ ...batch, revisions, activeRevisionId: rev.id }) !== batch.geometryFingerprint;
 }

@@ -216,3 +216,23 @@ export function complementaryCoverage(
   }
   return { covered, overlap, uncovered };
 }
+
+/** Every visible master pixel belongs to exactly one layer. Samples are not enough. */
+export function exactPartition(master: Raster, layers: Raster[]): { exact: boolean; overlap: number; missing: number; outside: number } {
+  let overlap = 0;
+  let missing = 0;
+  let outside = 0;
+  const count = master.width * master.height;
+  for (let index = 0; index < count; index++) {
+    const visible = master.data[index * 4 + 3] > 0;
+    let owners = 0;
+    for (const layer of layers) {
+      if (layer.width !== master.width || layer.height !== master.height) return { exact: false, overlap, missing, outside: outside + 1 };
+      if (layer.data[index * 4 + 3] > 0) owners += 1;
+    }
+    if (visible && owners === 0) missing += 1;
+    if (visible && owners > 1) overlap += 1;
+    if (!visible && owners > 0) outside += 1;
+  }
+  return { exact: overlap === 0 && missing === 0 && outside === 0, overlap, missing, outside };
+}

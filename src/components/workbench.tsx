@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { PreviewPlate, Viewport, WorkMeter } from "@/components/viewport.tsx";
 import { complementaryCoverage } from "@/lib/scriptorium/layers.ts";
-import { primaryBoundary, latestCandidate, batchDisposition, exceptionGroups } from "@/lib/scriptorium/plan.ts";
+import { primaryBoundary, latestCandidate, batchDisposition, exceptionGroups, latestProfileRevisions } from "@/lib/scriptorium/plan.ts";
 import { detectionStale, geometryStale, useScriptorium, type Stage } from "@/lib/scriptorium/store.ts";
 import type { EdgeId } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
@@ -448,16 +448,28 @@ function ReviewPanel() {
   const exclude = useScriptorium((s) => s.exclude);
   const useAsReference = useScriptorium((s) => s.useAsReference);
   const forkProfile = useScriptorium((s) => s.forkProfile);
+  const assignProfile = useScriptorium((s) => s.assignProfile);
+  const openProfile = useScriptorium((s) => s.openProfile);
   const setStage = useScriptorium((s) => s.setStage);
   const activeId = useScriptorium((s) => s.activeId);
   const summary = batchDisposition(batch);
   const groups = exceptionGroups(batch);
+  const profiles = latestProfileRevisions(batch);
   return (
     <section className="flex flex-col gap-3">
       <h2 className="font-display text-xl">Review</h2>
       <p className="text-sm text-muted">
         {summary.included} included · {summary.resolved} resolved · {summary.review} in review · {summary.invalid} invalid · {summary.excluded} excluded
       </p>
+      {profiles.length > 1 ? (
+        <div className="flex flex-wrap gap-2">
+          {profiles.map((profile) => (
+            <button key={profile.profileId} type="button" className="work-button" onClick={() => openProfile(profile.profileId)}>
+              Edit {profile.profileName}
+            </button>
+          ))}
+        </div>
+      ) : null}
       {groups.map((group) => (
         <article key={group.gate} className="source">
           <p className="text-sm">
@@ -473,9 +485,20 @@ function ReviewPanel() {
           >
             Calibrate a representative
           </button>
-          <button type="button" className="work-button mt-2" onClick={() => forkProfile(group.gate, group.sourceIds[0])}>
-            New profile for this group’s representative
+          <button type="button" className="work-button mt-2" onClick={() => forkProfile(group.gate, group.sourceIds[0], group.sourceIds)}>
+            New profile for this group
           </button>
+          {profiles.length > 1 ? (
+            <label className="mt-2 block text-sm">
+              Assign the group
+              <select className="field mt-1" value="" onChange={(event) => { if (event.target.value) assignProfile(group.sourceIds, event.target.value); }}>
+                <option value="">Choose a profile</option>
+                {profiles.map((profile) => (
+                  <option key={profile.profileId} value={profile.profileId}>{profile.profileName}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
         </article>
       ))}
       {batch.sources.map((source) => {
@@ -500,6 +523,20 @@ function ReviewPanel() {
             <button type="button" className="work-button mt-2" onClick={() => { selectSource(source.id); useAsReference(); }}>
               Use as reference
             </button>
+            {profiles.length ? (
+              <label className="mt-2 block text-sm">
+                Profile
+                <select
+                  className="field mt-1"
+                  value={batch.assignments[source.id] ?? "profile-default"}
+                  onChange={(event) => assignProfile([source.id], event.target.value)}
+                >
+                  {profiles.map((profile) => (
+                    <option key={profile.profileId} value={profile.profileId}>{profile.profileName}</option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
           </article>
         );
       })}
