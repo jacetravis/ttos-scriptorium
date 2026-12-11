@@ -1,3 +1,4 @@
+import { groupMargins } from "./rc2-core.ts";
 import { measureEdges, snapQuadToRidges, type Detection, type RankedQuad } from "./detect.ts";
 import { applyH, centroid, dist, homography, pointInPoly, polygonArea, quadIssues } from "./geometry.ts";
 import type { BoundaryExpectation, EdgeId, Point, Quad, Raster } from "./types.ts";
@@ -404,33 +405,7 @@ export function collectiveBaseline(observations: CollectiveObservation[]): {
   if (observations.length < 2) {
     return { populations: [], scales: [], insets: [], note: "Fewer than two supported rectified observations. No collective inset was used." };
   }
-  const populations: Population[] = [];
-  for (const slot of [...new Set(observations.map((item) => item.slot))]) {
-    const rows = observations.filter((item) => item.slot === slot);
-    if (rows.length < 2) continue;
-    const ordered = rows.slice().sort((a, b) => insetAmount(a.margins) - insetAmount(b.margins));
-    let split = -1;
-    let gap = 0;
-    for (let index = 1; index < ordered.length; index++) {
-      const delta = insetAmount(ordered[index].margins) - insetAmount(ordered[index - 1].margins);
-      if (delta > gap) {
-        gap = delta;
-        split = index;
-      }
-    }
-    const clusters = gap >= 0.08 && split >= 2 && ordered.length - split >= 2 ? [ordered.slice(0, split), ordered.slice(split)] : [ordered];
-    for (const cluster of clusters) {
-      const cleaned = rejectOutliers(cluster);
-      const kept = cleaned.kept.length >= 2 ? cleaned.kept : cluster;
-      const outliers = cleaned.kept.length >= 2 ? cleaned.outliers : [];
-      populations.push({
-        slot,
-        margins: medianMargins(kept),
-        sources: kept.map((item) => item.sourceId),
-        outliers: outliers.map((item) => item.sourceId),
-      });
-    }
-  }
+  const populations: Population[] = groupMargins(observations);
   const insets = populations.map((item) => item.margins);
   const scales = insets
     .map((margins) => Number(Math.min(1 - margins.left - margins.right, 1 - margins.top - margins.bottom).toFixed(4)))

@@ -1,3 +1,4 @@
+import { transformBytes } from "./stream-codec.ts";
 import type { Raster } from "./types.ts";
 
 const SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -29,21 +30,11 @@ function chunk(type: string, data: Uint8Array): Uint8Array {
 }
 
 async function deflateZlib(raw: Uint8Array): Promise<Uint8Array> {
-  if (typeof CompressionStream === "undefined") throw new Error("This browser cannot deflate a PNG without the canvas encoder.");
-  const stream = new CompressionStream("deflate");
-  const writer = stream.writable.getWriter();
-  await writer.write(raw as BufferSource);
-  await writer.close();
-  return new Uint8Array(await new Response(stream.readable).arrayBuffer());
+  return transformBytes(raw, "compress");
 }
 
 async function inflateZlib(raw: Uint8Array): Promise<Uint8Array> {
-  if (typeof DecompressionStream === "undefined") throw new Error("This browser cannot inflate the PNG.");
-  const stream = new DecompressionStream("deflate");
-  const writer = stream.writable.getWriter();
-  await writer.write(raw as BufferSource);
-  await writer.close();
-  return new Uint8Array(await new Response(stream.readable).arrayBuffer());
+  return transformBytes(raw, "decompress");
 }
 
 /** PNG color type 6, filter 0. Stored color is straight alpha, not premultiplied. */

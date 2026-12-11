@@ -1,32 +1,38 @@
 # Scriptorium remaining work
 
-Current checkpoint: see `git log -1`.
+Current checkpoint: see `git log -1` after this commit lands.
 
-Verified in `test/scriptorium.test.ts` (73 tests) plus `tsc --noEmit`:
+## Integrated in this session
 
-- Fixture paths resolve from the test file, not `/workspace`. The tracked fixtures are `fixtures/scriptorium/`. CI installs with `npm ci`, typechecks, runs this suite, then `npm run build`.
-- A partial remeasure keeps a valid observation when that photograph was not decoded. A changed sensitivity does not reuse it. The replacement is unresolved and says it was not decoded.
-- The app remeasures one photograph at a time and releases its pixels in `finally`, unless it is the photograph on screen. A newer remeasure or a reset cancels the older result.
-- Profile identity, revision ancestry, partition checks, archive path claiming, and the 32 MB decoded-raster budget remain as previously verified.
-- Cache eviction measurement, unchanged: 25 buffers of 256×256, 6,553,600 bytes down to 524,288 bytes in about 0.2 ms. Not a camera-resolution batch.
+RC01, RC02, and RC03 were applied onto `9c5fabd`. RC02's installer anchor for the geometry fingerprint was not unique because `normalizeRevision` uses the same two lines. That one replacement was made against the fingerprint object only. The other RC02 anchors matched. RC03's release files, CI gates, unique output roles, and vision opt-in default were applied after that.
 
-Dependency audit on this workspace, not fixed in this checkpoint:
+Corrections after the installers:
 
-- 2 critical, 1 high, 8 moderate, 2 low.
-- `better-auth` is pinned to `~1.6.30`. The advisory fix is 1.7.30, outside that range. It was not force-upgraded.
-- `npm audit fix` without `--force` updated 14 packages inside the declared ranges. The remaining advisory is `better-auth` `~1.6.30`; the fix is 1.7.30 and was not forced. `@types/pg` is a direct devDependency again because that fix dropped the transitive types and `tsc` needs them.
-- No credentials were printed.
+- A profile with no `sourceReferenceId` uses the batch reference photograph, or the first photograph on that profile. Secondary slots are materialized again.
+- An invalid quadrilateral names the actual geometry problem, including "self-intersecting". A missing quadrilateral still says "missing required".
+- Slot matching used by analysis considers at most eight boundaries, which is the product limit. It does not throw the batch away when detection returns more quads.
+- Share-card unit tests pass an empty directory so this project's site title and `public/og` card do not leak into assertions about other titles.
 
-Not verified, and not claimed:
+## Verified here
 
-- GitHub Actions run [48709844524](https://github.com/jacetravis/ttos-scriptorium/actions/runs/48709844524) passed: `npm ci`, `tsc --noEmit`, 73 tests, and `npm run build`. The only annotation is that `actions/checkout` and `actions/setup-node` still target Node 20.
-- No worker. No timed 1/10/25/50/100 full-resolution run.
-- The ZIP still holds encoded PNG bytes until the download is built.
-- No profile import/export and no automatic profile proposal.
-- Grok was not called.
+- `npx tsc --noEmit` passed.
+- `node --experimental-strip-types --test` on the original suite plus `rc1-stream`, `rc1-export`, `rc2-core`, and `rc2-integration`: 98/98.
+- `npm test`: 197, 59, and 73 passed, zero failures.
+- `npm run check:auth`: dev and build agree, sign-in off in this workspace.
+- `python3 -m unittest discover -s test -p 'rc3_*_test.py'`: 21/21.
+- `npm run build` succeeded. Database migration skipped because `DATABASE_URL` is not set.
+- Codec bench only, Node 22, synthetic 4000×3000 raw RGBA, not photographs and not the UI. One image: 1656 ms total, 1376 ms codec, exact round trip, sampled RSS 294,789,120 bytes. Ten images: 14,448 ms total, 12,581 ms codec, sampled RSS 311,062,528 bytes, max RSS 350,620 KiB. Twenty-five images: 34,835 ms total, 30,575 ms codec, sampled RSS 324,739,072 bytes, max RSS 364,036 KiB. All round trips exact.
 
-Next, in order:
+## Not verified, and not a v1.0 release
 
-1. Confirm the GitHub Actions run for this commit.
-2. Decide whether `better-auth` 1.7.30 is an acceptable upgrade. Do not force it without that check.
-3. Time detection on 10 synthetic photographs at a stated size.
+- `node scripts/rc3-security.mjs` fails. Runtime audit: 1 critical, 2 low, 0 high. The critical advisory is `better-auth`, pinned to `~1.6.30`. The reported fix is 1.7.30, outside that range. It was not force-upgraded. This blocks public release.
+- No browser smoke, no production preview click-through, no physical phone, no downloaded archive from the app, no independent verifier run on an app-produced ZIP.
+- No 50, 78, or 100 photograph application run. The codec numbers above are not that.
+- Not deployed. `https://ttos-scriptorium.grok.me/` was not updated by this session.
+- Grok was not called. Vision stays off until the user opts in.
+
+## Next
+
+1. Confirm GitHub Actions on this commit.
+2. Decide whether `better-auth` 1.7.30 is acceptable. Do not publish while the critical advisory remains.
+3. Run `scripts/rc3-browser-smoke.mjs` against the local preview, then a real export through the independent verifier.

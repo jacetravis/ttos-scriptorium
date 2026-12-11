@@ -1,4 +1,6 @@
-import { detectReporting, measureEdges, type DetectParams, type Detection } from "./detect.ts";
+import { sourceSlots, inspectRelease, outputGeometry, checkedAcceptance, relationGates } from "./rc2-review.ts";
+import { measureEdges, type DetectParams, type Detection } from "./detect.ts";
+import { detectInWorker } from "./detect-worker-client.ts";
 import { BOUNDARY_COLORS, augmentDetection, collectiveBaseline, marginFractions, measuredCohortRows, relateQuads, relationNote, type MarginFractions } from "./cooperate.ts";
 import { sourceLayerPolygons } from "./layers.ts";
 import { selectBoundarySet, type BoundarySet } from "./boundaries.ts";
@@ -167,6 +169,7 @@ export function revisionDependency(revision: CalibrationRevision): string {
     aspect: revision.aspect,
     turns: revision.orientationTurns,
     tolerance: revision.angularToleranceDeg,
+    outputGeometry: revision.outputGeometry ?? null,
     boundaries: revision.boundaries.map((boundary) => ({
       id: boundary.id,
       sensitivity: boundary.sensitivity,
@@ -174,6 +177,13 @@ export function revisionDependency(revision: CalibrationRevision): string {
       searchRadius: boundary.searchRadius,
       enabled: boundary.enabled,
       policy: boundary.policy,
+      roles: boundary.roles,
+      planeGroup: boundary.planeGroup,
+      referenceMargins: boundary.referenceMargins,
+      insideSamples: boundary.insideSamples,
+      outsideSamples: boundary.outsideSamples,
+      contourPolicy: boundary.contourPolicy,
+      offsetUnit: boundary.offsetUnit,
       corners: boundary.corners,
       offsetGlobal: boundary.offsetGlobal,
       offsetPerEdge: boundary.offsetPerEdge,
@@ -199,7 +209,7 @@ export function revisionForSource(batch: BatchState, sourceId: string): Calibrat
   const profileId = assigned || "profile-default";
   const chain = batch.revisions.filter((revision) => (revision.profileId || "profile-default") === profileId);
   if (chain.length) return chain[chain.length - 1];
-  return activeRevision(batch);
+  return assigned ? null : (latestProfileRevisions(batch).length===1 ? latestProfileRevisions(batch)[0] : null);
 }
 
 export function outputLayers(batch: BatchState, revision: CalibrationRevision): LayerDef[] {
@@ -346,12 +356,15 @@ export function geometryFingerprint(rev: CalibrationRevision, anchors: Record<st
       corners: boundary.corners?.map((point) => [round(point.x), round(point.y)]) ?? null,
     })),
     angularToleranceDeg: rev.angularToleranceDeg ?? 5,
+    outputGeometry: rev.outputGeometry ?? null,
+    roles: rev.boundaries.map(b=>[b.id,b.roles,b.planeGroup,b.policy,b.enabled]),
     layers: (rev.layers ?? []).map((layer) => ({
       id: layer.id,
       role: layer.role,
       boundaryId: layer.boundaryId,
       subtractBoundaryId: layer.subtractBoundaryId ?? null,
       tight: !!layer.tight,
+      mode: layer.mode,
       enabled: layer.enabled,
     })),
     anchors: Object.fromEntries(
@@ -409,10 +422,10 @@ export function buildCandidate(input: {
   boundary?: BoundaryDef;
 }): { evidence: Evidence; candidate: Candidate } {
   const boundary = input.boundary ?? primaryBoundary(input.revision);
-  const acceptance = { ...defaultAcceptance(), ...(input.revision.acceptance ?? {}) };
+  const acceptance = checkedAcceptance({ ...defaultAcceptance(), ...(input.revision.acceptance ?? {}) });
   const corners = input.corners ? cloneQuad(input.corners) : null;
   const issues = quadIssues(corners);
-  const measured = corners ? measureEdges(input.raster, corners, boundary.sensitivity) : null;
+  const measured = corners ? measureEdges(input.raster, corners, boundary.sensitivity, boundary.searchRadius || 8) : null;
   const support = Object.fromEntries(EDGE_IDS.map((id, i) => [id, measured ? measured.support[i] : 0])) as Record<EdgeId, number>;
   const residualPx = Object.fromEntries(EDGE_IDS.map((id, i) => [id, measured ? measured.residualPx[i] : 0])) as Record<
     EdgeId,
@@ -545,21 +558,7 @@ export function buildCandidate(input: {
       ? `${edgeHoldWaived ? "Explicit confirmation waives this review hold only. " : ""}Weak required edges: ${weakEdges.join(", ")}. ${weakEdges.map((id) => edgeReasons[id]).join("; ")}. The aggregate score does not waive this.`
       : "Each required edge is inside the review band for support and residual.",
   });
-  const tolerance = input.revision.angularToleranceDeg ?? 5;
-  const others = input.revision.boundaries.filter((item) => item.corners && item.id !== boundary.id);
-  const relations = corners ? others.map((item) => relateQuads(corners, item.corners as Quad)) : [];
-  const disagree = relations.filter(
-    (relation) => (relation.containment === "contains" || relation.containment === "inside") && relation.maxCornerDeg > tolerance,
-  );
-  gates.push({
-    id: "independent-angle",
-    level: "review",
-    pass: disagree.length === 0,
-    detail: relations.length
-      ? `${relations.map((relation) => relation.note).join(" ")} Tolerance ${tolerance.toFixed(1)}° is per corner, not a mean that can hide one bad corner.`
-      : "Only one boundary is on the ledger, so there is no second measurement to compare in the rectified plane. Angles are not forced and then congratulated.",
-  });
-
+  // Independent relationships are evaluated after all observations for this source exist.
   const resolved = gates.every((g) => g.pass);
   const evidence: Evidence = {
     id: `ev_${input.source.id}_p${input.pass}_${boundary.id}`,
@@ -648,6 +647,13 @@ function cornerMove(a: Quad | null, b: Quad | null): number {
   return errs.length % 2 ? errs[mid] : (errs[mid - 1] + errs[mid]) / 2;
 }
 
+function referenceForProfile(batch: BatchState, profile: CalibrationRevision): SourceRecord | undefined {
+  const members = batch.sources.filter((source) => !batch.exclusions.includes(source.id) && revisionForSource(batch, source.id)?.id === profile.id);
+  const wanted = profile.sourceReferenceId || (batch.referenceSourceId && members.some((source) => source.id === batch.referenceSourceId) ? batch.referenceSourceId : null);
+  if (wanted) return members.find((source) => source.id === wanted);
+  return members[0];
+}
+
 function lastIndex<T>(items: T[], pred: (item: T) => boolean): number {
   for (let index = items.length - 1; index >= 0; index--) if (pred(items[index])) return index;
   return -1;
@@ -664,48 +670,24 @@ function pinPrimary(rev: CalibrationRevision, corners: Quad | null, locked: bool
   return { ...rev, boundaries: rev.boundaries.map((item) => (item.id === boundary.id ? next : item)) };
 }
 
-function assignExistingSlots(
-  rev: CalibrationRevision,
-  set: BoundarySet,
-  primary: { quad: Quad | null; locked: boolean },
-): CalibrationRevision {
-  const slots = rev.boundaries.map((boundary, index) => normalizeBoundary(boundary, index + 1));
-  const primaryId = primaryBoundary(rev).id;
-  const quads = set.found.filter((item) => item.quad);
-  const usedSlots = new Set<number>();
-  const usedQuads = new Set<number>();
-  const pairs: Array<{ slot: number; quad: number; cost: number }> = [];
-  quads.forEach((item, quadIndex) => {
-    slots.forEach((slot, slotIndex) => {
-      if (!slot.corners || !item.quad) return;
-      if (slot.locks.anchors) return;
-      const previous = Math.abs(polygonArea(slot.corners));
-      const next = Math.abs(polygonArea(item.quad));
-      pairs.push({ slot: slotIndex, quad: quadIndex, cost: Math.abs(previous - next) / Math.max(previous, 1) });
-    });
-  });
-  pairs.sort((a, b) => a.cost - b.cost);
-  for (const pair of pairs) {
-    if (pair.cost > 0.45 || usedSlots.has(pair.slot) || usedQuads.has(pair.quad)) continue;
-    usedSlots.add(pair.slot);
-    usedQuads.add(pair.quad);
-    const item = quads[pair.quad];
-    slots[pair.slot] = {
-      ...slots[pair.slot],
-      corners: item.quad,
-      cornerStatus: item.status === "extra" ? "extra" : "direct",
-    };
-  }
-  slots.forEach((slot, index) => {
-    if (usedSlots.has(index)) return;
-    if (slot.locks.anchors && slot.corners) return;
-    if (slot.id === primaryId && primary.locked && (slot.corners || primary.quad)) {
-      slots[index] = { ...slot, corners: slot.corners ?? primary.quad, cornerStatus: "manual" };
-      return;
-    }
-    if (slot.corners) slots[index] = { ...slot, corners: null, cornerStatus: "unresolved" };
-  });
-  return { ...rev, boundaries: slots };
+function assignExistingSlots(rev: CalibrationRevision,set: BoundarySet,primary: {quad:Quad|null;locked:boolean}): CalibrationRevision {
+  const slots=rev.boundaries.map((b,i)=>normalizeBoundary(b,i+1));const id=primaryBoundary(rev).id;
+  const reference=slots.find(b=>b.id===id)?.corners??null;
+  const found=set.found.flatMap(x=>x.quad&&x.status!=="extra"?[x.quad]:[]);
+  const matched=sourceSlots({...rev,boundaries:slots},primary.quad,found,id);
+  const others=slots.filter(b=>b.enabled&&b.id!==id);
+  const allBlank=others.every(b=>!b.corners&&!b.referenceMargins);
+  const ordered=found.filter(q=>primary.quad&&relateQuads(primary.quad,q).containment==="contains").sort((a,b)=>Math.abs(polygonArea(b))-Math.abs(polygonArea(a)));
+  if(allBlank&&ordered.length===others.length&&ordered.every((q,i)=>!i||relateQuads(ordered[i-1],q).containment==="contains"))others.forEach((b,i)=>matched.set(b.id,ordered[i]));
+  return {...rev,boundaries:slots.map(b=>{
+    if(b.id===id)return {...b,corners:primary.locked&&b.corners?b.corners:primary.quad,cornerStatus:primary.locked?"manual":primary.quad?"direct":"unresolved"};
+    const old=reference&&b.corners?marginFractions(reference,b.corners):null;
+    const refFeature=b.referenceMargins??(old?[old.top,old.right,old.bottom,old.left] as [number,number,number,number]:undefined);
+    if(b.locks.anchors&&b.corners)return {...b,referenceMargins:refFeature};
+    const q=matched.get(b.id)??null;
+    const next=primary.quad&&q?marginFractions(primary.quad,q):null;
+    return {...b,corners:q,referenceMargins:refFeature??(next?[next.top,next.right,next.bottom,next.left] as [number,number,number,number]:undefined),cornerStatus:q?"direct":"unresolved"};
+  })};
 }
 
 export function materializeBoundaries(
@@ -870,6 +852,7 @@ function mapDetection(detection: Detection, width: number, height: number, turns
  * That inset is a place to search, not an observation, and a worse measurement is not kept.
  */
 export type RasterPool = {
+  signal?: AbortSignal;
   acquire(id: string): Promise<Raster | null> | Raster | null;
   release?(id: string): void;
 };
@@ -879,7 +862,9 @@ async function borrowRaster(
   id: string,
 ): Promise<{ raster: Raster | null; done: () => void }> {
   if (rasters instanceof Map) return { raster: rasters.get(id) ?? null, done: () => {} };
+  rasters.signal?.throwIfAborted();
   const raster = await rasters.acquire(id);
+  if (rasters.signal?.aborted) { rasters.release?.(id); rasters.signal.throwIfAborted(); }
   return { raster, done: () => rasters.release?.(id) };
 }
 
@@ -898,6 +883,8 @@ export async function analyzeBatch(
   let passesRun = 0;
   let stopReport: string | null = null;
   const previousBySource = new Map<string, Candidate>();
+  const bestEvidence = new Map<string, Evidence>();
+  const bestDetection = new Map<string, Detection>();
   let referenceDetection: Detection | null = null;
   let referenceCorners: Quad | null = null;
   let referenceLocked = false;
@@ -912,7 +899,7 @@ export async function analyzeBatch(
   const guides = new Map<string, { scales?: number[]; insets?: MarginFractions[] }>();
   let cohortNote = "";
   const previousInner = new Map<string, Quad | null>();
-  const profileFor = (sourceId: string) => revisionForSource(batch, sourceId) ?? revision;
+  const profileFor = (sourceId: string) => {const resolved=revisionForSource(batch,sourceId);if(!resolved)throw new Error(`Source ${sourceId} has an unresolved profile assignment.`);return resolved;};
   const analyzedProfiles = new Set(
     batch.sources.filter((source) => !batch.exclusions.includes(source.id)).map((source) => profileFor(source.id).profileId),
   );
@@ -936,6 +923,7 @@ export async function analyzeBatch(
         borrowed.done();
         throw new Error(`Original pixels for ${source.filename} are not in memory.`);
       }
+      try {
       const profile = profileFor(source.id);
       const primaryId = primaryBoundary(profile).id;
       const guide = pass > 1 ? guides.get(profile.id) : undefined;
@@ -943,7 +931,7 @@ export async function analyzeBatch(
       const turns = source.viewTurns ?? 0;
       const view = viewRaster(raster, turns);
       const proposal = proposals?.get(source.id) ?? null;
-      const raw = await detectReporting(
+      const raw = await detectInWorker(
         view,
         {
           ...detectParams(profile),
@@ -954,6 +942,7 @@ export async function analyzeBatch(
           const done = Math.min(totalUnits - 1, Math.round((completed + Math.min(0.999, fraction)) * 100));
           await onProgress(done, totalUnits);
         },
+        rasters instanceof Map ? undefined : rasters.signal,
       );
       const detection = mapDetection(
         augmentDetection(view, raw, profile.expectation, guide?.scales, guide?.insets),
@@ -974,19 +963,19 @@ export async function analyzeBatch(
         detection,
       });
       const prev = previousBySource.get(source.id);
-      const chosen = !prev || locked || better(built.candidate, prev) ? built.candidate : { ...prev, pass };
-      if (chosen === built.candidate) passEvidence.push(built.evidence);
-      else {
-        passEvidence.push({ ...built.evidence, corners: chosen.corners, warnings: [...built.evidence.warnings, "Kept the earlier corner set; this pass was not better supported."] });
-      }
+      const chosen = !prev || locked || better(built.candidate, prev) ? built.candidate : prev;
+      if (chosen === built.candidate) { bestEvidence.set(source.id,built.evidence); bestDetection.set(source.id,detection); }
+      const retained = bestEvidence.get(source.id) ?? built.evidence;
+      passEvidence.push(retained);
+      seen.set(source.id,bestDetection.get(source.id) ?? detection);
       passCandidates.push(chosen);
       if (source.id === referenceId) {
-        referenceDetection = detection;
+        referenceDetection = bestDetection.get(source.id) ?? detection;
         referenceCorners = chosen.corners;
         referenceLocked = locked;
       }
       completed += 1;
-      borrowed.done();
+      } finally { borrowed.done(); }
       if (onProgress) await onProgress(Math.min(totalUnits, completed * 100), totalUnits);
     }
     evidence.push(...passEvidence);
@@ -1019,7 +1008,7 @@ export async function analyzeBatch(
         if (inner && priorInner) moves.push(cornerMove(inner, priorInner));
         else if (!!inner !== !!priorInner) moves.push(1000);
         previousInner.set(source.id, inner);
-        if (direct.length < 2 || !direct[0].quad) continue;
+        if (direct.length < 2 || !direct[0].quad) { borrowed.done(); continue; }
         for (let index = 1; index < direct.length; index++) {
           const quad = direct[index]?.quad;
           if (!quad) continue;
@@ -1044,7 +1033,7 @@ export async function analyzeBatch(
       }
       cohortNote = notes.filter(Boolean).join(" ");
     }
-    if (earlyStop && pass >= 2) {
+    if (earlyStop && pass >= 2 && batch.revisions.every(r => r.expectation.mode === "exact" && r.expectation.count === 1)) {
       const meanDelta = supportDelta.reduce((s, v) => s + v, 0) / Math.max(1, supportDelta.length);
       const finiteMoves = moves.filter((m) => Number.isFinite(m));
       const medMove = finiteMoves.length
@@ -1057,100 +1046,56 @@ export async function analyzeBatch(
     }
   }
 
-  const expectation = revision.expectation ?? { mode: "exact" as const, count: 1 };
-  const borrowedReference = referenceId ? await borrowRaster(rasters, referenceId) : null;
-  const referenceRaster = borrowedReference?.raster ?? undefined;
-  let working = revision;
-  let report =
-    expectation.mode === "exact" && expectation.count === 1
-      ? "Expected 1 boundary. Search uses the outer measured object. Additional artwork lines are not extra borders unless you raise the count."
-      : "No reference photograph was available for a boundary set.";
-  if (referenceRaster && referenceDetection && expectation.mode === "exact" && expectation.count === 1) {
-    working = pinPrimary(revision, referenceCorners, referenceLocked, !!referenceDetection.confident);
-  } else if (referenceRaster && referenceDetection) {
-    const set = selectBoundarySet(referenceDetection.ranked ?? [], expectation, referenceRaster.width, referenceRaster.height);
-    working = materializeBoundaries(revision, set, { quad: referenceCorners, locked: referenceLocked });
-    report = `${set.note} ${relationNote(working.boundaries.flatMap((boundary) => (boundary.corners ? [boundary.corners] : [])))}`.trim();
-    const countPass = set.unresolved === 0 && (expectation.mode !== "exact" || set.extras === 0);
-    const candidateIndex = candidates.findIndex((candidate) => candidate.sourceId === referenceId);
-    const evidenceIndex = lastIndex(evidence, (item) => item.sourceId === referenceId && item.boundaryId === primaryBoundary(revision).id);
-    if (candidateIndex >= 0 && evidenceIndex >= 0) {
-      const gated = withCountGate(candidates[candidateIndex], evidence[evidenceIndex], countPass, report);
-      candidates[candidateIndex] = gated.candidate;
-      evidence[evidenceIndex] = gated.evidence;
-    }
-    const source = batch.sources.find((item) => item.id === referenceId);
-    if (source) {
-      for (const boundary of working.boundaries) {
-        if (boundary.id === primaryBoundary(working).id) continue;
-        if (!boundary.corners) {
-          evidence.push(boundaryRecord(source, boundary, passesRun, working.id, referenceRaster));
-          continue;
-        }
-        const built = buildCandidate({
-          source,
-          raster: referenceRaster,
-          revision: working,
-          corners: boundary.corners,
-          userAdjusted: false,
-          userConfirmed: false,
-          pass: passesRun,
-          detection: null,
-          boundary,
-        });
-        candidates.push(built.candidate);
-        evidence.push(built.evidence);
-      }
-    }
+  const profiles = new Map<string, CalibrationRevision>();
+  const reports: string[] = [];
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    const p = profileFor(source.id); if (profiles.has(p.id)) continue;
+    const ref = referenceForProfile(batch, p);
+    const detection = ref ? seen.get(ref.id) : undefined;
+    if (!ref || !detection) { profiles.set(p.id,p); reports.push(`${p.profileName}: reference unavailable; secondary slots need review.`); continue; }
+    const primaryId = primaryBoundary(p).id;
+    const candidate = candidates.find(c=>c.sourceId===ref.id && c.boundaryId===primaryId);
+    const manual = anchorFor(batch.anchors,ref.id,primaryId,primaryId);
+    const expectation = p.expectation;
+    let next = expectation.mode==='exact' && expectation.count===1 ? pinPrimary(p,candidate?.corners??null,!!manual?.userAdjusted,detection.confident) : materializeBoundaries(p,selectBoundarySet(detection.ranked??[],expectation,ref.width,ref.height),{quad:candidate?.corners??null,locked:!!manual?.userAdjusted});
+    // Retain source-specific manual anchors. A reference coordinate is never reused as another source's corner.
+    next = {...next,boundaries:next.boundaries.map(b=>{const a=anchorFor(batch.anchors,ref.id,b.id,primaryId);return a?.userAdjusted?{...b,corners:a.quad,cornerStatus:'manual' as const}:b;})};
+    const refPrimary=next.boundaries.find(b=>b.id===primaryId)?.corners;
+    next={...next,boundaries:next.boundaries.map(b=>{if(b.id===primaryId||!b.corners||!refPrimary||b.referenceMargins)return b;const m=marginFractions(refPrimary,b.corners);return m?{...b,referenceMargins:[m.top,m.right,m.bottom,m.left] as [number,number,number,number]}:b;})};
+    profiles.set(p.id,next);
   }
-  borrowedReference?.done();
-
-  if (!(expectation.mode === "exact" && expectation.count === 1)) {
-    for (const source of batch.sources) {
-      if (batch.exclusions.includes(source.id) || source.id === referenceId) continue;
-      const detection = seen.get(source.id);
-      const borrowed = await borrowRaster(rasters, source.id);
-      const raster = borrowed.raster;
-      const profile = profileFor(source.id);
-      const expected = profile.expectation ?? expectation;
-      if (!detection || !raster || (expected.mode === "exact" && expected.count === 1)) {
-        borrowed.done();
-        continue;
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    const p = profiles.get(profileFor(source.id).id) ?? profileFor(source.id);
+    const detection = seen.get(source.id); const primaryId = primaryBoundary(p).id;
+    const expectation = p.expectation;
+    if (!detection) continue;
+    const ix = candidates.findIndex(c=>c.sourceId===source.id&&c.boundaryId===primaryId);
+    const ex = lastIndex(evidence,e=>e.sourceId===source.id&&e.boundaryId===primaryId);
+    if (ix<0 || ex<0) continue;
+    if (expectation.mode==='exact' && expectation.count===1 && p.boundaries.filter(b=>b.enabled).length===1) continue;
+    const borrowed=await borrowRaster(rasters,source.id);
+    try {
+      const raster=borrowed.raster; if(!raster)throw new Error(`Original ${source.filename} unavailable during secondary measurement.`);
+      const set=selectBoundarySet(detection.ranked??[],expectation,raster.width,raster.height);
+      const found=set.found.flatMap(x=>x.quad&&x.status!=='extra'?[x.quad]:[]);
+      const matched=sourceSlots(p,candidates[ix].corners,found,primaryId);
+      let count=candidates[ix].corners?1:0;
+      for(const b of p.boundaries.filter(b=>b.enabled&&b.id!==primaryId)){
+        const anchor=anchorFor(batch.anchors,source.id,b.id,primaryId);
+        const q=anchor?.userAdjusted?anchor.quad:source.id===(p.sourceReferenceId||referenceForProfile(batch,p)?.id)?b.corners:matched.get(b.id)??null;
+        const built=buildCandidate({source,raster,revision:p,corners:q,userAdjusted:!!anchor?.userAdjusted,userConfirmed:!!anchor?.confirmed,pass:passesRun,detection:null,boundary:b});
+        candidates.push(built.candidate); evidence.push(built.evidence); if(q&&built.candidate.gates.some(g=>g.id==='geometry-valid'&&g.pass))count++;
       }
-      const set = selectBoundarySet(detection.ranked ?? [], expected, raster.width, raster.height);
-      const countPass = set.unresolved === 0 && (expected.mode !== "exact" || set.extras === 0);
-      const detail = `${source.filename}: ${set.note}`;
-      const candidateIndex = candidates.findIndex((candidate) => candidate.sourceId === source.id && candidate.boundaryId === primaryBoundary(profile).id);
-      const evidenceIndex = lastIndex(evidence, (item) => item.sourceId === source.id && item.boundaryId === primaryBoundary(profile).id);
-      if (candidateIndex >= 0 && evidenceIndex >= 0) {
-        const gated = withCountGate(candidates[candidateIndex], evidence[evidenceIndex], countPass, detail);
-        candidates[candidateIndex] = gated.candidate;
-        evidence[evidenceIndex] = gated.evidence;
-      }
-      profile.boundaries.forEach((boundary, index) => {
-        if (boundary.id === primaryBoundary(profile).id) return;
-        const item = set.found[index];
-        if (!item?.quad) {
-          evidence.push(boundaryRecord(source, { ...boundary, corners: null, cornerStatus: "unresolved" }, passesRun, profile.id, raster));
-          return;
-        }
-        const built = buildCandidate({
-          source,
-          raster,
-          revision: profile,
-          corners: item.quad,
-          userAdjusted: false,
-          userConfirmed: false,
-          pass: passesRun,
-          detection: null,
-          boundary: { ...boundary, corners: item.quad },
-        });
-        candidates.push(built.candidate);
-        evidence.push(built.evidence);
-      });
-      borrowed.done();
-    }
+      const countPass=expectation.mode==='discover'||(expectation.mode==='minimum'?count>=expectation.count:count===expectation.count&&set.extras===0);
+      const note=`${source.filename}: ${count} assigned of ${expectation.count} expected. ${set.note}`;
+      const gated=withCountGate(candidates[ix],evidence[ex],countPass,note); candidates[ix]=gated.candidate;evidence[ex]=gated.evidence;
+      reports.push(note);
+    } finally {borrowed.done();}
   }
+  const working=profiles.get(revision.id)??revision;
+  const report=reports.join(" ") || "Source-specific boundary analysis complete.";
 
   const regressions = regressionNotes(
     priorSame,
@@ -1162,7 +1107,7 @@ export async function analyzeBatch(
   );
   const next: BatchState = {
     ...batch,
-    revisions: batch.revisions.map((item) => (item.id === working.id ? working : item)),
+    revisions: batch.revisions.map((item) => profiles.get(item.id) ?? item),
     evidence,
     candidates,
     passesRequested: requested,
@@ -1180,9 +1125,14 @@ export async function analyzeBatch(
       analysisPasses: batch.instrumentation.analysisPasses + passesRun,
     },
   };
+  refreshRelationGates(next);
   next.detectionFingerprint = batchDetectionFingerprint(next);
   next.geometryFingerprint = batchGeometryFingerprint(next);
   return { batch: next, passesRun, stopReport, revision: working };
+}
+
+function refreshRelationGates(batch:BatchState):void {
+  for(const source of batch.sources){const rev=revisionForSource(batch,source.id);if(!rev)continue;const gates=relationGates(rev,id=>latestCandidate(batch,source.id,id));batch.candidates=batch.candidates.map(c=>{if(c.sourceId!==source.id)return c;const next=[...c.gates.filter(g=>g.id!=="independent-angle"&&!g.id.startsWith("margin:")&&!g.id.startsWith("aspect-relation:")&&!g.id.startsWith("angle:")),...gates];return {...c,gates:next,resolved:next.every(g=>g.pass)};});}
 }
 
 export function regressionNotes(
@@ -1206,9 +1156,11 @@ export function exceptionGroups(batch: BatchState): Array<{ gate: string; source
   const groups = new Map<string, { sourceIds: string[]; filenames: string[] }>();
   for (const source of batch.sources) {
     if (batch.exclusions.includes(source.id)) continue;
-    const candidate = latestCandidate(batch, source.id);
-    if (!candidate || candidate.resolved) continue;
-    const gate = candidate.gates.find((item) => !item.pass)?.id ?? "unresolved";
+    const rev=revisionForSource(batch,source.id);
+    const candidate=latestCandidate(batch,source.id);
+    const issues=rev?inspectRelease(rev,id=>latestCandidate(batch,source.id,id),outputLayers(batch,rev),cropBoundary(rev).id,source.id,batch.evidence,'strict').issues:[];
+    if(rev?!issues.length:!!candidate?.resolved)continue;
+    const gate=candidate?.gates.find(item=>!item.pass)?.id??issues[0]?.kind??'unresolved';
     const group = groups.get(gate) ?? { sourceIds: [], filenames: [] };
     group.sourceIds.push(source.id);
     group.filenames.push(source.filename);
@@ -1338,7 +1290,7 @@ export function applyRemeasure(batch: BatchState, measured: Map<string, { candid
     const unresolved = unresolvedObservation(batch, source);
     if (unresolved) candidates.push(unresolved);
   }
-  return {
+  const next = {
     ...batch,
     candidates,
     evidence: batch.evidence.concat(added),
@@ -1347,7 +1299,8 @@ export function applyRemeasure(batch: BatchState, measured: Map<string, { candid
     exports: [],
     phase: batch.phase === "import" ? "calibrate" : "review",
     instrumentation: { ...batch.instrumentation, remeasures: batch.instrumentation.remeasures + 1 },
-  };
+  } satisfies BatchState;
+  refreshRelationGates(next); return next;
 }
 
 export function latestCandidate(batch: BatchState, sourceId: string, boundaryId?: string): Candidate | null {
@@ -1366,11 +1319,10 @@ export function latestCandidate(batch: BatchState, sourceId: string, boundaryId?
   if (boundaryId) return pool[pool.length - 1];
   const cropId = cropBoundary(revision).id;
   const preferred = pool.filter((candidate) => candidate.boundaryId === cropId);
-  const chosen = preferred.length ? preferred : pool;
-  return chosen[chosen.length - 1];
+  return preferred.at(-1) ?? null;
 }
 
-export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort"): { ok: true; batch: BatchState } | { ok: false; reason: string } {
+export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort", options?: {allowOmissions?:boolean}): { ok: true; batch: BatchState } | { ok: false; reason: string } {
   const revision = activeRevision(batch);
   if (!revision) return { ok: false, reason: "Nothing is calibrated." };
   if (batch.detectionFingerprint !== batchDetectionFingerprint(batch)) {
@@ -1382,76 +1334,35 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
   const included = batch.sources.filter((s) => !batch.exclusions.includes(s.id));
   if (!included.length) return { ok: false, reason: "Every source is excluded." };
   const waived: string[] = [];
+  const authorizedOmissions: NonNullable<FrozenPlan["authorizedOmissions"]> = [];
   const frozenSources: FrozenPlan["sources"] = [];
   for (const source of included) {
-    const sourceRevision = revisionForSource(batch, source.id) ?? revision;
+    const sourceRevision = revisionForSource(batch, source.id);
+    if(!sourceRevision)return {ok:false,reason:`${source.filename}: unresolved calibration profile.`};
     const output = cropBoundary(sourceRevision);
     const layers = outputLayers(batch, sourceRevision);
-    const candidate = latestCandidate(batch, source.id, output.id);
-    if (!candidate) return { ok: false, reason: `${source.filename} has no analysis record for ${output.label}. Run analysis again.` };
-    const mandatory = candidate.gates.filter((g) => g.level === "mandatory" && !g.pass);
-    if (mandatory.length || !candidate.corners || !candidate.homography || !candidate.inverseHomography || !candidate.canvas) {
-      return {
-        ok: false,
-        reason: `${source.filename} has invalid geometry or no mapping. Best effort cannot execute that. ${mandatory.map((g) => g.detail).join(" ")}`,
-      };
+    const lookup=(id:string)=>latestCandidate(batch,source.id,id);
+    const review=inspectRelease(sourceRevision,lookup,layers,output.id,source.id,batch.evidence,decision,options?.allowOmissions??false);
+    if(!review.ok)return {ok:false,reason:`${source.filename}: ${review.blocked.map(x=>x.detail).join(" ")}`};
+    const geom=outputGeometry(sourceRevision,source,lookup,output);
+    if(!geom.ok)return {ok:false,reason:`${source.filename}: ${geom.reason}`};
+    if(geom.coverage<(sourceRevision.acceptance?.minCoverage??0.995)){
+      if(decision==='strict')return {ok:false,reason:`${source.filename}: shared canvas coverage is below the configured minimum.`};
+      waived.push(`${source.id}:shared-canvas-coverage`);
     }
-    const reviewFails = candidate.gates.filter((g) => g.level === "review" && !g.pass);
-    if (reviewFails.length && decision === "strict") {
-      return {
-        ok: false,
-        reason: `${source.filename} is unresolved (${reviewFails.map((g) => g.id).join(", ")}). Adjust it, exclude it, or choose an explicit best-effort release.`,
-      };
-    }
-    if (decision === "best-effort") {
-      for (const gate of reviewFails) waived.push(`${source.id}:${gate.id}`);
-    }
-    if (candidate.aspectProvenance === "unset") {
-      return { ok: false, reason: `${source.filename} has no aspect ratio.` };
-    }
-    for (const boundary of sourceRevision.boundaries) {
-      if (!boundary.enabled || boundary.id === output.id) continue;
-      const layered = layers.some((layer) => layer.enabled && (layer.boundaryId === boundary.id || layer.subtractBoundaryId === boundary.id));
-      const needed = boundary.policy === "required" || boundary.roles.includes("output-critical") || layered;
-      if (!needed) continue;
-      const other = latestCandidate(batch, source.id, boundary.id);
-      if (!other || !other.corners) {
-        if (!needed) continue;
-        return { ok: false, reason: `${source.filename} is missing required ${boundary.label}. Selecting a different crop does not waive it.` };
-      }
-      const invalid = other.gates.filter((gate) => gate.level === "mandatory" && !gate.pass);
-      if (invalid.length) {
-        return { ok: false, reason: `${source.filename} ${boundary.label} has invalid geometry. Best effort cannot execute that.` };
-      }
-      const review = other.gates.filter((gate) => gate.level === "review" && !gate.pass);
-      if (review.length && decision === "strict") {
-        return { ok: false, reason: `${source.filename} ${boundary.label} is unresolved (${review.map((gate) => gate.id).join(", ")}). The crop record being valid does not waive it.` };
-      }
-      if (decision === "best-effort") for (const gate of review) waived.push(`${source.id}:${boundary.id}:${gate.id}`);
-    }
-    const homography = candidate.homography;
-    const canvas = candidate.canvas;
-    const observations = sourceRevision.boundaries.map((boundary) => ({
-      boundaryId: boundary.id,
-      corners: latestCandidate(batch, source.id, boundary.id)?.corners ?? null,
-    }));
-    const builtLayers = sourceLayerPolygons({ layers, observations, homography, canvas });
-    const layerWarnings = builtLayers.missing;
-    if (decision === "strict" && layerWarnings.length) return { ok: false, reason: layerWarnings.join(" ") };
-    frozenSources.push({
-      sourceId: source.id,
-      sha256: source.sha256,
-      candidateId: candidate.id,
-      corners: cloneQuad(candidate.corners),
-      homography: candidate.homography.slice(),
-      inverseHomography: candidate.inverseHomography.slice(),
-      canvas: { ...candidate.canvas },
-      contourPolicy: output.contourPolicy,
-      contour: candidate.contour ? candidate.contour.map((p) => ({ ...p })) : null,
-      warnings: [...candidate.warnings, ...layerWarnings],
-      uncertain: decision === "best-effort" || reviewFails.length > 0 || candidate.aspectProvenance === "estimated",
-      layers: builtLayers.masks,
-    });
+    for(const issue of review.waived)waived.push(issue.id+": "+issue.detail);
+    for(const issue of review.waived.filter(x=>x.kind==='layer-unavailable'))authorizedOmissions.push({sourceId:source.id,layerId:issue.layerId!,detail:issue.detail});
+    const selected=layers.filter(l=>!review.omitted.includes(l.id));
+    const observations=sourceRevision.boundaries.map(b=>({boundaryId:b.id,corners:lookup(b.id)?.corners??null}));
+    const built=sourceLayerPolygons({layers:selected,observations,homography:geom.homography,canvas:geom.canvas});
+    if(built.missing.length)return {ok:false,reason:built.missing.join(" ")};
+    const outputRoles = ["corrected-master", ...built.masks.map(l=>l.role), ...geom.extra.map(l=>l.role)];
+    const canonicalRoles = outputRoles.map(role=>role.trim().toLowerCase());
+    if(canonicalRoles.some(role=>!role)||new Set(canonicalRoles).size!==canonicalRoles.length) return {ok:false,reason:`${source.filename}: output role names must be nonempty and unique, including corrected-master and any selected-crop.`};
+    frozenSources.push({sourceId:source.id,sha256:source.sha256,candidateId:geom.candidate.id,profileId:sourceRevision.profileId,profileRevisionId:sourceRevision.id,
+      perspectiveBoundaryId:sourceRevision.outputGeometry?.perspectiveBoundaryId??output.id,canvasBoundaryId:sourceRevision.outputGeometry?.canvasBoundaryId??output.id,cropBoundaryId:output.id,
+      corners:cloneQuad(geom.candidate.corners!),homography:geom.homography.slice(),inverseHomography:geom.inverse.slice(),canvas:{...geom.canvas},contourPolicy:geom.contourPolicy,contour:geom.contour,
+      warnings:[...geom.candidate.warnings,...review.waived.map(x=>x.detail)],uncertain:decision==='best-effort'||geom.candidate.aspectProvenance==='estimated',layers:[...built.masks,...geom.extra]});
   }
   const plan: FrozenPlan = {
     id: `plan_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1461,6 +1372,7 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
     detectionFingerprint: batch.detectionFingerprint ?? "",
     sources: frozenSources,
     waivedGates: waived,
+    authorizedOmissions,
   };
   return {
     ok: true,
@@ -1481,6 +1393,8 @@ export function batchDisposition(batch: BatchState): {
   let review = 0;
   let invalid = 0;
   for (const source of included) {
+    const rev=revisionForSource(batch,source.id);
+    if(rev){const issues=inspectRelease(rev,id=>latestCandidate(batch,source.id,id),outputLayers(batch,rev),cropBoundary(rev).id,source.id,batch.evidence,'strict').issues;if(issues.some(i=>i.kind==='output-invalid'))invalid++;else if(issues.length)review++;else resolved++;continue;}
     const records = batch.candidates.filter((candidate) => candidate.sourceId === source.id);
     const latest = new Map<string, Candidate>();
     for (const record of records) latest.set(record.boundaryId, record);

@@ -66,6 +66,8 @@ export type BoundaryDef = {
   /** Canonical corners for this boundary. Null means the slot is unresolved, not a guess. */
   corners: Quad | null;
   cornerStatus: CornerStatus;
+  /** Optional dimensionless reference feature, retained when a slot is missing. */
+  referenceMargins?: [number,number,number,number];
   insideSamples: Sample[];
   outsideSamples: Sample[];
   offsetGlobal: number;
@@ -119,6 +121,8 @@ export type CalibrationRevision = {
   orientationTurns: 0 | 1 | 2 | 3;
   /** Review tolerance for one corner in a shared plane. Not a physical measurement. */
   angularToleranceDeg: number;
+  /** Opt-in independent perspective and canvas. Legacy plans use crop for both. */
+  outputGeometry?: { perspectiveBoundaryId: string; canvasBoundaryId: string };
   /** Empty means the corrected master only. Masks do not change analysis. */
   layers: LayerDef[];
   /** Stable across revisions of the same calibration profile. */
@@ -234,6 +238,11 @@ export type FrozenSource = {
   sourceId: string;
   sha256: string;
   candidateId: string;
+  profileRevisionId?: string;
+  profileId?: string;
+  perspectiveBoundaryId?: string;
+  canvasBoundaryId?: string;
+  cropBoundaryId?: string;
   corners: Quad;
   homography: number[];
   inverseHomography: number[];
@@ -254,6 +263,7 @@ export type FrozenPlan = {
   detectionFingerprint: string;
   sources: FrozenSource[];
   waivedGates: string[];
+  authorizedOmissions?: Array<{sourceId:string;layerId:string;detail:string}>;
 };
 
 export type ExportResult = {
@@ -325,6 +335,9 @@ export type AcceptancePolicy = {
   evidenceThreshold: number;
   /** Fraction of the canvas that must have a real source sample. */
   minCoverage: number;
+  marginTolerance?: number;
+  aspectTolerance?: number;
+  allowInferred?: boolean;
 };
 
 export function defaultAcceptance(): AcceptancePolicy {

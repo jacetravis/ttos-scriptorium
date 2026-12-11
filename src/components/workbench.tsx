@@ -94,12 +94,15 @@ export function Workbench() {
 
 function ImportPanel() {
   const importFiles = useScriptorium((s) => s.importFiles);
+  const importVisionConsent=useScriptorium(s=>s.visionConsent);
+  const setImportVisionConsent=useScriptorium(s=>s.setVisionConsent);
   const batch = useScriptorium((s) => s.batch);
   const activeId = useScriptorium((s) => s.activeId);
   const selectSource = useScriptorium((s) => s.selectSource);
   return (
     <section className="flex flex-col gap-3">
       <h2 className="font-display text-xl">Originals</h2>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={importVisionConsent} onChange={e=>setImportVisionConsent(e.target.checked)}/> Allow Grok to receive a reduced thumbnail for geometric proposals (optional)</label>
       <label className="work-button text-center">
         Import images
         <input
@@ -160,6 +163,8 @@ function CalibratePanel() {
   const tool = useScriptorium((s) => s.tool);
   const patchBoundary = useScriptorium((s) => s.patchBoundary);
   const setAcceptance = useScriptorium((s) => s.setAcceptance);
+  const setAngularTolerance=useScriptorium(s=>s.setAngularTolerance);
+  const setOutputGeometry=useScriptorium(s=>s.setOutputGeometry);
   const setOpacity = useScriptorium((s) => s.setOpacity);
   const setTool = useScriptorium((s) => s.setTool);
   const setKnownRatio = useScriptorium((s) => s.setKnownRatio);
@@ -314,20 +319,29 @@ function CalibratePanel() {
       <Slider label="Edge sensitivity" min={0} max={100} value={boundary.sensitivity} onChange={(value) => patchBoundary({ sensitivity: value })} />
       <label className="block text-sm">
         Minimum edge support
-        <input className="field mt-1" type="number" min={0} max={1} step={0.01} value={draft.acceptance?.minEdgeSupport ?? 0.34} onChange={(event) => setAcceptance({ minEdgeSupport: Number(event.target.value) })} />
+        <input className="field mt-1" type="number" min={0} max={1} step={0.01} value={draft.acceptance?.minEdgeSupport ?? 0.34} onChange={(event) => setAcceptance({ minEdgeSupport: event.target.valueAsNumber })} />
       </label>
       <label className="block text-sm">
         Maximum residual, px
-        <input className="field mt-1" type="number" min={0.1} max={50} step={0.1} value={draft.acceptance?.maxResidualPx ?? 6} onChange={(event) => setAcceptance({ maxResidualPx: Number(event.target.value) })} />
+        <input className="field mt-1" type="number" min={0.1} max={50} step={0.1} value={draft.acceptance?.maxResidualPx ?? 6} onChange={(event) => setAcceptance({ maxResidualPx: event.target.valueAsNumber })} />
       </label>
       <label className="block text-sm">
         Evidence threshold
-        <input className="field mt-1" type="number" min={0} max={1} step={0.01} value={draft.acceptance?.evidenceThreshold ?? 0.45} onChange={(event) => setAcceptance({ evidenceThreshold: Number(event.target.value) })} />
+        <input className="field mt-1" type="number" min={0} max={1} step={0.01} value={draft.acceptance?.evidenceThreshold ?? 0.45} onChange={(event) => setAcceptance({ evidenceThreshold: event.target.valueAsNumber })} />
       </label>
       <label className="block text-sm">
         Minimum coverage
-        <input className="field mt-1" type="number" min={0} max={1} step={0.001} value={draft.acceptance?.minCoverage ?? 0.995} onChange={(event) => setAcceptance({ minCoverage: Number(event.target.value) })} />
+        <input className="field mt-1" type="number" min={0} max={1} step={0.001} value={draft.acceptance?.minCoverage ?? 0.995} onChange={(event) => setAcceptance({ minCoverage: event.target.valueAsNumber })} />
       </label>
+      <details className="source"><summary>Advanced geometry and acceptance</summary>
+        <label className="block text-sm">Boundary policy<select className="field" value={boundary.policy} onChange={e=>patchBoundary({policy:e.target.value as "required"|"optional"|"conditional"})}><option value="required">Required</option><option value="optional">Optional</option><option value="conditional">Required when used in output</option></select></label>
+        <label className="block text-sm">Maximum corner disagreement, degrees<input className="field" type="number" min={0} max={45} step={.5} value={draft.angularToleranceDeg} onChange={e=>setAngularTolerance(e.target.valueAsNumber)}/></label>
+        <label className="block text-sm">Normalized margin tolerance<input className="field" type="number" min={0} max={1} step={.01} value={draft.acceptance.marginTolerance??.08} onChange={e=>setAcceptance({marginTolerance:e.target.valueAsNumber})}/></label>
+        <label className="block text-sm">Relative aspect tolerance<input className="field" type="number" min={0} max={1} step={.01} value={draft.acceptance.aspectTolerance??.15} onChange={e=>setAcceptance({aspectTolerance:e.target.valueAsNumber})}/></label>
+        <label className="block text-sm"><input type="checkbox" checked={draft.acceptance.allowInferred??false} onChange={e=>setAcceptance({allowInferred:e.target.checked})}/> Allow inferred geometry as review evidence</label>
+        {(["perspectiveBoundaryId","canvasBoundaryId"] as const).map(role=><label className="block text-sm" key={role}>{role==="perspectiveBoundaryId"?"Perspective reference (ratio applies here)":"Master canvas"}<select className="field" value={draft.outputGeometry?.[role]??draft.boundaries.find(b=>b.roles.includes("crop"))?.id??boundary.id} onChange={e=>setOutputGeometry(role,e.target.value)}>{draft.boundaries.filter(b=>b.enabled).map(b=><option key={b.id} value={b.id}>{b.label}</option>)}</select></label>)}
+        <p className="text-sm text-muted">A separate crop is exported as a tight derived region of the shared master. Independent canvas and crop currently use rectangular contours.</p>
+      </details>
       <Slider label="Color tolerance" min={0} max={100} value={boundary.colorTolerance} onChange={(value) => patchBoundary({ colorTolerance: value })} />
       <Slider label="Search radius" min={2} max={24} value={boundary.searchRadius} onChange={(value) => patchBoundary({ searchRadius: value })} />
       <div className="flex flex-wrap gap-2 text-sm">
@@ -433,6 +447,8 @@ function CalibratePanel() {
 }
 
 function AnalyzePanel() {
+  const cancelAnalysis = useScriptorium((s) => s.cancelAnalysis);
+  const analyzing = useScriptorium((s) => s.busy?.startsWith("Analyzing originals") ?? false);
   const batch = useScriptorium((s) => s.batch);
   const draft = useScriptorium((s) => s.draft);
   const setPasses = useScriptorium((s) => s.setPasses);
@@ -441,7 +457,7 @@ function AnalyzePanel() {
     <section className="flex flex-col gap-3">
       <h2 className="font-display text-xl">Analysis</h2>
       <p className="text-sm text-muted">
-        Each pass remeasures the originals and writes only ledger numbers. A later pass replaces corners only when edge support improves. Passes do not yet share a baseline across images.
+        Each pass remeasures the originals and writes only ledger numbers. A later pass replaces corners only when edge support improves. Later passes may use measured collective geometry to guide searches.
       </p>
       <Slider label="Passes" min={1} max={10} value={batch.passesRequested} onChange={(value) => setPasses(value, batch.earlyStop)} />
       <label className="flex items-center gap-2 text-sm">
@@ -450,10 +466,11 @@ function AnalyzePanel() {
           checked={batch.earlyStop}
           onChange={(event) => setPasses(batch.passesRequested, event.target.checked)}
         />
-        Stop when support changes by under 0.01 and corners move under 0.5 px
+        Early stop for single-boundary analysis only; multi-boundary analysis runs the requested passes
       </label>
       {detectionStale(batch, draft) ? <p className="text-sm text-brass">Detection settings changed. Run analysis before freezing.</p> : null}
-      <button type="button" className="work-button stage-on" onClick={() => void runAnalysis()}>Run analysis</button>
+      <button type="button" className="work-button stage-on" disabled={analyzing} onClick={() => void runAnalysis()}>Run analysis</button>
+      {analyzing ? <button type="button" className="work-button" onClick={cancelAnalysis}>Cancel analysis</button> : null}
       {batch.stopReport ? <p className="text-sm text-muted">{batch.stopReport}</p> : null}
     </section>
   );
@@ -570,6 +587,7 @@ function FinalizePanel() {
   const patchLayer = useScriptorium((s) => s.patchLayer);
   const removeLayer = useScriptorium((s) => s.removeLayer);
   const [effort, setEffort] = useState(false);
+  const [omit,setOmit]=useState(false);
   const blocked = detectionStale(batch, draft) || geometryStale(batch, draft);
   const outer = draft?.boundaries.filter((boundary) => boundary.corners).sort((a, b) => Math.abs((b.corners![2].x - b.corners![0].x) * (b.corners![2].y - b.corners![0].y)) - Math.abs((a.corners![2].x - a.corners![0].x) * (a.corners![2].y - a.corners![0].y)))[0];
   const enabled = draft?.layers.filter((layer) => layer.enabled) ?? [];
@@ -645,8 +663,9 @@ function FinalizePanel() {
         <input type="checkbox" checked={effort} onChange={(event) => setEffort(event.target.checked)} />
         Best-effort release
       </label>
+      {effort ? <label className="text-sm"><input type="checkbox" checked={omit} onChange={e=>setOmit(e.target.checked)}/> Authorize omission of unavailable independent layers (recorded in report; never omit a declared partition member).</label> : null}
       {blocked ? <p className="text-sm text-brass">Measurements are stale. Run analysis again.</p> : null}
-      <button type="button" className="work-button stage-on" disabled={blocked} onClick={() => freeze(effort ? "best-effort" : "strict")}>
+      <button type="button" className="work-button stage-on" disabled={blocked} onClick={() => freeze(effort ? "best-effort" : "strict",effort&&omit)}>
         Freeze plan
       </button>
     </section>
@@ -654,6 +673,10 @@ function FinalizePanel() {
 }
 
 function ExportPanel() {
+  const cancelExecution = useScriptorium((s) => s.cancelExecution);
+  const exportBusy = useScriptorium((s) => s.busy?.startsWith("Staging verified archive") ?? false);
+  const releaseArchive = useScriptorium((s) => s.releaseArchive);
+  const hasStagedArchive = useScriptorium((s) => s.hasStagedArchive);
   const batch = useScriptorium((s) => s.batch);
   const execute = useScriptorium((s) => s.execute);
   const showPreview = useScriptorium((s) => s.showPreview);
@@ -678,7 +701,9 @@ function ExportPanel() {
         <input type="checkbox" checked={originalsToo} onChange={(event) => setOriginalsToo(event.target.checked)} />
         Include the original files in the archive
       </label>
-      <button type="button" className="work-button stage-on" disabled={!plan} onClick={() => void execute({ includeOriginals: originalsToo })}>
+      {exportBusy ? <button type="button" className="work-button" onClick={cancelExecution}>Cancel export</button> : null}
+      {hasStagedArchive ? <button type="button" className="work-button" onClick={() => void releaseArchive()}>Release staging file after download</button> : null}
+      <button type="button" className="work-button stage-on" disabled={!plan || exportBusy || hasStagedArchive} onClick={() => void execute({ includeOriginals: originalsToo })}>
         Execute and download
       </button>
       {batch.exports.length ? (

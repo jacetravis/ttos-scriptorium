@@ -56,6 +56,7 @@ export function Viewport() {
   });
   const drawRef = useRef<() => void>(() => {});
   const activeId = useScriptorium((s) => s.activeId);
+  const decodedEpoch = useScriptorium((s) => s.decodedEpoch);
   const viewTurns = useScriptorium((s) => s.batch.sources.find((source) => source.id === s.activeId)?.viewTurns ?? 0);
   const opacity = useScriptorium((s) => s.opacity);
   const tool = useScriptorium((s) => s.tool);
@@ -93,7 +94,7 @@ export function Viewport() {
     observer.observe(wrap);
     return () => observer.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId, viewTurns]);
+  }, [activeId, viewTurns, decodedEpoch]);
 
   useEffect(() => {
     draw();
@@ -461,6 +462,7 @@ function bitmapFor(id: string, raster: { width: number; height: number; data: Ui
   canvas.width = raster.width;
   canvas.height = raster.height;
   canvas.getContext("2d")?.putImageData(new ImageData(new Uint8ClampedArray(raster.data), raster.width, raster.height), 0, 0);
+  bitmaps.clear(); // retain only the active display bitmap
   bitmaps.set(id, canvas);
   return canvas;
 }

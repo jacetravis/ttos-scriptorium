@@ -1,7 +1,10 @@
+import { checkedAcceptance } from "./rc2-review.ts";
 import { create } from "zustand";
-import { thumbnailJpeg, decodeOriginal, rasterToPng, verifyPng } from "./decode.ts";
-import { attachExports, executeFrozenPlan, type ExecutedOutput } from "./execute.ts";
-import { applyOrientation, claimArchivePath, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeometryIsStale, sanitizeZipName, sha256Hex, sourceId, zipStore } from "./io.ts";
+import { thumbnailJpeg, decodeOriginal } from "./decode.ts";
+import { attachExports } from "./execute.ts";
+import { stageBatchExport, type BatchExportResult } from "./batch-export.ts";
+import { clearPrivateArchives } from "./archive-stage.ts";
+import { applyOrientation, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeometryIsStale, sha256Hex, sourceId } from "./io.ts";
 import { viewToCanonical } from "./geometry.ts";
 import { defaultQuad, judgeSnap } from "./detect.ts";
 import { clearBitmapCache } from "./caches.ts";
@@ -33,7 +36,7 @@ import {
   tryFreeze,
 } from "./plan.ts";
 import { resampleMaster, telemetry } from "./resample.ts";
-import { deleteWorkspaceStorage, sessionDelete, sessionGet, sessionSet } from "./session.ts";
+import { deleteWorkspaceStorage, sessionGet, sessionSet } from "./session.ts";
 import type { Anchor, BatchState, BoundaryDef, BoundaryLocks, CalibrationRevision, CountMode, LayerDef, Quad, Raster } from "./types.ts";
 import { PROMPT_VERSION, VISION_MODEL } from "./types.ts";
 import { proposeBoundary, visionAvailability } from "./vision.ts";
@@ -43,7 +46,7 @@ import { parseVisionProposal } from "./vision-validate.ts";
 
 export type Stage = "import" | "calibrate" | "analyze" | "review" | "finalize" | "export";
 
-type Original = { bytes: ArrayBuffer; raster: Raster | null; filename: string };
+type Original = { raster: Raster | null; filename: string };
 
 const originals = new Map<string, Original>();
 const decodedOrder: string[] = [];
@@ -51,6 +54,18 @@ let activePhotoId: string | null = null;
 const visionCache = new Map<string, string>();
 let previewRaster: Raster | null = null;
 let workspaceGeneration = 1;
+const decoding = new Map<string, Promise<Raster | null>>();
+let exportAbort: AbortController | null = null;
+let exportTask: Promise<void> | null = null;
+let resetting = false;
+let analysisAbort = new AbortController();
+let analysisRunning = false;
+const offeredArchives = new Map<string, () => Promise<void>>();
+async function readOriginalBytes(id: string): Promise<ArrayBuffer> {
+  const bytes = await sessionGet<ArrayBuffer>(`bytes:${id}`);
+  if (!bytes) throw new Error(`Original ${id} is missing from browser storage. Reimport the source.`);
+  return bytes;
+}
 
 function boundaryProgress(label: string, set: (partial: { busy: string }) => void, gen: number) {
   return async (done: number, total: number) => {
@@ -89,20 +104,34 @@ function evictDecoded(keep: Set<string>) {
 async function ensureDecoded(id: string): Promise<Raster | null> {
   const item = originals.get(id);
   if (!item) return null;
+  const gen = workspaceGeneration;
   if (!item.raster) {
-    const decoded = await decodeOriginal(item.bytes);
-    item.raster = decoded.raster;
+    const existing = decoding.get(id);
+    if (existing) return existing;
+    const task = (async () => {
+      const bytes = await readOriginalBytes(id);
+      const decoded = await decodeOriginal(bytes);
+      if (gen !== workspaceGeneration || originals.get(id) !== item) return null;
+      item.raster = decoded.raster;
+      touchDecoded(id);
+      evictDecoded(new Set([id, ...(activePhotoId ? [activePhotoId] : [])]));
+      if (activePhotoId === id) useScriptorium.setState(state => ({ decodedEpoch: state.decodedEpoch + 1 }));
+      return item.raster;
+    })();
+    decoding.set(id, task);
+    try { return await task; } finally { if (decoding.get(id) === task) decoding.delete(id); }
   }
   touchDecoded(id);
-  const keep = new Set<string>([id]);
-  if (activePhotoId) keep.add(activePhotoId);
-  evictDecoded(keep);
+  evictDecoded(new Set([id, ...(activePhotoId ? [activePhotoId] : [])]));
   return item.raster;
 }
 
 function analysisPool() {
+  if (!analysisRunning && analysisAbort.signal.aborted) analysisAbort = new AbortController();
   return {
+    signal: analysisAbort.signal,
     acquire(id: string) {
+      this.signal.throwIfAborted();
       return ensureDecoded(id);
     },
     release(id: string) {
@@ -144,6 +173,11 @@ type WorkState = {
   resetPrompt: boolean;
   liveQuad: Quad | null;
   restored: boolean;
+  decodedEpoch: number;
+  cancelExecution: () => void;
+  cancelAnalysis: () => void;
+  releaseArchive: () => Promise<void>;
+  hasStagedArchive: boolean;
   boot: () => Promise<void>;
   setStage: (stage: Stage) => void;
   setOpacity: (opacity: number) => void;
@@ -168,7 +202,9 @@ type WorkState = {
   runAnalysis: () => Promise<void>;
   exclude: (id: string, excluded: boolean) => void;
   askVision: () => Promise<void>;
-  freeze: (decision: "strict" | "best-effort") => void;
+  freeze: (decision: "strict" | "best-effort", allowOmissions?:boolean) => void;
+  setOutputGeometry: (role:"perspectiveBoundaryId"|"canvasBoundaryId",id:string) => void;
+  setAngularTolerance: (value:number)=>void;
   setComplement: () => void;
   useAsReference: () => void;
   forkProfile: (name: string, sourceId?: string, groupIds?: string[]) => void;
@@ -226,7 +262,7 @@ async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "
   try {
     if (gen !== workspaceGeneration) return;
     await sessionSet("ledger", payload);
-    if (gen !== workspaceGeneration) await sessionDelete("ledger");
+    // Reset is queued after writes already submitted. Never delete a newer generation ledger here.
   } catch {
     /* session storage is optional; the in-memory ledger still works */
   }
@@ -235,13 +271,7 @@ async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "
 async function rememberBytes(gen: number, id: string, bytes: ArrayBuffer) {
   if (gen !== workspaceGeneration) return;
   await sessionSet(`bytes:${id}`, bytes);
-  if (gen !== workspaceGeneration) await sessionDelete(`bytes:${id}`);
-}
-
-function rasters(): Map<string, Raster> {
-  return new Map(
-    [...originals.entries()].flatMap(([id, value]) => (value.raster ? [[id, value.raster] as const] : [])),
-  );
+  // Reset serializes workspace deletion after already submitted writes.
 }
 
 async function localizeExtent(
@@ -310,35 +340,38 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   error: null,
   note: null,
   visionConfigured: null,
-  visionConsent: true,
+  visionConsent: false,
   activeBoundaryId: null,
   resetPrompt: false,
   liveQuad: null,
   restored: false,
+  decodedEpoch: 0,
+  cancelExecution: () => exportAbort?.abort(new DOMException("Export cancelled", "AbortError")),
+  cancelAnalysis: () => analysisAbort.abort(new DOMException("Analysis cancelled", "AbortError")),
+  hasStagedArchive: false,
+  releaseArchive: async () => { try { for (const cleanup of [...offeredArchives.values()]) await cleanup(); set({ hasStagedArchive: false }); } catch (err) { set({ error: err instanceof Error ? err.message : "Could not remove staged archive." }); } },
   boot: async () => {
+    const gen = workspaceGeneration;
     const visionPromise = visionAvailability()
       .then((availability) => availability)
       .catch(() => null);
     try {
       const saved = await sessionGet<Persisted>("ledger");
+      if (gen !== workspaceGeneration) return;
       if (!saved?.batch) {
         set({ restored: true });
       } else {
-      const decodedById = new Map<string, Awaited<ReturnType<typeof decodeOriginal>>>();
-      for (const source of saved.batch.sources) {
-        const bytes = await sessionGet<ArrayBuffer>(`bytes:${source.id}`);
-        if (!bytes) continue;
-        const decoded = await decodeOriginal(bytes);
-        decodedById.set(source.id, decoded);
-        originals.set(source.id, { bytes, raster: decoded.raster, filename: source.filename });
-      }
       const present = [];
       let dropped = false;
       const anchors = { ...saved.batch.anchors };
       const droppedIds = new Set<string>();
       for (const source of saved.batch.sources) {
-        const decoded = decodedById.get(source.id);
-        if (!decoded) continue;
+        const bytes = await readOriginalBytes(source.id);
+        if (gen !== workspaceGeneration) return;
+        if (await sha256Hex(bytes) !== source.sha256) throw new Error(`Stored original checksum changed: ${source.filename}`);
+        const decoded = await decodeOriginal(bytes);
+        if (gen !== workspaceGeneration) return;
+        originals.set(source.id, { raster: null, filename: source.filename });
         const stale = restoredGeometryIsStale(source, decoded.raster);
         if (stale) {
           dropped = true;
@@ -382,6 +415,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ restored: true, error: "The saved session could not be read. You can import again." });
     }
     const availability = await visionPromise;
+    if (gen !== workspaceGeneration) return;
     if (!availability) {
       set({ visionConfigured: false });
       return;
@@ -402,16 +436,23 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   setOpacity: (opacity) => set({ opacity }),
   setTool: (tool) => set({ tool }),
   selectSource: (id) => {
-    const { batch, draft, activeBoundaryId } = get();
+    const state=get();let batch=state.batch;
+    const assigned=revisionForSource(batch,id);
+    if(!assigned){set({error:"This photograph has no valid calibration profile."});return;}
+    const switching=state.draft?.profileId!==assigned.profileId;
+    if(switching&&state.draft){const saved=activeRevision(batch);if(!saved||JSON.stringify(saved)!==JSON.stringify(state.draft)){batch=commit(batch,state.draft).batch;batch={...batch,detectionFingerprint:null,frozen:null,exports:[]};}}
+    const draft=switching?{...structuredClone(assigned),layers:batch.composition??assigned.layers}:state.draft;
+    const activeBoundaryId=switching?primaryBoundary(assigned).id:state.activeBoundaryId;
+    if(switching){batch={...batch,activeRevisionId:assigned.id};set({draft,batch,activeBoundaryId});void persist(get());}
     const boundaryId = activeBoundaryId ?? draft?.boundaries[0]?.id;
     const primaryId = draft ? primaryBoundary(draft).id : boundaryId;
     const anchor = draft && boundaryId && primaryId ? anchorFor(batch.anchors, id, boundaryId, primaryId) : undefined;
     const candidate = boundaryId ? latestCandidate(batch, id, boundaryId) : latestCandidate(batch, id);
     set({ activeId: id, liveQuad: anchor?.quad ?? candidate?.corners ?? null });
-    activePhotoId = id;
-    void ensureDecoded(id);
+    // Active-image subscription below owns lazy decode and viewport notification.
   },
   importFiles: async (files) => {
+    if (resetting || exportTask) return;
     const gen = workspaceGeneration;
     set({ busy: "Reading originals", error: null });
     const state = get();
@@ -427,11 +468,12 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         const sha = await sha256Hex(bytes);
         const decoded = await decodeOriginal(bytes);
         const id = sourceId(sha, batch.sources.length + 1);
-        originals.set(id, { bytes, raster: decoded.raster, filename: file.name });
-        activePhotoId = id;
-        evictDecoded(new Set([id]));
+        if (gen !== workspaceGeneration) return;
         await rememberBytes(gen, id, bytes);
         if (gen !== workspaceGeneration) return;
+        originals.set(id, { raster: decoded.raster, filename: file.name });
+        touchDecoded(id);
+        evictDecoded(new Set([id, ...(activePhotoId ? [activePhotoId] : [])]));
         batch = {
           ...batch,
           sources: [
@@ -484,6 +526,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     let visionBatch = committed.batch;
     if (!plan.call) visionDetail = plan.reason;
     if (plan.call && reference && referenceId) {
+      await ensureDecoded(referenceId);
+      if (gen !== workspaceGeneration) return;
       const original = originals.get(referenceId);
       if (original) {
         const located = await localizeExtent(reference, original, expectationKey);
@@ -496,7 +540,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       }
     }
     if (gen !== workspaceGeneration) return;
-    const analyzed = await analyzeBatch(
+    const analyzed = await safeAnalyzeBatch(
       visionBatch,
       analysisPool(),
       visionBatch.passesRequested || 1,
@@ -504,6 +548,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       proposals,
       boundaryProgress("Measuring boundaries", set, gen),
     );
+    if (!analyzed) return;
     if (gen !== workspaceGeneration) return;
     const activeId = firstNew ?? get().activeId ?? analyzed.batch.sources[0]?.id ?? null;
     const corners = activeId ? latestCandidate(analyzed.batch, activeId)?.corners ?? null : null;
@@ -554,11 +599,14 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       },
     });
   },
+  setAngularTolerance: (value)=>{const draft=get().draft;if(!draft||!Number.isFinite(value)||value<0||value>45)return;set({draft:{...draft,angularToleranceDeg:value},batch:{...get().batch,detectionFingerprint:null,frozen:null,exports:[]}});},
+  setOutputGeometry: (role,id)=>{const draft=get().draft;if(!draft||!draft.boundaries.some(b=>b.id===id&&b.enabled))return;const crop=draft.boundaries.find(b=>b.enabled&&b.roles.includes("crop"))??primaryBoundary(draft);set({draft:{...draft,outputGeometry:{perspectiveBoundaryId:crop.id,canvasBoundaryId:crop.id,...draft.outputGeometry,[role]:id}},batch:{...get().batch,frozen:null,exports:[],detectionFingerprint:null},note:"Shared-plane selection changed. Run analysis again before freezing."});},
   setAcceptance: (patch) => {
     const draft = get().draft;
     if (!draft) return;
+    let acceptance: typeof draft.acceptance; try{acceptance=checkedAcceptance({...draft.acceptance,...patch});}catch(e){set({error:e instanceof Error?e.message:"Invalid acceptance setting."});return;}
     set({
-      draft: { ...draft, acceptance: { ...draft.acceptance, ...patch } },
+      draft: { ...draft, acceptance },
       batch: { ...get().batch, frozen: null, exports: [], detectionFingerprint: null },
       note: "Review thresholds changed. Run analysis again. This is not a probability.",
     });
@@ -648,7 +696,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       nextBatch = countVision(get().batch, located);
     }
     if (gen !== workspaceGeneration) return;
-    const analyzed = await analyzeBatch(nextBatch, analysisPool(), 1, false, proposals, boundaryProgress("Detecting the boundary again", set, gen));
+    const analyzed = await safeAnalyzeBatch(nextBatch, analysisPool(), 1, false, proposals, boundaryProgress("Detecting the boundary again", set, gen));
+    if (!analyzed) return;
     if (gen !== workspaceGeneration) return;
     const corners = latestCandidate(analyzed.batch, state.activeId)?.corners ?? null;
     const evidence = analyzed.batch.evidence.filter((item) => item.sourceId === state.activeId).at(-1);
@@ -774,7 +823,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const committed = commit(state.batch, state.draft);
     await new Promise((resolve) => setTimeout(resolve, 20));
     if (gen !== workspaceGeneration) return;
-    const analyzed = await analyzeBatch(
+    const analyzed = await safeAnalyzeBatch(
       committed.batch,
       analysisPool(),
       committed.batch.passesRequested || 1,
@@ -782,6 +831,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       undefined,
       boundaryProgress("Analyzing originals", set, gen),
     );
+    if (!analyzed) return;
     if (gen !== workspaceGeneration) return;
     const corners = state.activeId ? latestCandidate(analyzed.batch, state.activeId)?.corners ?? null : null;
     set({
@@ -792,7 +842,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       busy: null,
       note: [
         analyzed.stopReport ?? `Completed ${analyzed.passesRun} analysis pass${analyzed.passesRun === 1 ? "" : "es"}. No output image was written.`,
-        "Passes remeasure each original. They do not yet learn a shared baseline across the batch.",
+        "Later passes may use supported collective geometry as a search guide; no intermediate extraction is performed.",
         analyzed.batch.boundaryReport,
       ]
         .filter(Boolean)
@@ -889,6 +939,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       profileId,
       profileName: name.trim() || "Condition",
       sourceReferenceId: id,
+      boundaries: draft.boundaries.map(b=>({...b,corners:null,cornerStatus:"empty" as const,insideSamples:[],outsideSamples:[],locks:{...b.locks,anchors:false,samples:false}})),
     });
     const members = (groupIds?.length ? groupIds : [id]).filter((member) => batch.sources.some((source) => source.id === member));
     const assignments = { ...(batch.assignments ?? {}) };
@@ -991,8 +1042,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       batch: { ...get().batch, composition: layers, frozen: null, exports: [] },
     });
   },
-  freeze: (decision) => {
-    const result = tryFreeze(get().batch, decision);
+  freeze: (decision,allowOmissions) => {
+    if(detectionStale(get().batch,get().draft)||geometryStale(get().batch,get().draft)){set({error:"Run analysis after changing settings."});return;}
+    const result = tryFreeze(get().batch, decision, {allowOmissions});
     if (!result.ok) {
       set({ error: result.reason });
       return;
@@ -1002,93 +1054,51 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     void persist(get());
   },
   execute: async (options) => {
+    if (exportTask || resetting) return;
+    if (offeredArchives.size) { set({ error: "Finish saving the previous archive and release its staging file before exporting again." }); return; }
     const gen = workspaceGeneration;
-    const plan = get().batch.frozen;
-    if (!plan) {
-      set({ error: "Freeze a plan before execution." });
-      return;
+    const state = get();
+    const plan = state.batch.frozen;
+    if (!plan) { set({ error: "Freeze a plan before execution." }); return; }
+    if (detectionStale(state.batch, state.draft) || geometryStale(state.batch, state.draft)) {
+      set({ error: "The frozen plan is stale. Reanalyze and freeze again." }); return;
     }
-    set({ busy: "Executing from originals", error: null });
-    try {
-      const verified: Array<Omit<ExecutedOutput, "raster"> & { status: "verified" | "failed" }> = [];
-      for (const item of plan.sources) {
-        if (gen !== workspaceGeneration) return;
-        const raster = await ensureDecoded(item.sourceId);
-        const record = originals.get(item.sourceId);
-        if (!raster || !record) throw new Error(`Missing original for ${item.sourceId}.`);
-        const one = new Map([[item.sourceId, { raster, filename: record.filename, sha256: get().batch.sources.find((source) => source.id === item.sourceId)?.sha256 ?? "" }]]);
-        const executed = await executeFrozenPlan({ ...plan, sources: [item] }, one, rasterToPng);
-        for (const output of executed.outputs) {
-          const problem = await verifyPng(output.pngBytes, output.raster);
-          if (gen !== workspaceGeneration) return;
-          const { raster: _raster, ...rest } = output;
-          verified.push({ ...rest, status: problem ? "failed" : output.status, warnings: problem ? [...output.warnings, problem] : output.warnings });
-        }
-        if (item.sourceId !== activePhotoId) {
-          const held = originals.get(item.sourceId);
-          if (held) held.raster = null;
-        }
-      }
-      if (gen !== workspaceGeneration) return;
-      if (verified.some((item) => item.status === "failed")) {
-        set({
-          busy: null,
-          error: "Execution failed verification. No collection was released. You can retry from the originals.",
-          batch: {
-            ...get().batch,
-            instrumentation: { ...get().batch.instrumentation, finalResamples: telemetry.finalResamples },
-          },
+    const controller = new AbortController();
+    exportAbort = controller;
+    const before = telemetry.finalResamples;
+    const assertCurrent = () => {
+      controller.signal.throwIfAborted();
+      if (gen !== workspaceGeneration || get().batch.frozen !== plan) throw new Error("Workspace or frozen plan changed. Export cancelled.");
+    };
+    const job = (async () => {
+      let result: BatchExportResult | undefined;
+      let offered = false;
+      try {
+        set({ busy: "Staging verified archive", error: null });
+        const info = state.batch.sources.map(source => {
+          const revision = revisionForSource(state.batch, source.id);
+          return { id: source.id, filename: source.filename, sha256: source.sha256, profileId: revision?.profileId ?? null, profileRevisionId: revision?.id ?? null, profileName: revision?.profileName ?? null };
         });
-        return;
+        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: !!options?.includeOriginals, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
+          progress: (done, total) => { assertCurrent(); set({ busy: `Staging verified archive ${done} of ${total}` }); },
+        });
+        assertCurrent();
+        offerStagedArchive(result, `scriptorium-${plan.id}.zip`);
+        offered = true;
+        const next = attachExports(get().batch, result.outputs);
+        telemetry.finalResamples = before + result.resamples;
+        next.instrumentation.finalResamples = telemetry.finalResamples;
+        next.instrumentation.previewResamples = telemetry.previewResamples;
+        set({ batch: next, hasStagedArchive: true, busy: null, stage: "export", note: "Archive verified; browser download requested. Original bytes were not changed." });
+        await persist(get());
+      } catch (err) {
+        if (gen === workspaceGeneration) set({ busy: null, error: err instanceof Error ? err.message : "Execution failed." });
+      } finally {
+        if (result && !offered) await result.stage.dispose().catch(() => {});
       }
-      const usedNames = new Set<string>();
-      for (const item of verified) item.filename = claimArchivePath(usedNames, item.filename);
-      const files = verified.map((item) => ({ name: item.filename, data: item.pngBytes }));
-      const manifest = {
-        application: "The Scriptorium",
-        planId: plan.id,
-        decision: plan.decision,
-        fullyValidated: plan.decision === "strict" && verified.every((item) => !item.uncertain),
-        note: "Each master was sampled once from the immutable original. Missing source pixels are transparent. Content was not regenerated.",
-        outputs: verified.map(({ pngBytes: _png, ...rest }) => rest),
-      };
-      const manifestName = claimArchivePath(usedNames, "manifest.json");
-      files.push({ name: manifestName, data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)) });
-      const quality = {
-        application: "The Scriptorium",
-        planId: plan.id,
-        decision: plan.decision,
-        waivedGates: plan.waivedGates,
-        resampling: "One geometric resampling per included master. Layers are masks of that master. Decoded masters are released after verification. Encoded PNG bytes stay until the ZIP is built.",
-        png: "Straight alpha, filter 0. Not written through canvas premultiplication. A browser may still premultiply when it displays the file.",
-        outputs: verified.map(({ pngBytes: _png, ...rest }) => {
-          const profile = revisionForSource(get().batch, rest.sourceId);
-          return { ...rest, profileId: profile?.profileId ?? null, profileRevisionId: profile?.id ?? null, profileName: profile?.profileName ?? null };
-        }),
-      };
-      const qualityName = claimArchivePath(usedNames, "quality-report.json");
-      files.push({ name: qualityName, data: new TextEncoder().encode(JSON.stringify(quality, null, 2)) });
-      if (options?.includeOriginals) {
-        for (const item of plan.sources) {
-          const original = originals.get(item.sourceId);
-          const record = get().batch.sources.find((source) => source.id === item.sourceId);
-          if (!original || !record) continue;
-          const name = claimArchivePath(usedNames, `originals/${sanitizeZipName(record.filename)}`);
-          files.push({ name, data: new Uint8Array(original.bytes) });
-        }
-      }
-      if (gen !== workspaceGeneration) return;
-      const zip = zipStore(files, { finalized: true });
-      downloadBlob(new Blob([Uint8Array.from(zip)], { type: "application/zip" }), `scriptorium-${plan.id}.zip`);
-      const next = attachExports(get().batch, verified.map(({ pngBytes: _p, ...rest }) => rest));
-      next.instrumentation.finalResamples = telemetry.finalResamples;
-      next.instrumentation.previewResamples = telemetry.previewResamples;
-      set({ batch: next, busy: null, stage: "export", note: "Export verified and downloaded. Original hashes were not changed." });
-      await persist(get());
-    } catch (err) {
-      if (gen !== workspaceGeneration) return;
-      set({ busy: null, error: err instanceof Error ? err.message : "Execution failed." });
-    }
+    })();
+    exportTask = job;
+    try { await job; } finally { if (exportTask === job) { exportTask = null; exportAbort = null; } }
   },
   showPreview: () => {
     const { activeId, batch } = get();
@@ -1261,7 +1271,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       }
       const committed = commit({ ...batch, frozen: null, exports: [], detectionFingerprint: null }, current);
       set({ busy: "Measuring the batch 0 of 100", draft: committed.draft, batch: committed.batch });
-      const analyzed = await analyzeBatch(committed.batch, analysisPool(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
+      const analyzed = await safeAnalyzeBatch(committed.batch, analysisPool(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
+      if (!analyzed) return;
       if (gen !== workspaceGeneration) return;
       const active = current.boundaries.find((item) => item.id === get().activeBoundaryId) ?? current.boundaries[0];
       set({
@@ -1305,7 +1316,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     let analyzed: Awaited<ReturnType<typeof analyzeBatch>> | null = null;
     if (scope === "all") {
       set({ busy: "Measuring the batch 0 of 100", draft: committed.draft, batch: committed.batch });
-      analyzed = await analyzeBatch(committed.batch, analysisPool(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
+      analyzed = await safeAnalyzeBatch(committed.batch, analysisPool(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
+      if (!analyzed) return;
       if (gen !== workspaceGeneration) return;
     }
     const qualityNote = `Auto calibration ran ${result.trials.length} measured trials in ${result.elapsedMs} ms. Baseline quality ${result.baselineQuality.toFixed(3)}, chosen ${result.chosenQuality.toFixed(3)}. ${result.keptBaseline ? "Previous settings scored higher and were kept." : "A measured candidate replaced the previous settings."} ${result.searched ? "Settings were searched, not preset." : "Locked parameters were not searched."}`;
@@ -1363,17 +1375,28 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   },
   cancelReset: () => set({ resetPrompt: false, note: "Reset cancelled. The workspace was not changed." }),
   resetWorkspace: async () => {
+    if (resetting) return;
     workspaceGeneration += 1;
     const gen = workspaceGeneration;
     set({ busy: "Clearing the workspace", resetPrompt: false, error: null });
+    resetting = true;
+    analysisAbort.abort(new DOMException("Workspace reset", "AbortError"));
+    exportAbort?.abort(new DOMException("Workspace reset", "AbortError"));
+    if (exportTask) await exportTask.catch(() => {});
+    for (const cleanup of [...offeredArchives.values()]) await cleanup().catch(() => {});
+    decoding.clear();
+    decodedOrder.length = 0;
+    activePhotoId = null;
     originals.clear();
     visionCache.clear();
     previewRaster = null;
     clearBitmapCache();
     try {
       await deleteWorkspaceStorage();
+      await clearPrivateArchives();
     } catch (err) {
       if (gen !== workspaceGeneration) return;
+      resetting = false;
       set({
         busy: null,
         error: `The workspace could not be cleared${err instanceof Error ? `: ${err.message}` : ""}. It was not marked empty. Try Start Over again.`,
@@ -1381,8 +1404,11 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       return;
     }
     if (gen !== workspaceGeneration) return;
+    resetting = false;
     set({
       batch: emptyBatch(),
+      hasStagedArchive: false,
+      visionConsent: false,
       draft: null,
       stage: "import",
       activeId: null,
@@ -1398,6 +1424,31 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     });
   },
 }));
+
+async function safeAnalyzeBatch(...args: Parameters<typeof analyzeBatch>): Promise<Awaited<ReturnType<typeof analyzeBatch>> | null> {
+  const gen = workspaceGeneration;
+  if (analysisRunning || resetting) {
+    if (!resetting) useScriptorium.setState({ error: "An analysis is already running." });
+    return null;
+  }
+  analysisRunning = true;
+  try { return await analyzeBatch(...args); }
+  catch (err) { if (gen === workspaceGeneration) useScriptorium.setState({ busy: null, error: err instanceof Error ? err.message : "Analysis failed." }); return null; }
+  finally { analysisRunning = false; }
+}
+
+// The active photo can change through selection, restoration, import or profile review.
+useScriptorium.subscribe((state, previous) => {
+  if (resetting || state.activeId === previous.activeId) return;
+  activePhotoId = state.activeId;
+  if (state.activeId) {
+    const id = state.activeId;
+    const gen = workspaceGeneration;
+    void ensureDecoded(id).catch(err => {
+      if (gen === workspaceGeneration && useScriptorium.getState().activeId === id) useScriptorium.setState({ error: err instanceof Error ? err.message : "Could not open source." });
+    });
+  }
+});
 
 let remeasureSerial = 0;
 
@@ -1457,13 +1508,22 @@ function sampleMean(raster: Raster, x: number, y: number, radius: number) {
   return { r: r / n, g: g / n, b: b / n };
 }
 
-function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+function offerStagedArchive(result: BatchExportResult, filename: string) {
+  const url = URL.createObjectURL(result.blob);
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    URL.revokeObjectURL(url);
+    await result.stage.dispose();
+    cleaned = true; offeredArchives.delete(url);
+  };
+  offeredArchives.set(url, cleanup);
+  try {
+    const link = document.createElement("a");
+    link.href = url; link.download = filename; link.click();
+    // Browser does not report when its save finishes. Keep private file backing until the
+    // user resets / reloads; do not delete a large archive while download may still read it.
+  } catch (err) { void cleanup().catch(() => {}); throw err; }
 }
 
 export function detectionStale(batch: BatchState, draft: CalibrationRevision | null): boolean {
