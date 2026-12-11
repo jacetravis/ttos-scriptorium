@@ -268,3 +268,28 @@ export function cohortScales(rows: CohortRow[]): { ok: true; scales: number[] } 
   }
   return { ok: true, scales: [Number(mid.toFixed(4))] };
 }
+
+/** A pair enters the cohort only when both boundaries are measured and one contains the other. Two quads are not enough. */
+export function measuredCohortRows(
+  items: Array<{ sourceId: string; outer: Quad; inner: Quad; raster: Raster; sensitivity: number }>,
+): CohortRow[] {
+  const rows: CohortRow[] = [];
+  for (const item of items) {
+    const outer = measureEdges(item.raster, item.outer, item.sensitivity, 8);
+    const inner = measureEdges(item.raster, item.inner, item.sensitivity, 8);
+    if (!outer || !inner) continue;
+    const supported = (measured: { support: number[]; residualPx: number[] }) =>
+      Math.min(...measured.support) >= 0.42 && measured.residualPx.reduce((sum, value) => sum + value, 0) / 4 <= 4;
+    if (!supported(outer) || !supported(inner)) continue;
+    const relation = relateQuads(item.outer, item.inner);
+    if (relation.containment !== "contains" && relation.containment !== "inside") continue;
+    rows.push({
+      sourceId: item.sourceId,
+      outerArea: Math.abs(polygonArea(item.outer)),
+      innerArea: Math.abs(polygonArea(item.inner)),
+      confident: true,
+      provenance: "direct",
+    });
+  }
+  return rows;
+}

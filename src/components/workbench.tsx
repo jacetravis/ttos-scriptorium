@@ -445,6 +445,7 @@ function ReviewPanel() {
   const batch = useScriptorium((s) => s.batch);
   const selectSource = useScriptorium((s) => s.selectSource);
   const exclude = useScriptorium((s) => s.exclude);
+  const useAsReference = useScriptorium((s) => s.useAsReference);
   const activeId = useScriptorium((s) => s.activeId);
   const summary = batchDisposition(batch);
   return (
@@ -471,6 +472,9 @@ function ReviewPanel() {
             </ul>
             <button type="button" className="work-button mt-2" onClick={() => exclude(source.id, !excluded)}>
               {excluded ? "Include" : "Exclude"}
+            </button>
+            <button type="button" className="work-button mt-2" onClick={() => { selectSource(source.id); useAsReference(); }}>
+              Use as reference
             </button>
           </article>
         );

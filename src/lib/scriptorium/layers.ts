@@ -1,5 +1,5 @@
-import { pointInPoly } from "./geometry.ts";
-import type { Point, Raster } from "./types.ts";
+import { applyH, pointInPoly } from "./geometry.ts";
+import type { LayerDef, Point, Quad, Raster } from "./types.ts";
 
 /**
  * Pixel-center ownership. Regions are listed outer to inner.
@@ -59,7 +59,99 @@ export function compositePartition(layers: Raster[]): Raster {
   return { width, height, data };
 }
 
-/** Unassociated source-over. Disjoint owners reproduce the master because only one layer has alpha. */
+/** Include, optionally with a hole. Unowned and subtracted pixels are canonical transparent black. */
+export function carveMask(master: Raster, include: Point[], subtract: Point[] | null): Raster {
+  const data = new Uint8ClampedArray(master.data.length);
+  const hole = subtract && subtract.length >= 3 ? subtract : null;
+  for (let y = 0; y < master.height; y++) {
+    for (let x = 0; x < master.width; x++) {
+      const px = x + 0.5;
+      const py = y + 0.5;
+      if (include.length < 3 || !pointInPoly(px, py, include)) continue;
+      if (hole && pointInPoly(px, py, hole)) continue;
+      const offset = (y * master.width + x) * 4;
+      data[offset] = master.data[offset];
+      data[offset + 1] = master.data[offset + 1];
+      data[offset + 2] = master.data[offset + 2];
+      data[offset + 3] = master.data[offset + 3];
+    }
+  }
+  return { width: master.width, height: master.height, data };
+}
+
+/** Bounding box of visible pixels. The origin is where this crop sits on the shared canvas. */
+export function tightCrop(raster: Raster): { raster: Raster; originX: number; originY: number } {
+  let minX = raster.width;
+  let minY = raster.height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < raster.height; y++) {
+    for (let x = 0; x < raster.width; x++) {
+      if (raster.data[(y * raster.width + x) * 4 + 3] === 0) continue;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (maxX < 0) return { raster: { width: 1, height: 1, data: new Uint8ClampedArray(4) }, originX: 0, originY: 0 };
+  const width = maxX - minX + 1;
+  const height = maxY - minY + 1;
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const from = ((minY + y) * raster.width + minX) * 4;
+    data.set(raster.data.subarray(from, from + width * 4), y * width * 4);
+  }
+  return { raster: { width, height, data }, originX: minX, originY: minY };
+}
+
+function mapQuad(quad: Quad, homography: number[], canvas: { x0: number; y0: number }): Point[] {
+  return quad.map((point) => {
+    const mapped = applyH(homography, point);
+    return { x: mapped.x - canvas.x0, y: mapped.y - canvas.y0 };
+  });
+}
+
+/**
+ * Layer polygons for one photograph. Corners come from that photograph's observations.
+ * Reference corners are not substituted when this photograph has no measurement.
+ */
+export function sourceLayerPolygons(input: {
+  layers: LayerDef[];
+  observations: Array<{ boundaryId: string; corners: Quad | null }>;
+  homography: number[] | null;
+  canvas: { x0: number; y0: number } | null;
+}): { masks: Array<{ role: string; polygon: Point[]; subtract: Point[] | null; tight: boolean }>; missing: string[] } {
+  const missing: string[] = [];
+  const masks: Array<{ role: string; polygon: Point[]; subtract: Point[] | null; tight: boolean }> = [];
+  const homography = input.homography;
+  const canvas = input.canvas;
+  for (const layer of input.layers) {
+    if (!layer.enabled) continue;
+    if (!homography || !canvas) {
+      missing.push(`${layer.role} has no mapping on this photograph and was not exported.`);
+      continue;
+    }
+    const include = input.observations.find((item) => item.boundaryId === layer.boundaryId)?.corners ?? null;
+    if (!include) {
+      missing.push(`${layer.role} has no measured boundary on this photograph and was not exported.`);
+      continue;
+    }
+    let subtract: Point[] | null = null;
+    if (layer.subtractBoundaryId) {
+      const hole = input.observations.find((item) => item.boundaryId === layer.subtractBoundaryId)?.corners ?? null;
+      if (!hole) {
+        missing.push(`${layer.role} is missing the boundary it subtracts on this photograph.`);
+        continue;
+      }
+      subtract = mapQuad(hole, homography, canvas);
+    }
+    masks.push({ role: layer.role, polygon: mapQuad(include, homography, canvas), subtract, tight: !!layer.tight });
+  }
+  return { masks, missing };
+}
+
+/** Straight (unassociated) source-over. RGB is not premultiplied in storage. */
 export function compositeOver(layers: Raster[]): Raster {
   if (!layers.length) throw new Error("No layers to compose.");
   const { width, height } = layers[0];
@@ -67,13 +159,15 @@ export function compositeOver(layers: Raster[]): Raster {
   for (const layer of layers) {
     if (layer.width !== width || layer.height !== height) throw new Error("Layer canvas does not match the master.");
     for (let index = 0; index < data.length; index += 4) {
-      const alpha = layer.data[index + 3] / 255;
-      if (alpha <= 0) continue;
-      const keep = 1 - alpha;
-      data[index] = Math.round(layer.data[index] * alpha + data[index] * keep);
-      data[index + 1] = Math.round(layer.data[index + 1] * alpha + data[index + 1] * keep);
-      data[index + 2] = Math.round(layer.data[index + 2] * alpha + data[index + 2] * keep);
-      data[index + 3] = Math.round(layer.data[index + 3] + data[index + 3] * keep);
+      const srcA = layer.data[index + 3] / 255;
+      if (srcA <= 0) continue;
+      const dstA = data[index + 3] / 255;
+      const outA = srcA + dstA * (1 - srcA);
+      if (outA <= 0) continue;
+      data[index] = Math.round((layer.data[index] * srcA + data[index] * dstA * (1 - srcA)) / outA);
+      data[index + 1] = Math.round((layer.data[index + 1] * srcA + data[index + 1] * dstA * (1 - srcA)) / outA);
+      data[index + 2] = Math.round((layer.data[index + 2] * srcA + data[index + 2] * dstA * (1 - srcA)) / outA);
+      data[index + 3] = Math.round(outA * 255);
     }
   }
   return { width, height, data };

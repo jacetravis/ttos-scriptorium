@@ -82,8 +82,12 @@ export type BoundaryDef = {
 export type LayerDef = {
   id: string;
   role: string;
-  /** Boundary included in this mask. Listed outer to inner across the stack. */
+  /** Boundary included in this mask, measured per photograph. */
   boundaryId: string;
+  /** When set, this layer is that boundary minus this one. Both are this photograph's corners. */
+  subtractBoundaryId?: string | null;
+  /** False keeps the shared canvas. True is a tight copy with the origin recorded, not a new resample. */
+  tight?: boolean;
   enabled: boolean;
 };
 
@@ -228,8 +232,8 @@ export type FrozenSource = {
   contour: Point[] | null;
   warnings: string[];
   uncertain: boolean;
-  /** Canvas-space masks. Derived from the same master. Empty keeps a single file. */
-  layers?: Array<{ role: string; polygon: Point[] }>;
+  /** Canvas-space masks from this source's own corners. Empty keeps a single file. */
+  layers?: Array<{ role: string; polygon: Point[]; subtract?: Point[] | null; tight?: boolean }>;
 };
 
 export type FrozenPlan = {
@@ -253,6 +257,9 @@ export type ExportResult = {
   status: "verified" | "failed";
   uncertain: boolean;
   warnings: string[];
+  /** Tight-crop origin on the shared canvas. Registered layers stay at 0, 0. */
+  originX?: number;
+  originY?: number;
 };
 
 export type BatchState = {

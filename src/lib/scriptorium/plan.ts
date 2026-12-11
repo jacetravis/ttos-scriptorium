@@ -1,7 +1,8 @@
 import { detectReporting, measureEdges, type DetectParams, type Detection } from "./detect.ts";
-import { BOUNDARY_COLORS, augmentDetection, cohortScales, relateQuads, relationNote } from "./cooperate.ts";
+import { BOUNDARY_COLORS, augmentDetection, cohortScales, measuredCohortRows, relateQuads, relationNote } from "./cooperate.ts";
+import { sourceLayerPolygons } from "./layers.ts";
 import { selectBoundarySet, type BoundarySet } from "./boundaries.ts";
-import { applyH, aspectIsUsable,
+import { aspectIsUsable,
   canonicalToView,
   cloneQuad,
   cropWindow,
@@ -242,7 +243,14 @@ export function geometryFingerprint(rev: CalibrationRevision, anchors: Record<st
       corners: boundary.corners?.map((point) => [round(point.x), round(point.y)]) ?? null,
     })),
     angularToleranceDeg: rev.angularToleranceDeg ?? 5,
-    layers: (rev.layers ?? []).map((layer) => ({ id: layer.id, role: layer.role, boundaryId: layer.boundaryId, enabled: layer.enabled })),
+    layers: (rev.layers ?? []).map((layer) => ({
+      id: layer.id,
+      role: layer.role,
+      boundaryId: layer.boundaryId,
+      subtractBoundaryId: layer.subtractBoundaryId ?? null,
+      tight: !!layer.tight,
+      enabled: layer.enabled,
+    })),
     anchors: Object.fromEntries(
       Object.entries(anchors).map(([id, a]) => [id, { q: a.quad.map((p) => [round(p.x), round(p.y)]), c: a.confirmed }]),
     ),
@@ -850,21 +858,29 @@ export async function analyzeBatch(
     }
     candidates = candidates.filter((c) => !passCandidates.some((n) => n.sourceId === c.sourceId)).concat(passCandidates);
     passesRun = pass;
-    if (pass === 1 && (revision.expectation?.count ?? 1) > 1) {
-      const bySource = new Map<string, Quad[]>();
-      for (const cand of passCandidates) {
-        if (!cand.corners) continue;
-        const list = bySource.get(cand.sourceId) ?? [];
-        list.push(cand.corners);
-        bySource.set(cand.sourceId, list);
+    if ((revision.expectation?.count ?? 1) > 1) {
+      const measured = [];
+      for (const source of batch.sources) {
+        if (batch.exclusions.includes(source.id)) continue;
+        const detection = seen.get(source.id);
+        const raster = rasters.get(source.id);
+        if (!detection || !raster) continue;
+        const set = selectBoundarySet(detection.ranked ?? [], revision.expectation, raster.width, raster.height);
+        const direct = set.found.filter((item) => item.quad && item.status === "direct");
+        if (direct.length < 2 || !direct[0].quad || !direct[1].quad) continue;
+        measured.push({
+          sourceId: source.id,
+          outer: direct[0].quad,
+          inner: direct[1].quad,
+          raster,
+          sensitivity: primaryBoundary(revision).sensitivity,
+        });
       }
-      const rows = [...bySource.entries()].map(([sourceId, quads]) => {
-        const areas = quads.map((quad) => Math.abs(polygonArea(quad))).sort((a, b) => b - a);
-        return { sourceId, outerArea: areas[0] ?? 0, innerArea: areas[1] ?? 0, confident: areas.length >= 2, provenance: "direct" };
-      });
-      const result = cohortScales(rows);
+      const result = cohortScales(measuredCohortRows(measured));
       cohort = result.ok ? result.scales : undefined;
-      cohortNote = result.ok ? `Cohort inset scale ${result.scales[0]} from reliable sources. Later passes search there. It is not evidence by itself.` : result.reason;
+      cohortNote = result.ok
+        ? `Cohort inset scale ${result.scales[0]} from ${measured.length} measured pair${measured.length === 1 ? "" : "s"}. Later passes search there. The scale is not evidence by itself.`
+        : result.reason;
     }
     if (earlyStop && pass >= 2) {
       const meanDelta = supportDelta.reduce((s, v) => s + v, 0) / Math.max(1, supportDelta.length);
@@ -1098,7 +1114,9 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
     }
     for (const boundary of revision.boundaries) {
       if (!boundary.enabled || boundary.id === output.id) continue;
-      const needed = boundary.policy === "required" || boundary.roles.includes("output-critical");
+      const layered = (revision.layers ?? []).some((layer) => layer.enabled && (layer.boundaryId === boundary.id || layer.subtractBoundaryId === boundary.id));
+      const needed = boundary.policy === "required" || boundary.roles.includes("output-critical") || layered;
+      if (!needed) continue;
       const other = latestCandidate(batch, source.id, boundary.id);
       if (!other || !other.corners) {
         if (!needed) continue;
@@ -1116,19 +1134,12 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
     }
     const homography = candidate.homography;
     const canvas = candidate.canvas;
-    const layerWarnings: string[] = [];
-    const masks = (revision.layers ?? []).filter((layer) => layer.enabled).flatMap((layer) => {
-      const boundary = revision.boundaries.find((item) => item.id === layer.boundaryId);
-      if (!boundary?.corners || !homography || !canvas) {
-        layerWarnings.push(`${layer.role} has no measured boundary and was not exported.`);
-        return [];
-      }
-      const polygon = boundary.corners.map((point) => {
-        const mapped = applyH(homography, point);
-        return { x: mapped.x - canvas.x0, y: mapped.y - canvas.y0 };
-      });
-      return [{ role: layer.role, polygon }];
-    });
+    const observations = revision.boundaries.map((boundary) => ({
+      boundaryId: boundary.id,
+      corners: latestCandidate(batch, source.id, boundary.id)?.corners ?? null,
+    }));
+    const builtLayers = sourceLayerPolygons({ layers: revision.layers ?? [], observations, homography, canvas });
+    const layerWarnings = builtLayers.missing;
     if (decision === "strict" && layerWarnings.length) return { ok: false, reason: layerWarnings.join(" ") };
     frozenSources.push({
       sourceId: source.id,
@@ -1142,7 +1153,7 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort")
       contour: candidate.contour ? candidate.contour.map((p) => ({ ...p })) : null,
       warnings: [...candidate.warnings, ...layerWarnings],
       uncertain: decision === "best-effort" || reviewFails.length > 0 || candidate.aspectProvenance === "estimated",
-      layers: masks,
+      layers: builtLayers.masks,
     });
   }
   const plan: FrozenPlan = {

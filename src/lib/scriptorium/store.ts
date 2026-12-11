@@ -113,6 +113,7 @@ type WorkState = {
   askVision: () => Promise<void>;
   freeze: (decision: "strict" | "best-effort") => void;
   setComplement: () => void;
+  useAsReference: () => void;
   execute: () => Promise<void>;
   showPreview: () => void;
   clearPreview: () => void;
@@ -772,16 +773,27 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       return;
     }
     const ordered = measured.slice().sort((a, b) => Math.abs((b.corners![2].x - b.corners![0].x) * (b.corners![2].y - b.corners![0].y)) - Math.abs((a.corners![2].x - a.corners![0].x) * (a.corners![2].y - a.corners![0].y)));
+    const outer = ordered[0];
+    const inner = ordered[ordered.length - 1];
     const layers = [
-      { id: "layer-frame", role: "frame", boundaryId: ordered[0].id, enabled: true },
-      { id: "layer-interior", role: "interior", boundaryId: ordered[ordered.length - 1].id, enabled: true },
+      { id: "layer-frame", role: "frame", boundaryId: outer.id, subtractBoundaryId: inner.id, tight: false, enabled: true },
+      { id: "layer-interior", role: "interior", boundaryId: inner.id, subtractBoundaryId: null, tight: false, enabled: true },
     ];
     set({
       draft: { ...draft, layers },
       batch: { ...batch, frozen: null, exports: [] },
-      note: "Frame and interior are masks on one master. Freeze, then execute. The photograph was not resampled.",
+      note: "Frame is the outer boundary minus the inner one, both from each photograph's own corners. Interior is the inner boundary. Both stay on the shared canvas. Nothing was resampled.",
     });
     remeasureNow(set, get);
+  },
+  useAsReference: () => {
+    const { activeId, draft, batch } = get();
+    if (!activeId || !draft) return;
+    set({
+      batch: { ...batch, referenceSourceId: activeId, frozen: null, exports: [] },
+      draft: { ...draft, sourceReferenceId: activeId },
+      note: "This photograph is now the reference. Its coordinates were not copied onto the others.",
+    });
   },
   freeze: (decision) => {
     const result = tryFreeze(get().batch, decision);
@@ -806,11 +818,14 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     );
     try {
       const executed = await executeFrozenPlan(plan, map, rasterToPng);
+      if (gen !== workspaceGeneration) return;
       const verified = [];
       for (const output of executed.outputs) {
         const problem = await verifyPng(output.pngBytes, output.raster);
+        if (gen !== workspaceGeneration) return;
         verified.push({ ...output, status: problem ? ("failed" as const) : output.status, warnings: problem ? [...output.warnings, problem] : output.warnings });
       }
+      if (gen !== workspaceGeneration) return;
       if (verified.some((item) => item.status === "failed")) {
         set({
           busy: null,
@@ -841,6 +856,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ batch: next, busy: null, stage: "export", note: "Export verified and downloaded. Original hashes were not changed." });
       await persist(get());
     } catch (err) {
+      if (gen !== workspaceGeneration) return;
       set({ busy: null, error: err instanceof Error ? err.message : "Execution failed." });
     }
   },

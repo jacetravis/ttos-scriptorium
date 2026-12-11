@@ -4,13 +4,13 @@ import test from "node:test";
 import { PNG } from "pngjs";
 import { detectOuterBoundary, detectReporting, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
 import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
-import { augmentDetection, cohortScales, relateQuads } from "../src/lib/scriptorium/cooperate.ts";
+import { augmentDetection, cohortScales, measuredCohortRows, relateQuads } from "../src/lib/scriptorium/cooperate.ts";
 import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
 import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
 import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
 import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
-import { carveLayers, compositePartition, rgbaEqual } from "../src/lib/scriptorium/layers.ts";
+import { carveLayers, carveMask, compositeOver, compositePartition, rgbaEqual, sourceLayerPolygons, tightCrop } from "../src/lib/scriptorium/layers.ts";
 import {
   applyH,
   canonicalizeQuad,
@@ -41,9 +41,11 @@ import {
   blankAspect,
   blankBoundary,
   batchDisposition,
+  buildCandidate,
   createRevision,
   detectionFingerprint,
   emptyBatch,
+  geometryFingerprint,
   knownAspect,
   latestCandidate,
   materializeBoundaries,
@@ -1308,8 +1310,8 @@ test("complementary layers recompose the master and do not resample", async () =
         warnings: [],
         uncertain: false,
         layers: [
-          { role: "frame", polygon: outer },
-          { role: "interior", polygon: inner },
+          { role: "frame", polygon: outer, subtract: inner, tight: false },
+          { role: "interior", polygon: inner, subtract: null, tight: false },
         ],
       },
     ],
@@ -1320,7 +1322,193 @@ test("complementary layers recompose the master and do not resample", async () =
   assert.equal(executed.outputs.length, 3);
   assert.equal(executed.outputs[1].filename.startsWith("frame/"), true);
   assert.equal(rgbaEqual(compositePartition([executed.outputs[1].raster, executed.outputs[2].raster]), executed.outputs[0].raster), true);
+  for (let index = 0; index < executed.outputs[1].raster.data.length; index += 4) {
+    const frame = executed.outputs[1].raster.data[index + 3] > 0;
+    const interior = executed.outputs[2].raster.data[index + 3] > 0;
+    assert.equal(frame && interior, false);
+  }
 });
+
+test("encoded PNG layers decode back to the same canonical pixels", () => {
+  const width = 5;
+  const height = 4;
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 4;
+      data[offset] = 10 + x * 20;
+      data[offset + 1] = 40 + y * 15;
+      data[offset + 2] = 80;
+      data[offset + 3] = x === 0 ? 90 : 255;
+    }
+  }
+  const master = { width, height, data };
+  const outer = [
+    { x: 0, y: 0 },
+    { x: width, y: 0 },
+    { x: width, y: height },
+    { x: 0, y: height },
+  ];
+  const inner = [
+    { x: 2, y: 1 },
+    { x: 4, y: 1 },
+    { x: 4, y: 3 },
+    { x: 2, y: 3 },
+  ];
+  const frame = carveMask(master, outer, inner);
+  const interior = carveMask(master, inner, null);
+  const encode = (raster: Raster) => {
+    const png = new PNG({ width: raster.width, height: raster.height });
+    png.data.set(raster.data);
+    return PNG.sync.write(png);
+  };
+  const decode = (bytes: Uint8Array): Raster => {
+    const png = PNG.sync.read(Buffer.from(bytes));
+    return { width: png.width, height: png.height, data: png.data };
+  };
+  const back = [frame, interior, master].map((raster) => decode(encode(raster)));
+  assert.equal(rgbaEqual(compositePartition([back[0], back[1]]), back[2]), true);
+  assert.equal(back[0].data[3], 90);
+  assert.equal(back[0].data[0], 10);
+  const hole = (1 * width + 2) * 4;
+  assert.equal(back[0].data[hole + 3], 0);
+  assert.equal(back[0].data[hole], 0);
+  const tight = tightCrop(interior);
+  assert.ok(tight.originX >= 2);
+  assert.ok(tight.raster.width < width);
+  const left = { width: 1, height: 1, data: new Uint8ClampedArray([200, 0, 0, 128]) };
+  const right = { width: 1, height: 1, data: new Uint8ClampedArray([0, 0, 200, 128]) };
+  const over = compositeOver([left, right]);
+  assert.equal(over.data[3], 192);
+  assert.ok(over.data[0] > 0 && over.data[2] > 0);
+});
+
+test("a layer polygon comes from that photograph, not the reference corners", () => {
+  const homography = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const canvas = { x0: 0, y0: 0 };
+  const layers = [{ id: "interior", role: "interior", boundaryId: "b2", enabled: true }];
+  const near = sourceLayerPolygons({
+    layers,
+    observations: [{ boundaryId: "b2", corners: [{ x: 10, y: 12 }, { x: 30, y: 12 }, { x: 30, y: 40 }, { x: 10, y: 40 }] }],
+    homography,
+    canvas,
+  });
+  const far = sourceLayerPolygons({
+    layers,
+    observations: [{ boundaryId: "b2", corners: [{ x: 210, y: 40 }, { x: 260, y: 40 }, { x: 260, y: 90 }, { x: 210, y: 90 }] }],
+    homography,
+    canvas,
+  });
+  assert.equal(near.masks[0].polygon[0].x, 10);
+  assert.equal(far.masks[0].polygon[0].x, 210);
+  const absent = sourceLayerPolygons({
+    layers,
+    observations: [{ boundaryId: "b2", corners: null }],
+    homography,
+    canvas,
+  });
+  assert.equal(absent.masks.length, 0);
+  assert.equal(absent.missing.length, 1);
+});
+
+test("an optional boundary does not block a valid crop, and a required one does", () => {
+  const raster = fill(60, 80, (x, y, o, data) => {
+    const on = x > 8 && x < 50 && y > 8 && y < 70;
+    const tone = on ? 240 : 16;
+    data[o] = tone;
+    data[o + 1] = tone;
+    data[o + 2] = tone;
+    data[o + 3] = 255;
+  });
+  const quad = [
+    { x: 8, y: 8 },
+    { x: 50, y: 8 },
+    { x: 50, y: 70 },
+    { x: 8, y: 70 },
+  ] as Quad;
+  const { batch, id } = batchFor("card.png", raster, quad, knownAspect(42, 62));
+  const revision = batch.revisions[0];
+  revision.aspect.longEdgePx = 62;
+  revision.sourceReferenceId = id;
+  revision.boundaries.push({ ...blankBoundary(2), policy: "optional", roles: ["supporting"], corners: null });
+  const built = buildCandidate({
+    source: batch.sources[0],
+    raster,
+    revision,
+    corners: quad,
+    userAdjusted: true,
+    userConfirmed: true,
+    pass: 1,
+    detection: null,
+  });
+  batch.candidates = [built.candidate];
+  batch.evidence = [built.evidence];
+  batch.detectionFingerprint = detectionFingerprint(revision, batch.sources);
+  batch.geometryFingerprint = geometryFingerprint(revision, batch.anchors);
+  const optional = tryFreeze(batch, "strict");
+  assert.equal(optional.ok, true, optional.ok ? "" : optional.reason);
+  revision.boundaries[1] = { ...revision.boundaries[1], policy: "required" };
+  batch.detectionFingerprint = detectionFingerprint(revision, batch.sources);
+  batch.geometryFingerprint = geometryFingerprint(revision, batch.anchors);
+  const required = tryFreeze(batch, "strict");
+  assert.equal(required.ok, false);
+  if (!required.ok) assert.match(required.reason, /missing required/i);
+});
+
+test("a cohort row requires measured edges, not merely two quadrilaterals", () => {
+  const raster = fill(180, 240, (x, y, o, data) => {
+    const outer = x > 20 && x < 150 && y > 16 && y < 210;
+    const inner = x > 48 && x < 120 && y > 60 && y < 160;
+    const tone = inner ? 250 : outer ? 30 : 120;
+    data[o] = tone;
+    data[o + 1] = tone;
+    data[o + 2] = tone;
+    data[o + 3] = 255;
+  });
+  const outer = [
+    { x: 20, y: 16 },
+    { x: 150, y: 16 },
+    { x: 150, y: 210 },
+    { x: 20, y: 210 },
+  ] as Quad;
+  const inner = [
+    { x: 48, y: 60 },
+    { x: 120, y: 60 },
+    { x: 120, y: 160 },
+    { x: 48, y: 160 },
+  ] as Quad;
+  const measured = measuredCohortRows([{ sourceId: "clear", outer, inner, raster, sensitivity: 28 }]);
+  assert.equal(measured.length, 1);
+  assert.equal(measured[0].provenance, "direct");
+  const flat = fill(80, 80, (_x, _y, o, data) => {
+    data[o] = 128;
+    data[o + 1] = 128;
+    data[o + 2] = 128;
+    data[o + 3] = 255;
+  });
+  const unsupported = measuredCohortRows([
+    {
+      sourceId: "flat",
+      outer: [
+        { x: 10, y: 10 },
+        { x: 60, y: 10 },
+        { x: 60, y: 60 },
+        { x: 10, y: 60 },
+      ],
+      inner: [
+        { x: 20, y: 20 },
+        { x: 40, y: 20 },
+        { x: 40, y: 40 },
+        { x: 20, y: 40 },
+      ],
+      raster: flat,
+      sensitivity: 28,
+    },
+  ]);
+  assert.equal(unsupported.length, 0);
+  assert.equal(cohortScales(measured.map((row) => ({ ...row, provenance: "inferred" }))).ok, false);
+});
+
 
 test("a cohort baseline ignores inferred rows and does not depend on order", () => {
   const rows = [
