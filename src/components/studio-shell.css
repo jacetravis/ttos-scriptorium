@@ -323,27 +323,56 @@
 .ss-dialog[open] { display: block; }
 
 .ss-instrument { margin: 0; display: flex; flex-direction: column; gap: 8px; }
-.ss-chamber { background: linear-gradient(180deg, #1a1e1e, #0b0d0d); border: 1px solid #3c3428; border-radius: 18px; box-shadow: inset 0 0 0 1px #d5b48022, inset 0 18px 40px #000c, 0 0 0 1px #000; min-height: 220px; }
-.ss-chamber svg { width: 100%; height: auto; display: block; }
-.ss-chamber-well { fill: #050707; stroke: #a8955f; stroke-width: 1.2; }
-.ss-grid line { stroke: #76a9ac; stroke-opacity: 0.28; stroke-width: 0.8; }
-.ss-instrument path, .ss-instrument line, .ss-instrument rect { fill: none; stroke: #d5b480; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
-.ss-instrument circle { fill: #d5b480; stroke: none; }
-.ss-instrument .ss-cyan { stroke: #76a9ac; }
-.ss-instrument .ss-lit { fill: #d5b480; }
-.ss-instrument .ss-ok { fill: #8fc0a8; }
-.ss-instrument .ss-warn { fill: #c88f63; }
-.ss-dashed { stroke-dasharray: 4 4; opacity: 0.72; }
-.ss-proposal { opacity: 0.55; }
-.ss-solid { stroke: #eee7dc; }
-.ss-checks path { stroke: #8fc0a8; stroke-width: 2; }
-.ss-readout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.72rem; letter-spacing: 0.08em; color: #eee7dc; }
-.ss-readout span:last-child { grid-column: 1 / -1; color: #d5b480; }
-.ss-progress { height: 6px; border-radius: 99px; background: #121616; overflow: hidden; border: 1px solid #3a342c; }
-.ss-progress span { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #a8955f, #d5b480); }
+.ss-chamber { background: transparent; border: 0; border-radius: 26px; box-shadow: 0 18px 36px #000c; min-height: 0; }
+.ss-chamber svg { width: 100%; height: auto; display: block; overflow: visible; }
+.ss-instrument path,
+.ss-instrument line,
+.ss-instrument polygon,
+.ss-instrument rect,
+.ss-instrument circle { fill: none; stroke: #efe25a; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
+.ss-instrument .ss-plate { fill: #090a0c; stroke: #8d7344; stroke-width: 1.4; }
+.ss-instrument .ss-lip { fill: #14120e; stroke: #4a3d28; stroke-width: 2; }
+.ss-instrument .ss-glass { stroke: #efe25a; stroke-opacity: 0.9; stroke-width: 1.3; }
+.ss-instrument .ss-vignette,
+.ss-instrument .ss-sheen { stroke: none; }
+.ss-instrument .ss-scan { stroke: none; opacity: 0.4; }
+.ss-instrument .ss-scan-bit { fill: #000; stroke: none; opacity: 0.55; }
+.ss-instrument .ss-frame { stroke-opacity: 0.85; }
+.ss-instrument .ss-grid line { stroke-width: 1.05; stroke-opacity: 0.72; }
+.ss-instrument .ss-dim,
+.ss-instrument .ss-dim polygon,
+.ss-instrument .ss-dim line { stroke-opacity: 0.38; }
+.ss-instrument .ss-dashed polygon,
+.ss-instrument .ss-dashed path,
+.ss-instrument .ss-dashed line { stroke-dasharray: 4 3.2; }
+.ss-instrument .ss-proposal { opacity: 0.5; }
+.ss-instrument .ss-solid polygon,
+.ss-instrument .ss-solid line { stroke: #fff6c2; stroke-width: 1.75; }
+.ss-instrument .ss-beam { stroke: #fff8c9; stroke-width: 2.1; }
+.ss-instrument .ss-link { stroke-width: 1.2; stroke-dasharray: 1.5 3.5; }
+.ss-instrument .ss-reticle circle,
+.ss-instrument .ss-reticle line { stroke-width: 1.25; }
+.ss-instrument .ss-lamp { fill: #efe25a; stroke: none; }
+.ss-instrument .ss-dim-lamp { fill-opacity: 0.28; }
+.ss-instrument .ss-ok { fill: #7dffb0; }
+.ss-instrument .ss-ok-stroke { fill: none; stroke: #7dffb0; stroke-width: 2.1; }
+.ss-instrument .ss-warn { fill: #e0a15a; stroke: none; }
+.ss-instrument .ss-screw circle { fill: #1a1814; stroke: #b89a62; stroke-width: 0.8; }
+.ss-instrument .ss-screw line { stroke: #e7d7a4; stroke-width: 0.7; }
+.ss-instrument .ss-capsule { fill: #100e0b; stroke: #efe25a; stroke-width: 1.45; }
+.ss-instrument .ss-seg { fill: #ff4b3a; stroke: none; }
+.ss-instrument .ss-seg-off { fill: #3a221c; stroke: none; }
+.ss-instrument text { fill: #efe25a; stroke: none; font-family: ui-monospace, "IBM Plex Mono", monospace; }
+.ss-instrument .ss-mode { font-size: 8px; letter-spacing: 0.22em; }
+.ss-instrument .ss-cap-label { font-size: 6.5px; letter-spacing: 0.14em; }
+.ss-instrument .ss-cap-unit { font-size: 9px; letter-spacing: 0; }
+.ss-readout { display: flex; flex-wrap: wrap; gap: 3px 10px; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.68rem; letter-spacing: 0.08em; color: #cbb98a; }
+.ss-readout span:last-child { color: #efe25a; }
+.ss-progress { height: 4px; border-radius: 99px; background: #14110c; overflow: hidden; border: 1px solid #3d3424; box-shadow: inset 0 0 6px #000; }
+.ss-progress span { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #8a7420, #efe25a); box-shadow: 0 0 8px #efe25a88; }
 .ss-indeterminate span { width: 35%; animation: ss-indet 1.6s ease-in-out infinite; }
 .ss-instrument figcaption strong { font-family: Fraunces, Georgia, serif; color: var(--ss-text); font-weight: 560; }
-.ss-stage-fraction { letter-spacing: 0.06em; text-transform: lowercase; color: #a8955f; }
+.ss-stage-fraction { letter-spacing: 0.06em; text-transform: lowercase; color: #c6b15a; }
 .ss-policy { display: flex; flex-direction: column; gap: 10px; }
 .ss-policy-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .ss-policy-row button { flex: 1; min-width: 120px; }
@@ -351,20 +380,21 @@
 .ss-slider { width: 100%; accent-color: #d7b57a; }
 .ss-filename { width: 100%; min-height: 44px; border-radius: 10px; border: 1px solid var(--ss-line); background: #121416; color: var(--ss-text); padding: 8px 10px; }
 @media (prefers-reduced-motion: reduce) {
-  .ss-instrument .ss-move { animation: none !important; }
+  .ss-instrument .ss-move,
+  .ss-instrument .ss-move * { animation: none !important; }
   .ss-indeterminate span { animation: none !important; }
 }
 .ss-instrument[data-motion="static"] .ss-move { animation: none !important; }
 .ss-instrument[data-motion="static"] .ss-indeterminate span { animation: none !important; }
-.ss-instrument[data-motion="animated"] .ss-sweep line.ss-cyan { animation: ss-sweep 3.2s ease-in-out infinite; }
-.ss-instrument[data-motion="animated"] .ss-lattice circle { animation: ss-pulse 2.8s ease-in-out infinite; }
-.ss-instrument[data-motion="animated"] .ss-constellation line { stroke-dasharray: 90; stroke-dashoffset: 90; animation: ss-draw 2.8s ease forwards; }
-.ss-instrument[data-motion="animated"] .ss-recover .ss-proposal { animation: ss-pulse 2.4s ease-in-out infinite; }
-.ss-instrument[data-motion="animated"] .ss-archive rect { animation: ss-stack 2.6s ease-in-out infinite; }
-@keyframes ss-sweep { 0% { transform: translateY(8px); opacity: 0.2; } 45% { opacity: 0.9; } 100% { transform: translateY(78px); opacity: 0.15; } }
+.ss-instrument[data-motion="animated"] .ss-sweep .ss-beam { animation: ss-glow 1.8s ease-in-out infinite; }
+.ss-instrument[data-motion="animated"] .ss-lattice .ss-lamp { animation: ss-pulse 2.6s ease-in-out infinite; }
+.ss-instrument[data-motion="animated"] .ss-constellation .ss-link { stroke-dasharray: 80; stroke-dashoffset: 80; animation: ss-draw 2.4s ease forwards; }
+.ss-instrument[data-motion="animated"] .ss-recover .ss-proposal { animation: ss-pulse 2.2s ease-in-out infinite; }
+.ss-instrument[data-motion="animated"] .ss-archive polygon { animation: ss-stack 2.6s ease-in-out infinite; }
+@keyframes ss-glow { 50% { stroke-opacity: 0.35; } }
 @keyframes ss-pulse { 50% { opacity: 0.35; } }
 @keyframes ss-draw { to { stroke-dashoffset: 0; } }
-@keyframes ss-stack { 50% { transform: translateY(-2px); } }
+@keyframes ss-stack { 50% { transform: translateY(-1.5px); } }
 @keyframes ss-indet { 0% { transform: translateX(-120%); } 100% { transform: translateX(320%); } }
 .ss-threshold { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
 .ss-deck-mark { flex: none; display: block; }

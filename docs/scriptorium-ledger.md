@@ -215,6 +215,15 @@ Checked on this workspace:
 
 Not verified: the original 20 photographs on a physical Android device, a 20-image or 78-image browser export at 1474×2560, a full 3840×2160 frame (the 3840 case is a 3840×640 gradient), a browser save-picker round trip, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
 
+## Phosphor chamber
+
+The phone screen that still says “Uncompressed corrected rasters are about 287.9 MB” and then “Maximum call stack size exceeded” is the build from before the Vector Observatory fix. That sentence is no longer the primary size line, and the JPEG scan is no longer spread into `Array.push`. Those corrections are already on `b32ba43`. They are not on the phone until the site is published from that commit or a later one. This note does not publish the site. Resolution, the fidelity ladder, and the acceptance thresholds were not lowered.
+
+The processing picture is now a smoked phosphor chamber in the Scriptorium housing: graphite and brass outside the glass, yellow vector linework inside, and a separate red segmented capsule. The capsule shows the live source index, source total, and overall percent. It shows dashes until those numbers exist. The six scenes are still distinct: acquisition brackets, a measured card with a ranging reticle, correspondence among cards, a proposal converging on the card, a green lock only after real validation, and archive sheets during export. The drawing is one tilted card plane. It is not a corridor, and it does not copy a film display, a vehicle, an emblem, or a fictional alphabet. Reduced motion and a hidden document still stop the animation. The picture is not a photograph.
+
+Checked on this workspace for the chamber only: the component renders the six scenes with live counts, green appears only on a verified validation lock and a finished archive seal, and the idle state keeps an indeterminate bar. The 20-photograph Android export was not run again. The site was not updated.
+
+
 
 
 
