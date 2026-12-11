@@ -1,8 +1,9 @@
 import { useEffect, useRef } from "react";
-import { applyH, fitView, screenToSource, sourceToScreen, type View } from "@/lib/scriptorium/geometry.ts";
+import { applyH, canonicalToView, fitView, screenToSource, sourceToScreen, viewDimensions, viewToCanonical, type View } from "@/lib/scriptorium/geometry.ts";
 import { getOriginal, getPreviewRaster, useScriptorium } from "@/lib/scriptorium/store.ts";
 import { latestCandidate } from "@/lib/scriptorium/plan.ts";
-import type { Point, Quad } from "@/lib/scriptorium/types.ts";
+import type { EdgeId, Point, Quad } from "@/lib/scriptorium/types.ts";
+import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
 
 function cssVar(name: string, fallback: string): string {
   const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -16,6 +17,7 @@ export function Viewport() {
   const drag = useRef<{ kind: "pan" | "corner"; index: number; lx: number; ly: number } | null>(null);
   const userNavigated = useRef(false);
   const activeId = useScriptorium((s) => s.activeId);
+  const viewTurns = useScriptorium((s) => s.batch.sources.find((source) => source.id === s.activeId)?.viewTurns ?? 0);
   const opacity = useScriptorium((s) => s.opacity);
   const tool = useScriptorium((s) => s.tool);
   const liveQuad = useScriptorium((s) => s.liveQuad);
@@ -31,16 +33,16 @@ export function Viewport() {
     const fit = () => {
       const original = activeId ? getOriginal(activeId) : undefined;
       if (!original || userNavigated.current) return;
-      viewRef.current = fitView(original.raster.width, original.raster.height, wrap.clientWidth, wrap.clientHeight);
+      const size = viewDimensions(original.raster.width, original.raster.height, viewTurns);
+      viewRef.current = fitView(size.width, size.height, wrap.clientWidth, wrap.clientHeight);
       draw();
     };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(wrap);
     return () => observer.disconnect();
-    // Fit when the source or the plate size changes, not on every corner nudge.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId]);
+  }, [activeId, viewTurns]);
 
   useEffect(() => {
     draw();
@@ -73,29 +75,52 @@ export function Viewport() {
     const view = viewRef.current;
     const bitmap = bitmapFor(activeId!, original.raster);
     ctx.imageSmoothingEnabled = view.scale < 1.2;
-    ctx.drawImage(bitmap, view.tx, view.ty, original.raster.width * view.scale, original.raster.height * view.scale);
+    drawPhotograph(ctx, bitmap, view, viewTurns, original.raster.width, original.raster.height);
     const evidence = batch.evidence.filter((item) => item.sourceId === activeId).at(-1);
     const quad = liveQuad ?? evidence?.corners ?? null;
     const brass = cssVar("--color-brass", "#d4a574");
     const paper = cssVar("--color-fg", "#ebe4d6");
+    const muted = cssVar("--color-muted", "#9c9384");
+    const toScreen = (point: Point) => sourceToScreen(canonicalToView(point, original.raster.width, original.raster.height, viewTurns), view);
     ctx.save();
-    ctx.globalAlpha = opacity;
+    ctx.globalAlpha = opacity * 0.45;
     if (evidence) {
-      ctx.fillStyle = paper;
+      ctx.fillStyle = muted;
       for (const point of evidence.overlayPoints) {
-        const s = sourceToScreen(point, view);
+        const s = toScreen(point);
         ctx.fillRect(s.x - 1, s.y - 1, 2, 2);
       }
+      ctx.globalAlpha = opacity * 0.45;
+      ctx.setLineDash([3, 5]);
+      for (const alternate of evidence.alternateQuads ?? []) strokeQuadScreen(ctx, alternate, toScreen, muted, 1);
+      ctx.setLineDash([]);
     }
+    ctx.globalAlpha = opacity;
     if (quad) {
-      strokeQuad(ctx, quad, view, brass, 1.5);
+      const weak = new Set<EdgeId>(
+        evidence
+          ? EDGE_IDS.filter((edge, index) => (evidence.support[edge] ?? 1) < 0.34)
+          : [],
+      );
+      ctx.lineWidth = 1.75;
+      ctx.strokeStyle = brass;
+      for (let index = 0; index < 4; index++) {
+        const a = toScreen(quad[index]);
+        const b = toScreen(quad[(index + 1) % 4]);
+        ctx.setLineDash(weak.has(EDGE_IDS[index]) ? [6, 4] : []);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
       const candidate = latestCandidate(batch, activeId!);
       if (candidate?.inverseHomography && candidate.canvas) {
         const crop = cropQuad(candidate.inverseHomography, candidate.canvas);
-        if (crop) strokeQuad(ctx, crop, view, paper, 1);
+        if (crop) strokeQuadScreen(ctx, crop, toScreen, paper, 1);
       }
       quad.forEach((point, index) => {
-        const s = sourceToScreen(point, view);
+        const s = toScreen(point);
         ctx.beginPath();
         ctx.arc(s.x, s.y, index === useScriptorium.getState().selectedCorner ? 8 : 6, 0, Math.PI * 2);
         ctx.fillStyle = paper;
@@ -137,13 +162,12 @@ export function Viewport() {
           const quad = useScriptorium.getState().liveQuad;
           if (tool === "inside" || tool === "outside") {
             if (!original) return;
-            const source = screenToSource(point.x, point.y, viewRef.current);
-            addSample(tool, source);
+            addSample(tool, pointerCanonical(point, viewRef.current));
             return;
           }
           if (quad && tool === "corners") {
             const hit = quad.findIndex((corner) => {
-              const screen = sourceToScreen(corner, viewRef.current);
+              const screen = canonicalScreen(corner, viewRef.current);
               return Math.hypot(screen.x - point.x, screen.y - point.y) < 28;
             });
             if (hit >= 0) {
@@ -180,7 +204,7 @@ export function Viewport() {
             draw();
             return;
           }
-          const source = screenToSource(point.x, point.y, viewRef.current);
+          const source = pointerCanonical(point, viewRef.current);
           moveCorner(current.index, source, false);
           drag.current = { ...current, lx: point.x, ly: point.y };
         }}
@@ -191,7 +215,7 @@ export function Viewport() {
             (canvasRef.current as HTMLCanvasElement & { pinch?: number }).pinch = undefined;
           }
           if (current?.kind === "corner") {
-            const source = screenToSource(localPoint(event).x, localPoint(event).y, viewRef.current);
+            const source = pointerCanonical(localPoint(event), viewRef.current);
             moveCorner(current.index, source, true);
           }
           drag.current = null;
@@ -222,8 +246,9 @@ export function Viewport() {
             const wrap = canvasRef.current?.parentElement;
             const original = activeId ? getOriginal(activeId) : undefined;
             if (!wrap || !original) return;
+            const size = viewDimensions(original.raster.width, original.raster.height, useScriptorium.getState().batch.sources.find((source) => source.id === activeId)?.viewTurns ?? 0);
             userNavigated.current = false;
-            viewRef.current = fitView(original.raster.width, original.raster.height, wrap.clientWidth, wrap.clientHeight);
+            viewRef.current = fitView(size.width, size.height, wrap.clientWidth, wrap.clientHeight);
             draw();
           }}
         >
@@ -255,10 +280,51 @@ function bitmapFor(id: string, raster: { width: number; height: number; data: Ui
   return canvas;
 }
 
-function strokeQuad(ctx: CanvasRenderingContext2D, quad: Quad, view: View, color: string, width: number) {
+function canonicalScreen(point: Point, view: View): Point {
+  const state = useScriptorium.getState();
+  const original = state.activeId ? getOriginal(state.activeId) : undefined;
+  const turns = state.batch.sources.find((source) => source.id === state.activeId)?.viewTurns ?? 0;
+  const viewPoint = original ? canonicalToView(point, original.raster.width, original.raster.height, turns) : point;
+  return sourceToScreen(viewPoint, view);
+}
+
+function pointerCanonical(point: Point, view: View): Point {
+  const state = useScriptorium.getState();
+  const original = state.activeId ? getOriginal(state.activeId) : undefined;
+  const viewPoint = screenToSource(point.x, point.y, view);
+  const turns = state.batch.sources.find((source) => source.id === state.activeId)?.viewTurns ?? 0;
+  if (!original) return viewPoint;
+  return viewToCanonical(viewPoint, original.raster.width, original.raster.height, turns);
+}
+
+function drawPhotograph(
+  ctx: CanvasRenderingContext2D,
+  bitmap: CanvasImageSource,
+  view: View,
+  turns: 0 | 1 | 2 | 3,
+  width: number,
+  height: number,
+) {
+  ctx.save();
+  ctx.translate(view.tx, view.ty);
+  ctx.scale(view.scale, view.scale);
+  if (turns === 1) ctx.transform(0, 1, -1, 0, height, 0);
+  else if (turns === 2) ctx.transform(-1, 0, 0, -1, width, height);
+  else if (turns === 3) ctx.transform(0, -1, 1, 0, 0, width);
+  ctx.drawImage(bitmap, 0, 0);
+  ctx.restore();
+}
+
+function strokeQuadScreen(
+  ctx: CanvasRenderingContext2D,
+  quad: Quad,
+  toScreen: (point: Point) => Point,
+  color: string,
+  width: number,
+) {
   ctx.beginPath();
   quad.forEach((point, index) => {
-    const s = sourceToScreen(point, view);
+    const s = toScreen(point);
     if (index === 0) ctx.moveTo(s.x, s.y);
     else ctx.lineTo(s.x, s.y);
   });

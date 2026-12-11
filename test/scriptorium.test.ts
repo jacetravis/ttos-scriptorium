@@ -2,17 +2,30 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PNG } from "pngjs";
-import { detectOuterBoundary, measureEdges } from "../src/lib/scriptorium/detect.ts";
+import { detectOuterBoundary, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
 import {
   applyH,
   canonicalizeQuad,
+  canonicalToView,
   estimateRectangleAspect,
   isSelfIntersecting,
   quadToRect,
   screenToSource,
+  viewToCanonical,
 } from "../src/lib/scriptorium/geometry.ts";
-import { applyOrientation, outputFilename, quadMeanError, sanitizeZipName, sha256Hex, sourceId, zipStore } from "../src/lib/scriptorium/io.ts";
+import {
+  applyOrientation,
+  decideOrientation,
+  outputFilename,
+  quadMeanError,
+  restoredGeometryIsStale,
+  sanitizeZipName,
+  sha256Hex,
+  sourceId,
+  storedRasterSize,
+  zipStore,
+} from "../src/lib/scriptorium/io.ts";
 import {
   activeRevision,
   analyzeBatch,
@@ -20,6 +33,7 @@ import {
   createRevision,
   emptyBatch,
   knownAspect,
+  latestCandidate,
   remeasureBatch,
   tryFreeze,
 } from "../src/lib/scriptorium/plan.ts";
@@ -72,6 +86,8 @@ function batchFor(file: string, raster: Raster, corners: Quad | null, aspect: Re
     height: raster.height,
     exifOrientation: 1,
     orientationMapping: "exif-1",
+    viewTurns: 0,
+    orientationPipeline: "scriptorium-orient-2",
     importOrder: 1,
   });
   batch.revisions = [rev];
@@ -450,3 +466,322 @@ test("ledger snapshots do not contain pixel buffers", () => {
   assert.equal(/"data":\[/.test(json), false);
   assert.ok(json.length < 2_000_000);
 });
+
+const params = { sensitivity: 28, colorTolerance: 24, insideSamples: [], outsideSamples: [], orientationTurns: 0 as const };
+
+test("all eight EXIF orientations land on the specified pixels", () => {
+  const data = new Uint8ClampedArray(2 * 2 * 4);
+  const paint = (x: number, y: number, r: number) => {
+    const o = (y * 2 + x) * 4;
+    data[o] = r;
+    data[o + 3] = 255;
+  };
+  paint(0, 0, 10);
+  paint(1, 0, 20);
+  paint(0, 1, 30);
+  paint(1, 1, 40);
+  const red = (raster: { width: number; data: Uint8ClampedArray }, x: number, y: number) => raster.data[(y * raster.width + x) * 4];
+  const oriented = (value: number) => applyOrientation({ width: 2, height: 2, data }, value).raster;
+  assert.equal(red(oriented(1), 0, 0), 10);
+  assert.equal(red(oriented(2), 0, 0), 20);
+  assert.equal(red(oriented(2), 1, 1), 30);
+  assert.equal(red(oriented(3), 0, 0), 40);
+  assert.equal(red(oriented(3), 1, 1), 10);
+  assert.equal(red(oriented(4), 0, 0), 30);
+  assert.equal(red(oriented(4), 1, 1), 20);
+  assert.equal(red(oriented(5), 0, 0), 10);
+  assert.equal(red(oriented(5), 1, 0), 30);
+  assert.equal(red(oriented(6), 0, 0), 30);
+  assert.equal(red(oriented(6), 1, 0), 10);
+  assert.equal(red(oriented(7), 0, 0), 40);
+  assert.equal(red(oriented(7), 1, 0), 20);
+  assert.equal(red(oriented(8), 0, 0), 20);
+  assert.equal(red(oriented(8), 0, 1), 10);
+});
+
+test("a browser that already oriented the fallback is not oriented again", () => {
+  const stored = { width: 4000, height: 3000 };
+  const raw = decideOrientation({
+    orientation: 6,
+    stored,
+    none: stored,
+    auto: { width: 3000, height: 4000 },
+    pixelsDiffer: true,
+  });
+  assert.equal(raw.apply, true);
+  assert.equal(raw.source, "none");
+  const fallback = decideOrientation({
+    orientation: 6,
+    stored,
+    none: null,
+    auto: { width: 3000, height: 4000 },
+    pixelsDiffer: null,
+  });
+  assert.equal(fallback.apply, false);
+  assert.match(fallback.mapping, /not applied again/);
+  const ignoredFlag = decideOrientation({
+    orientation: 6,
+    stored,
+    none: { width: 3000, height: 4000 },
+    auto: { width: 3000, height: 4000 },
+    pixelsDiffer: false,
+  });
+  assert.equal(ignoredFlag.apply, false);
+  const mirrored = decideOrientation({
+    orientation: 2,
+    stored,
+    none: stored,
+    auto: stored,
+    pixelsDiffer: true,
+  });
+  assert.equal(mirrored.apply, true);
+  assert.equal(mirrored.source, "none");
+});
+
+test("stored PNG size is read from the IHDR, not from a decoded bitmap", () => {
+  const size = storedRasterSize(readFileSync(`${root}/01_clear.png`));
+  const { raster } = load("01_clear.png");
+  assert.deepEqual(size, { width: raster.width, height: raster.height });
+});
+
+test("a restored session with a different frame drops its corners", () => {
+  assert.equal(
+    restoredGeometryIsStale({ width: 3000, height: 4000, orientationPipeline: "old", exifOrientation: 6 }, { width: 4000, height: 3000 }),
+    true,
+  );
+  assert.equal(
+    restoredGeometryIsStale({ width: 400, height: 600, orientationPipeline: "scriptorium-orient-2", exifOrientation: 1 }, { width: 400, height: 600 }),
+    false,
+  );
+  assert.equal(
+    restoredGeometryIsStale({ width: 400, height: 600, exifOrientation: 1 }, { width: 400, height: 600 }),
+    false,
+  );
+});
+
+test("view rotation round-trips and does not resample", () => {
+  resetTelemetry();
+  const point = { x: 12, y: 40 };
+  for (const turns of [0, 1, 2, 3] as const) {
+    const back = viewToCanonical(canonicalToView(point, 200, 300, turns), 200, 300, turns);
+    assert.ok(Math.abs(back.x - point.x) < 1e-9 && Math.abs(back.y - point.y) < 1e-9);
+  }
+  assert.equal(telemetry.finalResamples, 0);
+  assert.equal(telemetry.previewResamples, 0);
+});
+
+function fill(w: number, h: number, paint: (x: number, y: number, o: number, data: Uint8ClampedArray) => void): Raster {
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) paint(x, y, (y * w + x) * 4, data);
+  }
+  return { width: w, height: h, data };
+}
+
+function insidePoly(x: number, y: number, poly: Quad): boolean {
+  let hit = false;
+  for (let i = 0, j = 3; i < 4; j = i++) {
+    const a = poly[i];
+    const b = poly[j];
+    if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y || 1e-9) + a.x) hit = !hit;
+  }
+  return hit;
+}
+
+test("a white border on dark textured fabric beats the frame and the inner art", () => {
+  const w = 360;
+  const h = 480;
+  let seed = 7;
+  const rnd = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const outer: Quad = [
+    { x: 70, y: 48 },
+    { x: 250, y: 60 },
+    { x: 268, y: 420 },
+    { x: 84, y: 408 },
+  ];
+  const inner: Quad = [
+    { x: 110, y: 120 },
+    { x: 210, y: 126 },
+    { x: 214, y: 250 },
+    { x: 114, y: 246 },
+  ];
+  const raster = fill(w, h, (x, y, o, data) => {
+    const n = 28 + Math.floor(rnd() * 36);
+    let r = n;
+    let g = n + 4;
+    let b = n + 10;
+    if (insidePoly(x, y, outer)) {
+      const border = !insidePoly(x, y, [
+        { x: outer[0].x + 8, y: outer[0].y + 8 },
+        { x: outer[1].x - 8, y: outer[1].y + 8 },
+        { x: outer[2].x - 8, y: outer[2].y - 8 },
+        { x: outer[3].x + 8, y: outer[3].y - 8 },
+      ]);
+      if (border) {
+        r = 236;
+        g = 230;
+        b = 214;
+      } else if (insidePoly(x, y, inner)) {
+        r = 250;
+        g = 250;
+        b = 250;
+      } else {
+        r = 46;
+        g = 58;
+        b = 72;
+      }
+    }
+    data[o] = r;
+    data[o + 1] = g;
+    data[o + 2] = b;
+    data[o + 3] = 255;
+  });
+  const legacy = detectOuterBoundary(raster, { ...params, rank: "support-area" });
+  const found = detectOuterBoundary(raster, params);
+  assert.ok(found.corners, found.warnings.join(" "));
+  const error = quadMeanError(found.corners, outer);
+  const legacyError = legacy.corners ? quadMeanError(legacy.corners, outer).median : 999;
+  assert.ok(error.median <= 8, `median ${error.median} max ${error.max}; previous rank ${legacyError}`);
+  assert.ok(error.median <= legacyError + 0.5, `new ${error.median} previous ${legacyError}`);
+});
+
+test("an off-center landscape card is the object, not a corner of the frame", () => {
+  const raster = fill(420, 280, (x, y, o, data) => {
+    const card = x > 180 && x < 390 && y > 40 && y < 230;
+    const n = card ? 230 : 40 + ((x * 3 + y) % 17);
+    data[o] = n;
+    data[o + 1] = card ? 226 : n;
+    data[o + 2] = card ? 210 : n + 5;
+    data[o + 3] = 255;
+  });
+  const found = detectOuterBoundary(raster, params);
+  assert.ok(found.corners, found.warnings.join(" "));
+  const error = quadMeanError(found.corners, [
+    { x: 180, y: 40 },
+    { x: 390, y: 40 },
+    { x: 390, y: 230 },
+    { x: 180, y: 230 },
+  ]);
+  assert.ok(error.median <= 6, `median ${error.median}`);
+});
+
+test("a rotated rectangle is recovered without assuming portrait", () => {
+  const w = 320;
+  const h = 320;
+  const center = { x: 160, y: 170 };
+  const corners = [-0.4, 0.4].flatMap((dy) => [-0.7, 0.7].map((dx) => ({ dx, dy }))).map(({ dx, dy }) => {
+    const angle = 0.42;
+    const x = dx * 90;
+    const y = dy * 120;
+    return { x: center.x + x * Math.cos(angle) - y * Math.sin(angle), y: center.y + x * Math.sin(angle) + y * Math.cos(angle) };
+  });
+  const quad = canonicalizeQuad(corners as Quad, 0);
+  assert.ok(quad);
+  const raster = fill(w, h, (x, y, o, data) => {
+    const on = insidePoly(x, y, quad);
+    data[o] = on ? 232 : 36;
+    data[o + 1] = on ? 224 : 40;
+    data[o + 2] = on ? 206 : 48;
+    data[o + 3] = 255;
+  });
+  const found = detectOuterBoundary(raster, params);
+  assert.ok(found.corners, found.warnings.join(" "));
+  assert.ok(quadMeanError(found.corners, quad).median <= 8, `median ${quadMeanError(found.corners, quad).median}`);
+});
+
+test("a strong perspective trapezoid stays on the physical corners", () => {
+  const truth: Quad = [
+    { x: 90, y: 40 },
+    { x: 250, y: 70 },
+    { x: 280, y: 400 },
+    { x: 60, y: 370 },
+  ];
+  const raster = fill(340, 460, (x, y, o, data) => {
+    const on = insidePoly(x, y, truth);
+    const n = (x * 13 + y * 7) % 23;
+    data[o] = on ? 240 : 30 + n;
+    data[o + 1] = on ? 236 : 28 + n;
+    data[o + 2] = on ? 220 : 34 + n;
+    data[o + 3] = 255;
+  });
+  const found = detectOuterBoundary(raster, params);
+  assert.ok(found.corners, found.warnings.join(" "));
+  assert.ok(quadMeanError(found.corners, truth).median <= 8, `median ${quadMeanError(found.corners, truth).median}`);
+});
+
+test("no reliable boundary is left unconfirmed", () => {
+  let seed = 99;
+  const raster = fill(180, 220, (_x, _y, o, data) => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const n = 80 + (seed % 12);
+    data[o] = n;
+    data[o + 1] = n;
+    data[o + 2] = n;
+    data[o + 3] = 255;
+  });
+  const found = detectOuterBoundary(raster, params);
+  assert.equal(found.confident, false);
+  assert.ok(found.warnings.length > 0);
+});
+
+test("snapping stays in the neighborhood and will not jump to an inner feature", () => {
+  const w = 300;
+  const h = 400;
+  const raster = fill(w, h, (x, y, o, data) => {
+    const outer = x > 40 && x < 250 && y > 30 && y < 360;
+    const inner = x > 90 && x < 200 && y > 100 && y < 220;
+    const n = outer ? (inner ? 20 : 210) : 50;
+    data[o] = n;
+    data[o + 1] = n;
+    data[o + 2] = n + 4;
+    data[o + 3] = 255;
+  });
+  const near: Quad = [
+    { x: 36, y: 26 },
+    { x: 254, y: 26 },
+    { x: 254, y: 364 },
+    { x: 36, y: 364 },
+  ];
+  const snapped = snapQuadToRidges(raster, near, 28);
+  assert.ok(snapped);
+  assert.ok(quadMeanError(snapped, [
+    { x: 40, y: 30 },
+    { x: 250, y: 30 },
+    { x: 250, y: 360 },
+    { x: 40, y: 360 },
+  ]).median <= 6);
+  const inner: Quad = [
+    { x: 96, y: 106 },
+    { x: 194, y: 106 },
+    { x: 194, y: 214 },
+    { x: 96, y: 214 },
+  ];
+  const stayed = snapQuadToRidges(raster, inner, 28) ?? inner;
+  assert.ok(quadMeanError(stayed, inner).median < 12, `jumped ${quadMeanError(stayed, inner).median}`);
+});
+
+test("manual corners are kept when detection runs again", () => {
+  const { raster } = load("01_clear.png");
+  const moved = quadOf("01_clear.png").map((point) => ({ x: point.x + 12, y: point.y - 9 })) as Quad;
+  const { batch, id } = batchFor("01_clear.png", raster, moved, knownAspect(2, 3));
+  batch.anchors[id] = { quad: moved, confirmed: false, userAdjusted: true };
+  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const kept = latestCandidate(analyzed, id)?.corners;
+  assert.ok(kept);
+  assert.ok(quadMeanError(kept, moved).median < 0.05);
+});
+
+test("turning the view does not change corner-label order by itself", () => {
+  resetTelemetry();
+  const { raster } = load("01_clear.png");
+  const { batch, id } = batchFor("01_clear.png", raster, quadOf("01_clear.png"), knownAspect(2, 3));
+  batch.sources[0].viewTurns = 1;
+  const before = activeRevision(batch)?.orientationTurns;
+  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  assert.equal(activeRevision(analyzed)?.orientationTurns, before);
+  assert.equal(telemetry.finalResamples, 0);
+});
+

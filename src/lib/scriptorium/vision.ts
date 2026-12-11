@@ -1,8 +1,11 @@
 import { createServerFn } from "@tanstack/react-start";
 
 export const visionAvailability = createServerFn({ method: "GET" }).handler(async () => {
-  const { visionStatus } = await import("./vision.server.ts");
-  return visionStatus();
+  const { visionStatus, probeVision } = await import("./vision.server.ts");
+  const status = visionStatus();
+  if (!status.configured) return { ...status, working: false, detail: "Built-in Grok vision is not configured in this environment." };
+  const probe = await probeVision();
+  return { ...status, working: probe.working, detail: probe.detail };
 });
 
 export const proposeBoundary = createServerFn({ method: "POST" })

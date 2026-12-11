@@ -3,6 +3,7 @@ import {
   centroid,
   dist,
   intersectLines,
+  pointInPoly,
   pointLineDistance,
   polygonArea,
   quadIssues,
@@ -15,6 +16,10 @@ export type DetectParams = {
   insideSamples: Sample[];
   outsideSamples: Sample[];
   orientationTurns: 0 | 1 | 2 | 3;
+  /** Approximate extent from vision. Refined against pixels. Never stored as truth. */
+  proposal?: Quad | null;
+  /** support-area is the previous ranker, kept so accuracy can be compared. */
+  rank?: "quality" | "support-area";
 };
 
 export type Detection = {
@@ -26,6 +31,9 @@ export type Detection = {
   support: [number, number, number, number] | null;
   residualPx: [number, number, number, number] | null;
   foregroundFraction: number;
+  alternateQuads: Quad[];
+  confident: boolean;
+  explanation: string;
   warnings: string[];
 };
 
@@ -364,12 +372,6 @@ function distToQuad(p: Point, quad: Quad): number {
   return best;
 }
 
-function pointsNearQuad(points: Point[], quad: Quad, band: number): Point[] {
-  const near: Point[] = [];
-  for (const p of points) if (distToQuad(p, quad) <= band) near.push(p);
-  return near;
-}
-
 function contourFollowsQuad(contour: Point[] | null, quad: Quad): boolean {
   if (!contour || contour.length < 8) return false;
   const sample = subsample(contour, 400);
@@ -653,7 +655,7 @@ export type EdgeMeasure = {
 };
 
 /** Perpendicular gradient ridge along each edge. This is measured, not assumed. */
-export function measureEdges(raster: Raster, quad: Quad, sensitivity: number): EdgeMeasure {
+export function measureEdges(raster: Raster, quad: Quad, sensitivity: number, reach = 8): EdgeMeasure {
   const luma = lumaOf(raster);
   const threshold = 12 + clamp(sensitivity, 0, 100) * 0.65;
   const support: number[] = [];
@@ -729,14 +731,14 @@ export function measureEdges(raster: Raster, quad: Quad, sensitivity: number): E
   };
 }
 
-export function snapQuadToRidges(raster: Raster, quad: Quad, sensitivity: number): Quad | null {
-  const measured = measureEdges(raster, quad, sensitivity);
+export function snapQuadToRidges(raster: Raster, quad: Quad, sensitivity: number, reach = 8): Quad | null {
+  const before = measureEdges(raster, quad, sensitivity, reach);
   const lines: LineEq[] = [];
   for (let e = 0; e < 4; e++) {
     const line = fitLine([quad[e], quad[(e + 1) % 4]]);
     if (!line) return null;
-    if (measured.support[e] < 0.18) lines.push(line);
-    else lines.push({ a: line.a, b: line.b, c: line.c - measured.shifts[e] });
+    if (before.support[e] < 0.28) lines.push(line);
+    else lines.push({ a: line.a, b: line.b, c: line.c - before.shifts[e] });
   }
   const corners: Point[] = [];
   for (let e = 0; e < 4; e++) {
@@ -746,7 +748,20 @@ export function snapQuadToRidges(raster: Raster, quad: Quad, sensitivity: number
   }
   const next = canonicalizeQuad(corners, 0);
   if (!next || quadIssues(next).length) return null;
+  let moved = 0;
+  for (let i = 0; i < 4; i++) moved = Math.max(moved, dist(quad[i], next[i]));
+  if (moved > reach + 6) return null;
+  const after = measureEdges(raster, next, sensitivity, reach);
+  if (edgeQuality(after) + 0.02 < edgeQuality(before)) return null;
+  if (Math.min(...after.support) + 0.12 < Math.min(...before.support)) return null;
   return next;
+}
+
+function edgeQuality(measured: EdgeMeasure): number {
+  const minS = Math.min(...measured.support);
+  const meanS = measured.support.reduce((s, v) => s + v, 0) / 4;
+  const meanR = measured.residualPx.reduce((s, v) => s + v, 0) / 4;
+  return minS * 0.6 + meanS * 0.4 - Math.min(0.5, meanR / 20);
 }
 
 function traceContour(mask: Uint8Array, w: number, h: number): Point[] | null {
@@ -862,13 +877,22 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
     const fromEdges = hullQuad(edges, raster.width, raster.height);
     if (fromEdges) candidates.push(fromEdges);
   }
-  const overlayFallback = subsample(edges.length ? edges : points, 700);
+  if (params.proposal && quadIssues(params.proposal).length === 0) candidates.unshift(params.proposal);
+  const overlayFallback = subsample(edges.length ? edges : points, 500);
   if (!candidates.length) {
     warnings.push("Not enough boundary evidence to fit a quadrilateral.");
     return empty(built.fraction, overlayFallback, maskContour, warnings);
   }
 
-  type Choice = { quad: Quad; lines: LineEq[]; support: number; residual: number; area: number };
+  type Choice = {
+    quad: Quad;
+    lines: LineEq[];
+    support: number;
+    minSupport: number;
+    residual: number;
+    area: number;
+    quality: number;
+  };
   const choices: Choice[] = [];
   const seen = new Set<string>();
   const refinePool = edges.length >= 40 ? subsample(edges, 4000) : subsample(points, 3500);
@@ -881,47 +905,160 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
     if (!turned || quadIssues(turned).length) continue;
     const measured = measureEdges(raster, turned, params.sensitivity);
     const support = measured.support.reduce((s, v) => s + v, 0) / 4;
+    const minSupport = Math.min(...measured.support);
     const residual = measured.residualPx.reduce((s, v) => s + v, 0) / 4;
+    const area = Math.abs(polygonArea(turned));
+    const transition = edgeTransition(raster, turned);
+    let quality =
+      support * 0.25 +
+      minSupport * 0.35 +
+      (1 - Math.min(1, residual / 8)) * 0.1 +
+      Math.min(1, transition.mean / 36) * 0.15 +
+      transition.stable * 0.15;
+    const frac = area / (raster.width * raster.height);
+    if (frac < 0.035) quality *= 0.45;
+    if (frac > 0.93) quality *= 0.8;
     choices.push({
       quad: turned,
       lines: refined.lines.length === 4 ? refined.lines : [],
       support,
+      minSupport,
       residual,
-      area: Math.abs(polygonArea(turned)),
+      area,
+      quality,
     });
   }
   const supported = choices.filter((c) => c.support >= 0.45 && c.residual <= 4.5);
-  const pool = supported.length ? supported : choices.filter((c) => c.support >= 0.22);
+  const pool = supported.length ? supported : choices.filter((c) => c.minSupport >= 0.18 || c.support >= 0.22);
   const usable = (pool.length ? pool : choices).slice();
   if (!usable.length) {
     warnings.push("No stable four-edge fit. Place the anchors yourself.");
     return empty(built.fraction, overlayFallback, maskContour, warnings);
   }
-  usable.sort((a, b) => b.support - a.support);
-  const bestSupport = usable[0].support;
-  const slack = Math.max(0.05, 0.26 - params.sensitivity * 0.0045);
-  const band = usable.filter((c) => c.support >= bestSupport - slack);
-  band.sort((a, b) => b.area - a.area || b.support - a.support);
-  const winner = band[0];
+  const winner = params.rank === "support-area" ? rankBySupportArea(usable, params.sensitivity) : rankByObject(usable, raster, params.proposal ?? null);
   const measured = measureEdges(raster, winner.quad, params.sensitivity);
   const meanSupport = measured.support.reduce((s, v) => s + v, 0) / 4;
-  if (meanSupport < 0.2) warnings.push("Edge support is weak. Treat this fit as uncertain.");
-  const matched = contourMatchesQuad(maskContour, winner.quad);
-  if (!matched && points.length > 80) {
-    warnings.push("The fit follows the strongest straight edges, not the larger color region around them.");
+  const names = ["top", "right", "bottom", "left"];
+  const weak = measured.support.map((value, index) => (value < 0.34 ? names[index] : null)).filter((name): name is string => !!name);
+  const confident = weak.length === 0 && meanSupport >= 0.45 && measured.residualPx.every((value) => value <= 5.5);
+  if (!confident) {
+    warnings.unshift(
+      weak.length
+        ? `Uncertain ${weak.join(" and ")} — not enough continuous support to confirm this boundary.`
+        : "This boundary is only a candidate. Confirm it or detect again.",
+    );
+  } else {
+    warnings.unshift("All four edges have continuous support. This is still a measurement, not a confirmation.");
   }
-  const near = pointsNearQuad(edges, winner.quad, 3.2);
+  const matched = contourMatchesQuad(maskContour, winner.quad);
+  const alternates = usable
+    .filter((choice) => quadKey(choice.quad) !== quadKey(winner.quad))
+    .sort((a, b) => b.quality - a.quality)
+    .slice(0, 3)
+    .map((choice) => choice.quad);
   return {
     corners: winner.quad,
     lines: winner.lines.length === 4 ? winner.lines : null,
-    overlayPoints: near.length >= 16 ? subsample(near, 480) : overlayFallback,
+    overlayPoints: overlayFallback,
     contour: matched ? maskContour : null,
     cornerRadiusPx: matched ? cornerRadius(winner.quad, maskContour) : null,
     support: measured.support,
     residualPx: measured.residualPx,
     foregroundFraction: built.fraction,
+    alternateQuads: alternates,
+    confident,
+    explanation: warnings[0] ?? "",
     warnings,
   };
+}
+
+function rankBySupportArea(usable: Array<{ quad: Quad; lines: LineEq[]; support: number; area: number }>, sensitivity: number) {
+  const ranked = usable.slice().sort((a, b) => b.support - a.support);
+  const slack = Math.max(0.05, 0.26 - sensitivity * 0.0045);
+  const band = ranked.filter((choice) => choice.support >= ranked[0].support - slack);
+  band.sort((a, b) => b.area - a.area || b.support - a.support);
+  return band[0];
+}
+
+function rankByObject(
+  usable: Array<{ quad: Quad; lines: LineEq[]; support: number; minSupport: number; area: number; quality: number }>,
+  raster: Raster,
+  proposal: Quad | null,
+) {
+  let pool = usable;
+  if (proposal && quadIssues(proposal).length === 0) {
+    const diag = Math.hypot(raster.width, raster.height);
+    const near = usable.filter((choice) => cornerMedian(choice.quad, proposal) < diag * 0.12);
+    if (near.length) pool = near;
+  }
+  const viable = pool.filter((choice) => choice.minSupport >= 0.3 && choice.support >= 0.4);
+  const ranked = (viable.length ? viable : pool).slice().sort((a, b) => b.quality - a.quality || b.minSupport - a.minSupport);
+  const best = ranked[0];
+  const enclosing = ranked.filter(
+    (choice) =>
+      choice !== best &&
+      choice.area > best.area * 1.12 &&
+      choice.minSupport >= Math.max(0.22, best.minSupport - 0.28) &&
+      choice.quality >= best.quality - 0.28 &&
+      quadContains(choice.quad, best.quad),
+  );
+  if (!enclosing.length) return best;
+  enclosing.sort((a, b) => b.minSupport - a.minSupport || b.area - a.area);
+  return enclosing[0];
+}
+
+function cornerMedian(found: Quad, truth: Quad): number {
+  const errors = found.map((point, index) => Math.hypot(point.x - truth[index].x, point.y - truth[index].y)).sort((a, b) => a - b);
+  const mid = Math.floor(errors.length / 2);
+  return errors.length % 2 ? errors[mid] : (errors[mid - 1] + errors[mid]) / 2;
+}
+
+function quadContains(outer: Quad, inner: Quad): boolean {
+  if (Math.abs(polygonArea(outer)) <= Math.abs(polygonArea(inner)) * 1.05) return false;
+  return inner.every((point) => pointInPoly(point.x, point.y, outer));
+}
+
+function edgeTransition(raster: Raster, quad: Quad): { mean: number; stable: number } {
+  const distances: number[] = [];
+  let cx = 0;
+  let cy = 0;
+  for (const point of quad) {
+    cx += point.x;
+    cy += point.y;
+  }
+  cx /= 4;
+  cy /= 4;
+  for (let edge = 0; edge < 4; edge++) {
+    const a = quad[edge];
+    const b = quad[(edge + 1) % 4];
+    const line = fitLine([a, b]);
+    if (!line) continue;
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+    const outward = (midX - cx) * line.a + (midY - cy) * line.b >= 0 ? 1 : -1;
+    for (let s = 2; s <= 6; s++) {
+      const t = s / 8;
+      const x = a.x + (b.x - a.x) * t;
+      const y = a.y + (b.y - a.y) * t;
+      const inside = pixelAt(raster, x - line.a * outward * 5, y - line.b * outward * 5);
+      const outside = pixelAt(raster, x + line.a * outward * 5, y + line.b * outward * 5);
+      if (!inside || !outside) continue;
+      distances.push(Math.hypot(inside[0] - outside[0], inside[1] - outside[1], inside[2] - outside[2]));
+    }
+  }
+  if (!distances.length) return { mean: 0, stable: 0 };
+  const mean = distances.reduce((sum, value) => sum + value, 0) / distances.length;
+  const variance = distances.reduce((sum, value) => sum + (value - mean) ** 2, 0) / distances.length;
+  const stable = mean <= 1 ? 0 : Math.max(0, 1 - Math.sqrt(variance) / mean);
+  return { mean, stable };
+}
+
+function pixelAt(raster: Raster, x: number, y: number): [number, number, number] | null {
+  const xi = Math.round(x);
+  const yi = Math.round(y);
+  if (xi < 0 || yi < 0 || xi >= raster.width || yi >= raster.height) return null;
+  const o = (yi * raster.width + xi) * 4;
+  return [raster.data[o], raster.data[o + 1], raster.data[o + 2]];
 }
 
 function empty(fraction: number, overlayPoints: Point[], contour: Point[] | null, warnings: string[]): Detection {
@@ -934,6 +1071,9 @@ function empty(fraction: number, overlayPoints: Point[], contour: Point[] | null
     support: null,
     residualPx: null,
     foregroundFraction: fraction,
+    alternateQuads: [],
+    confident: false,
+    explanation: warnings[0] ?? "No boundary.",
     warnings,
   };
 }

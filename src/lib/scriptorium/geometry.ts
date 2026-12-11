@@ -448,3 +448,22 @@ export function fitView(srcW: number, srcH: number, viewW: number, viewH: number
     ty: (viewH - srcH * s) / 2,
   };
 }
+
+export function viewDimensions(width: number, height: number, turns: 0 | 1 | 2 | 3): { width: number; height: number } {
+  return turns % 2 === 0 ? { width, height } : { width: height, height: width };
+}
+
+/** Canonical pixel → upright view pixel. Turns are clockwise. This is not a resample. */
+export function canonicalToView(p: Point, width: number, height: number, turns: 0 | 1 | 2 | 3): Point {
+  if (turns === 1) return { x: height - p.y, y: p.x };
+  if (turns === 2) return { x: width - p.x, y: height - p.y };
+  if (turns === 3) return { x: p.y, y: width - p.x };
+  return { x: p.x, y: p.y };
+}
+
+export function viewToCanonical(p: Point, width: number, height: number, turns: 0 | 1 | 2 | 3): Point {
+  if (turns === 1) return { x: p.y, y: height - p.x };
+  if (turns === 2) return { x: width - p.x, y: height - p.y };
+  if (turns === 3) return { x: width - p.y, y: p.x };
+  return { x: p.x, y: p.y };
+}

@@ -1,6 +1,7 @@
 import { detectOuterBoundary, measureEdges, type DetectParams } from "./detect.ts";
 import {
   aspectIsUsable,
+  canonicalToView,
   cloneQuad,
   cropWindow,
   estimateRectangleAspect,
@@ -9,7 +10,9 @@ import {
   photographedLongEdge,
   quadIssues,
   quadToRect,
+  viewToCanonical,
 } from "./geometry.ts";
+import { applyOrientation, exifForViewTurns } from "./io.ts";
 import type {
   Anchor,
   AspectSetting,
@@ -115,7 +118,7 @@ export function primaryBoundary(rev: CalibrationRevision): BoundaryDef {
   return found;
 }
 
-export function detectionFingerprint(rev: CalibrationRevision): string {
+export function detectionFingerprint(rev: CalibrationRevision, sources?: Array<{ id: string; viewTurns?: 0 | 1 | 2 | 3 }>): string {
   const b = primaryBoundary(rev);
   return JSON.stringify({
     sensitivity: b.sensitivity,
@@ -123,6 +126,7 @@ export function detectionFingerprint(rev: CalibrationRevision): string {
     inside: b.insideSamples.map((s) => [round(s.x), round(s.y), round(s.r), round(s.g), round(s.b)]),
     outside: b.outsideSamples.map((s) => [round(s.x), round(s.y), round(s.r), round(s.g), round(s.b)]),
     turns: rev.orientationTurns,
+    views: (sources ?? []).map((source) => [source.id, source.viewTurns ?? 0]),
     boundaryId: b.id,
   });
 }
@@ -324,6 +328,8 @@ export function buildCandidate(input: {
     contour: input.detection?.contour ?? null,
     cornerRadiusPx: input.detection?.cornerRadiusPx ?? null,
     foregroundFraction: input.detection?.foregroundFraction ?? 0,
+    alternateQuads: input.detection?.alternateQuads ?? [],
+    confident: input.detection?.confident ?? false,
     warnings,
     score,
   };
@@ -397,6 +403,34 @@ export type AnalysisCycle = {
   stopReport: string | null;
 };
 
+function viewRaster(raster: Raster, turns: 0 | 1 | 2 | 3): Raster {
+  if (!turns) return raster;
+  return applyOrientation(raster, exifForViewTurns(turns)).raster;
+}
+
+function mapQuad(quad: Quad, width: number, height: number, turns: 0 | 1 | 2 | 3, direction: "to-view" | "to-canonical"): Quad {
+  const map = direction === "to-view" ? canonicalToView : viewToCanonical;
+  return quad.map((point) => map(point, width, height, turns)) as Quad;
+}
+
+function mapDetection(
+  detection: ReturnType<typeof detectOuterBoundary>,
+  width: number,
+  height: number,
+  turns: 0 | 1 | 2 | 3,
+): ReturnType<typeof detectOuterBoundary> {
+  if (!turns) return detection;
+  const map = (point: { x: number; y: number }) => viewToCanonical(point, width, height, turns);
+  return {
+    ...detection,
+    corners: detection.corners ? (detection.corners.map(map) as Quad) : null,
+    lines: null,
+    overlayPoints: detection.overlayPoints.map(map),
+    contour: detection.contour ? detection.contour.map(map) : null,
+    alternateQuads: detection.alternateQuads.map((quad) => quad.map(map) as Quad),
+  };
+}
+
 /**
  * Reads original rasters and writes ledger records only.
  * A later pass replaces a corner set only when support improves and residual does not worsen.
@@ -407,6 +441,7 @@ export function analyzeBatch(
   rasters: Map<string, Raster>,
   passes: number,
   earlyStop: boolean,
+  proposals?: ReadonlyMap<string, Quad | null>,
 ): AnalysisCycle {
   const revision = activeRevision(batch);
   if (!revision) throw new Error("No calibration revision.");
@@ -425,20 +460,31 @@ export function analyzeBatch(
       const raster = rasters.get(source.id);
       if (!raster) throw new Error(`Original pixels for ${source.filename} are not in memory.`);
       const anchor = batch.anchors[source.id];
-      const detection = detectOuterBoundary(raster, detectParams(revision));
-      const userPlaced = !!anchor?.confirmed;
+      const turns = source.viewTurns ?? 0;
+      const view = viewRaster(raster, turns);
+      const proposal = proposals?.get(source.id) ?? null;
+      const detection = mapDetection(
+        detectOuterBoundary(view, {
+          ...detectParams(revision),
+          proposal: proposal ? mapQuad(proposal, raster.width, raster.height, turns, "to-view") : null,
+        }),
+        raster.width,
+        raster.height,
+        turns,
+      );
+      const locked = !!anchor?.userAdjusted;
       const built = buildCandidate({
         source,
         raster,
         revision,
-        corners: userPlaced ? anchor.quad : detection.corners,
-        userAdjusted: userPlaced,
-        userConfirmed: userPlaced,
+        corners: locked ? anchor.quad : detection.corners,
+        userAdjusted: locked,
+        userConfirmed: !!anchor?.confirmed,
         pass,
         detection,
       });
       const prev = previousBySource.get(source.id);
-      const chosen = !prev || userPlaced || better(built.candidate, prev) ? built.candidate : { ...prev, pass };
+      const chosen = !prev || locked || better(built.candidate, prev) ? built.candidate : { ...prev, pass };
       if (chosen === built.candidate) passEvidence.push(built.evidence);
       else {
         passEvidence.push({ ...built.evidence, corners: chosen.corners, warnings: [...built.evidence.warnings, "Kept the earlier corner set; this pass was not better supported."] });
@@ -478,7 +524,7 @@ export function analyzeBatch(
     earlyStop,
     stopReport,
     phase: "review",
-    detectionFingerprint: detectionFingerprint(revision),
+    detectionFingerprint: detectionFingerprint(revision, batch.sources),
     geometryFingerprint: geometryFingerprint(revision, batch.anchors),
     frozen: null,
     exports: [],
@@ -512,6 +558,9 @@ export function remeasureBatch(batch: BatchState, rasters: Map<string, Raster>):
       support: null,
       residualPx: null,
       foregroundFraction: prior?.foregroundFraction ?? 0,
+      alternateQuads: prior?.alternateQuads ?? [],
+      confident: prior?.confident ?? false,
+      explanation: prior?.warnings[0] ?? "",
       warnings: [],
     };
     const built = buildCandidate({
@@ -547,7 +596,7 @@ export function latestCandidate(batch: BatchState, sourceId: string): Candidate 
 export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort"): { ok: true; batch: BatchState } | { ok: false; reason: string } {
   const revision = activeRevision(batch);
   if (!revision) return { ok: false, reason: "Nothing is calibrated." };
-  if (batch.detectionFingerprint !== detectionFingerprint(revision)) {
+  if (batch.detectionFingerprint !== detectionFingerprint(revision, batch.sources)) {
     return { ok: false, reason: "Detection settings changed after the last analysis. Run analysis again before freezing." };
   }
   if (batch.geometryFingerprint !== geometryFingerprint(revision, batch.anchors)) {

@@ -106,6 +106,10 @@ export type Evidence = {
   contour: Point[] | null;
   cornerRadiusPx: number | null;
   foregroundFraction: number;
+  /** Other complete quadrilaterals that lost the ranking. Display only. */
+  alternateQuads: Quad[];
+  /** False when a side lacks continuous support. Not a confirmation. */
+  confident: boolean;
   warnings: string[];
   score: EvidenceScore;
 };
@@ -150,6 +154,9 @@ export type SourceRecord = {
   height: number;
   exifOrientation: number;
   orientationMapping: string;
+  /** Clockwise quarter-turns after the canonical decode. Metadata only. */
+  viewTurns: 0 | 1 | 2 | 3;
+  orientationPipeline: string;
   importOrder: number;
 };
 
@@ -228,5 +235,5 @@ export type BatchState = {
 export const EVIDENCE_VERSION = "scriptorium-evidence-1" as const;
 export const EVIDENCE_THRESHOLD = 0.45;
 export const COVERAGE_PASS = 0.995;
-export const PROMPT_VERSION = "scriptorium-boundary-v1";
+export const PROMPT_VERSION = "scriptorium-boundary-v2";
 export const VISION_MODEL = "grok-4.5";

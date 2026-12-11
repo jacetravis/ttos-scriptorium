@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { thumbnailJpeg, decodeOriginal, rasterToPng, verifyPng } from "./decode.ts";
 import { attachExports, executeFrozenPlan } from "./execute.ts";
-import { sha256Hex, sourceId, zipStore } from "./io.ts";
+import { applyOrientation, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeometryIsStale, sha256Hex, sourceId, zipStore } from "./io.ts";
+import { viewToCanonical } from "./geometry.ts";
 import { defaultQuad, measureEdges, snapQuadToRidges } from "./detect.ts";
 import {
   activeRevision,
@@ -72,6 +73,8 @@ type WorkState = {
   acceptEstimate: () => void;
   setLongEdge: (px: number) => void;
   rotateLabels: () => void;
+  rotateView: (direction: "cw" | "ccw" | "reset") => void;
+  redetect: () => Promise<void>;
   placeQuad: () => void;
   confirmCorners: () => void;
   moveCorner: (index: number, point: { x: number; y: number }, commit: boolean) => void;
@@ -122,6 +125,39 @@ function rasters(): Map<string, Raster> {
   return new Map([...originals.entries()].map(([id, value]) => [id, value.raster]));
 }
 
+async function localizeExtent(
+  id: string,
+  set: (partial: Partial<WorkState> | ((state: WorkState) => Partial<WorkState>)) => void,
+  get: () => WorkState,
+): Promise<{ quad: Quad | null; detail: string | null }> {
+  const original = originals.get(id);
+  const source = get().batch.sources.find((item) => item.id === id);
+  if (!original || !source) return { quad: null, detail: null };
+  if (get().visionConfigured === false) {
+    return { quad: null, detail: "Grok vision is not available. The in-browser boundary fit is running instead." };
+  }
+  const turns = source.viewTurns ?? 0;
+  const raster = turns ? applyOrientation(original.raster, exifForViewTurns(turns)).raster : original.raster;
+  set({ busy: "Locating the photographed object" });
+  try {
+    const imageBase64 = await thumbnailJpeg(raster);
+    const result = await proposeBoundary({ data: { imageBase64, width: raster.width, height: raster.height } });
+    if (!result.ok) {
+      set({ visionConfigured: result.error.includes("not configured") ? false : get().visionConfigured });
+      return { quad: null, detail: result.error };
+    }
+    set({ visionConfigured: true });
+    const parsed = parseVisionProposal(result.text, raster.width, raster.height);
+    if (!parsed.ok) return { quad: null, detail: parsed.reason };
+    const quad = turns
+      ? (parsed.corners.map((point) => viewToCanonical(point, original.raster.width, original.raster.height, turns)) as Quad)
+      : parsed.corners;
+    return { quad, detail: null };
+  } catch (err) {
+    return { quad: null, detail: err instanceof Error ? err.message : "The vision request failed." };
+  }
+}
+
 export const useScriptorium = create<WorkState>((set, get) => ({
   batch: emptyBatch(),
   draft: null,
@@ -137,36 +173,86 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   liveQuad: null,
   restored: false,
   boot: async () => {
-    try {
-      const availability = await visionAvailability();
-      set({ visionConfigured: availability.configured });
-    } catch {
-      set({ visionConfigured: false });
-    }
+    const visionPromise = visionAvailability()
+      .then((availability) => availability)
+      .catch(() => null);
     try {
       const saved = await sessionGet<Persisted>("ledger");
       if (!saved?.batch) {
         set({ restored: true });
-        return;
-      }
+      } else {
+      const decodedById = new Map<string, Awaited<ReturnType<typeof decodeOriginal>>>();
       for (const source of saved.batch.sources) {
         const bytes = await sessionGet<ArrayBuffer>(`bytes:${source.id}`);
         if (!bytes) continue;
         const decoded = await decodeOriginal(bytes);
+        decodedById.set(source.id, decoded);
         originals.set(source.id, { bytes, raster: decoded.raster, filename: source.filename });
       }
-      const present = saved.batch.sources.filter((source) => originals.has(source.id));
+      const present = [];
+      let dropped = false;
+      const anchors = { ...saved.batch.anchors };
+      const droppedIds = new Set<string>();
+      for (const source of saved.batch.sources) {
+        const decoded = decodedById.get(source.id);
+        if (!decoded) continue;
+        const stale = restoredGeometryIsStale(source, decoded.raster);
+        if (stale) {
+          dropped = true;
+          droppedIds.add(source.id);
+          delete anchors[source.id];
+        }
+        present.push({
+          ...source,
+          width: decoded.raster.width,
+          height: decoded.raster.height,
+          exifOrientation: decoded.exifOrientation,
+          orientationMapping: decoded.orientationMapping,
+          viewTurns: stale ? 0 : (source.viewTurns ?? 0),
+          orientationPipeline: ORIENTATION_PIPELINE,
+        });
+      }
       set({
-        batch: { ...saved.batch, sources: present },
+        batch: {
+          ...saved.batch,
+          sources: present,
+          anchors,
+          evidence: dropped ? saved.batch.evidence.filter((item) => !droppedIds.has(item.sourceId)) : saved.batch.evidence,
+          candidates: dropped ? saved.batch.candidates.filter((item) => !droppedIds.has(item.sourceId)) : saved.batch.candidates,
+          frozen: dropped ? null : saved.batch.frozen,
+          exports: dropped ? [] : saved.batch.exports,
+          detectionFingerprint: dropped ? null : saved.batch.detectionFingerprint,
+        },
         draft: saved.draft,
         activeId: present.some((source) => source.id === saved.activeId) ? saved.activeId : (present[0]?.id ?? null),
         stage: present.length ? saved.stage : "import",
         restored: true,
-        note: present.length ? "Session restored from this browser. Original bytes were not modified." : null,
+        note: dropped
+          ? "Saved corners were cleared because the orientation frame changed. Detect the boundary again. Original bytes were not modified."
+          : present.length
+            ? "Session restored from this browser. Original bytes were not modified."
+            : null,
       });
+      }
     } catch {
       set({ restored: true, error: "The saved session could not be read. You can import again." });
     }
+    const availability = await visionPromise;
+    if (!availability) {
+      set({ visionConfigured: false });
+      return;
+    }
+    const working = availability.working === true;
+    const current = get().note;
+    set({
+      visionConfigured: working,
+      note:
+        availability.configured && !working
+          ? current
+            ? `${current} ${availability.detail}`
+            : availability.detail
+          : current,
+    });
   },
   setStage: (stage) => set({ stage }),
   setOpacity: (opacity) => set({ opacity }),
@@ -203,6 +289,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
               height: decoded.raster.height,
               exifOrientation: decoded.exifOrientation,
               orientationMapping: decoded.orientationMapping,
+              viewTurns: 0,
+              orientationPipeline: ORIENTATION_PIPELINE,
               importOrder: batch.sources.length + 1,
             },
           ],
@@ -219,10 +307,26 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       return;
     }
     const committed = commit(batch, draft);
-    set({ busy: "Measuring boundaries", batch: committed.batch, draft: committed.draft });
-    const analyzed = analyzeBatch(committed.batch, rasters(), committed.batch.passesRequested || 1, committed.batch.earlyStop);
+    const referenceId = committed.batch.referenceSourceId;
+    const proposals = new Map<string, Quad | null>();
+    let visionDetail: string | null = null;
+    let visionCalls = 0;
+    if (referenceId && get().visionConfigured !== false) {
+      const located = await localizeExtent(referenceId, set, get);
+      visionDetail = located.detail;
+      if (located.quad) {
+        proposals.set(referenceId, located.quad);
+        visionCalls = 1;
+      }
+    }
+    set({ busy: "Measuring boundaries", draft: committed.draft });
+    const analyzed = analyzeBatch(committed.batch, rasters(), committed.batch.passesRequested || 1, committed.batch.earlyStop, proposals);
+    if (visionCalls) {
+      analyzed.batch.instrumentation.aiCalls += visionCalls;
+    }
     const activeId = firstNew ?? get().activeId ?? analyzed.batch.sources[0]?.id ?? null;
     const corners = activeId ? latestCandidate(analyzed.batch, activeId)?.corners ?? null : null;
+    const confident = activeId ? analyzed.batch.evidence.filter((item) => item.sourceId === activeId).at(-1)?.confident : false;
     set({
       batch: analyzed.batch,
       draft: committed.draft,
@@ -231,7 +335,13 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       stage: "calibrate",
       busy: null,
       error: errors.length ? errors.join(" ") : null,
-      note: `Imported ${files.length - errors.length} original${files.length - errors.length === 1 ? "" : "s"}. Hashes are stored. No corrected image was written.`,
+      note: [
+        `Imported ${files.length - errors.length} original${files.length - errors.length === 1 ? "" : "s"}. Hashes are stored. No corrected image was written.`,
+        confident ? "A boundary was measured. It is not confirmed until you confirm it." : "The automatic boundary is uncertain. Move the anchors or detect again.",
+        visionDetail,
+      ]
+        .filter(Boolean)
+        .join(" "),
     });
     await persist(get());
   },
@@ -283,6 +393,47 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const turns = ((draft.orientationTurns + 1) % 4) as 0 | 1 | 2 | 3;
     set({ draft: { ...draft, orientationTurns: turns }, batch: { ...get().batch, detectionFingerprint: null } });
   },
+  rotateView: (direction) => {
+    const { activeId, batch } = get();
+    if (!activeId) return;
+    const sources = batch.sources.map((source) => {
+      if (source.id !== activeId) return source;
+      const current = source.viewTurns ?? 0;
+      const viewTurns =
+        direction === "reset" ? 0 : direction === "cw" ? (((current + 1) % 4) as 0 | 1 | 2 | 3) : (((current + 3) % 4) as 0 | 1 | 2 | 3);
+      return { ...source, viewTurns };
+    });
+    set({
+      batch: { ...batch, sources, detectionFingerprint: null },
+      note: "The photograph turned with its anchors. Nothing was resampled. Detect again if the top edge should follow this view. Rotate label only changes which edge is the top of the export.",
+    });
+  },
+  redetect: async () => {
+    const state = get();
+    if (!state.activeId || !state.draft) return;
+    const anchors = { ...state.batch.anchors };
+    delete anchors[state.activeId];
+    const committed = commit({ ...state.batch, anchors, frozen: null, exports: [], detectionFingerprint: null }, state.draft);
+    set({ batch: committed.batch, draft: committed.draft, busy: "Detecting the boundary again", error: null });
+    const proposals = new Map<string, Quad | null>();
+    const located = await localizeExtent(state.activeId, set, get);
+    if (located.quad) proposals.set(state.activeId, located.quad);
+    const analyzed = analyzeBatch(get().batch, rasters(), 1, false, proposals);
+    if (located.quad) analyzed.batch.instrumentation.aiCalls += 1;
+    const corners = latestCandidate(analyzed.batch, state.activeId)?.corners ?? null;
+    const evidence = analyzed.batch.evidence.filter((item) => item.sourceId === state.activeId).at(-1);
+    set({
+      batch: analyzed.batch,
+      draft: committed.draft,
+      liveQuad: corners,
+      busy: null,
+      stage: "calibrate",
+      note: [evidence?.warnings[0], located.detail, "Automatic detection replaced the previous anchors. It is not a confirmation."]
+        .filter(Boolean)
+        .join(" "),
+    });
+    await persist(get());
+  },
   placeQuad: () => {
     const { activeId, draft } = get();
     const original = activeId ? originals.get(activeId) : undefined;
@@ -324,8 +475,13 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ error: "No strong edge was found near the anchors. They were left where they are." });
       return;
     }
-    const anchors = { ...batch.anchors, [activeId]: { quad: snapped, confirmed: true, userAdjusted: true } };
-    set({ liveQuad: snapped, batch: { ...batch, anchors }, error: null, note: "Anchors snapped to measured gradient ridges. No image was rewritten." });
+    const anchors = { ...batch.anchors, [activeId]: { quad: snapped, confirmed: false, userAdjusted: true } };
+    set({
+      liveQuad: snapped,
+      batch: { ...batch, anchors, frozen: null },
+      error: null,
+      note: "Anchors moved onto nearby ridges. That is not a confirmation, and it did not rewrite the photograph.",
+    });
     remeasureNow(set, get);
   },
   addSample: (which, point) => {
@@ -426,7 +582,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         });
         return;
       }
-      const anchors = { ...get().batch.anchors, [activeId]: { quad: snapped, confirmed: false, userAdjusted: true } };
+      const anchors = { ...get().batch.anchors, [activeId]: { quad: snapped, confirmed: false, userAdjusted: false } };
       set({
         liveQuad: snapped,
         busy: null,
@@ -567,7 +723,7 @@ function downloadBlob(blob: Blob, filename: string) {
 export function detectionStale(batch: BatchState, draft: CalibrationRevision | null): boolean {
   const rev = draft ?? activeRevision(batch);
   if (!rev || !batch.detectionFingerprint) return true;
-  return detectionFingerprint(rev) !== batch.detectionFingerprint;
+  return detectionFingerprint(rev, batch.sources) !== batch.detectionFingerprint;
 }
 
 export function geometryStale(batch: BatchState, draft: CalibrationRevision | null): boolean {

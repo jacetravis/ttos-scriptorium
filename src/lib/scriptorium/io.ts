@@ -206,3 +206,137 @@ export function quadMeanError(found: Quad, truth: Quad): { median: number; max: 
   const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
   return { median, max: sorted[sorted.length - 1], errors };
 }
+
+export const ORIENTATION_PIPELINE = "scriptorium-orient-2";
+
+/** Quarter-turns clockwise. 1 → EXIF 6, 2 → EXIF 3, 3 → EXIF 8. */
+export function exifForViewTurns(turns: 0 | 1 | 2 | 3): number {
+  return [1, 6, 3, 8][turns] ?? 1;
+}
+
+export function exifSwapsAxes(orientation: number): boolean {
+  return orientation >= 5 && orientation <= 8;
+}
+
+/** JPEG SOF or PNG IHDR size. This is the stored raster, before EXIF orientation. */
+export function storedRasterSize(bytes: ArrayBuffer | Uint8Array): { width: number; height: number } | null {
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (u.length >= 24 && u[0] === 0x89 && u[1] === 0x50 && u[2] === 0x4e && u[3] === 0x47) {
+    const width = (u[16] << 24) | (u[17] << 16) | (u[18] << 8) | u[19];
+    const height = (u[20] << 24) | (u[21] << 16) | (u[22] << 8) | u[23];
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (u.length < 4 || u[0] !== 0xff || u[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < u.length) {
+    if (u[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    const marker = u[i + 1];
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+      i += 2;
+      continue;
+    }
+    const length = (u[i + 2] << 8) | u[i + 3];
+    if (length < 2 || i + 2 + length > u.length) return null;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      const height = (u[i + 5] << 8) | u[i + 6];
+      const width = (u[i + 7] << 8) | u[i + 8];
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    i += 2 + length;
+  }
+  return null;
+}
+
+export type OrientationDecision = {
+  /** Apply our EXIF remap to the chosen pixels. False when the decoder already did. */
+  apply: boolean;
+  source: "none" | "auto";
+  /** Empty when applyOrientation supplies the mapping string. */
+  mapping: string;
+};
+
+/**
+ * One orientation, never two.
+ * `none` is a decode that ignored EXIF. `auto` is the browser default,
+ * which Android Chrome already rotates. The old fallback rotated that bitmap again.
+ */
+export function decideOrientation(input: {
+  orientation: number;
+  stored: { width: number; height: number } | null;
+  none: { width: number; height: number } | null;
+  auto: { width: number; height: number } | null;
+  pixelsDiffer: boolean | null;
+}): OrientationDecision {
+  const orientation = input.orientation >= 1 && input.orientation <= 8 ? input.orientation : 1;
+  if (orientation === 1) {
+    return {
+      apply: false,
+      source: input.none ? "none" : "auto",
+      mapping: "exif-1: already canonical, x right, y down",
+    };
+  }
+  const swaps = exifSwapsAxes(orientation);
+  const { stored, none, auto } = input;
+  const same = (a: { width: number; height: number } | null, w: number, h: number) => !!a && a.width === w && a.height === h;
+  const noneStored = !!stored && same(none, stored.width, stored.height);
+  const noneSwapped = !!stored && swaps && same(none, stored.height, stored.width);
+  const autoSwapped = !!stored && swaps && same(auto, stored.height, stored.width);
+  const autoStored = !!stored && same(auto, stored.width, stored.height);
+
+  if (none && noneStored && !noneSwapped) {
+    return { apply: true, source: "none", mapping: "" };
+  }
+  if (none && noneSwapped) {
+    return {
+      apply: false,
+      source: "none",
+      mapping: `exif-${orientation}: browser ignored imageOrientation none and already rotated; not applied again`,
+    };
+  }
+  if (none && auto && !swaps && input.pixelsDiffer === true) {
+    return { apply: true, source: "none", mapping: "" };
+  }
+  if (none && auto && input.pixelsDiffer === false) {
+    return {
+      apply: false,
+      source: "auto",
+      mapping: `exif-${orientation}: both decodes match, so the browser already applied orientation; not applied again`,
+    };
+  }
+  if (!none && auto && swaps && autoSwapped) {
+    return {
+      apply: false,
+      source: "auto",
+      mapping: `exif-${orientation}: fallback decode was already oriented; not applied again`,
+    };
+  }
+  if (!none && auto && swaps && autoStored) {
+    return { apply: true, source: "auto", mapping: "" };
+  }
+  if (!none && auto && !swaps) {
+    return {
+      apply: false,
+      source: "auto",
+      mapping: `exif-${orientation}: only an auto decode was available; not applied a second time`,
+    };
+  }
+  if (none) return { apply: true, source: "none", mapping: "" };
+  return {
+    apply: false,
+    source: "auto",
+    mapping: `exif-${orientation}: orientation left unchanged`,
+  };
+}
+
+/** Drop saved corners when a restored decode no longer matches the ledger frame. */
+export function restoredGeometryIsStale(
+  source: { width: number; height: number; orientationPipeline?: string; exifOrientation?: number },
+  decoded: { width: number; height: number },
+): boolean {
+  if (source.width !== decoded.width || source.height !== decoded.height) return true;
+  if (source.orientationPipeline === ORIENTATION_PIPELINE) return false;
+  return (source.exifOrientation ?? 1) !== 1;
+}

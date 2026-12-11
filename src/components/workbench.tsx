@@ -3,6 +3,7 @@ import { PreviewPlate, Viewport } from "@/components/viewport.tsx";
 import { primaryBoundary, latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { detectionStale, geometryStale, useScriptorium, type Stage } from "@/lib/scriptorium/store.ts";
 import type { EdgeId } from "@/lib/scriptorium/types.ts";
+import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
 
 const stages: Array<{ id: Stage; label: string }> = [
   { id: "import", label: "Import" },
@@ -119,6 +120,7 @@ function ImportPanel() {
               <span className="block truncate">{source.filename}</span>
               <span className="text-muted">
                 {source.width}×{source.height} · {source.sha256.slice(0, 8)} · {source.orientationMapping}
+                {source.viewTurns ? ` · turned ${source.viewTurns * 90}°` : ""}
               </span>
             </button>
           </li>
@@ -144,6 +146,8 @@ function CalibratePanel() {
   const acceptEstimate = useScriptorium((s) => s.acceptEstimate);
   const setLongEdge = useScriptorium((s) => s.setLongEdge);
   const rotateLabels = useScriptorium((s) => s.rotateLabels);
+  const rotateView = useScriptorium((s) => s.rotateView);
+  const redetect = useScriptorium((s) => s.redetect);
   const placeQuad = useScriptorium((s) => s.placeQuad);
   const confirmCorners = useScriptorium((s) => s.confirmCorners);
   const snapToEdges = useScriptorium((s) => s.snapToEdges);
@@ -155,10 +159,21 @@ function CalibratePanel() {
   if (!draft) return <p className="text-sm text-muted">Import an image first.</p>;
   const boundary = primaryBoundary(draft);
   const candidate = activeId ? latestCandidate(batch, activeId) : null;
+  const evidence = activeId ? batch.evidence.filter((item) => item.sourceId === activeId).at(-1) : null;
+  const source = batch.sources.find((item) => item.id === activeId);
   return (
     <section className="flex flex-col gap-4">
       <h2 className="font-display text-xl">{boundary.label}</h2>
       <div className="flex flex-wrap gap-2">
+        <button type="button" className="work-button" onClick={() => rotateView("ccw")}>Rotate counterclockwise</button>
+        <button type="button" className="work-button" onClick={() => rotateView("cw")}>Rotate clockwise</button>
+        <button type="button" className="work-button" onClick={() => rotateView("reset")} disabled={!source?.viewTurns}>Reset orientation</button>
+      </div>
+      <p className="text-sm text-muted">
+        These turn the photograph and its anchors together. They do not resample it, and they are not the same as changing which edge is the top of the export.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="work-button" onClick={() => void redetect()}>Detect boundaries again</button>
         <button type="button" className="work-button" onClick={placeQuad}>Place quad</button>
         <button type="button" className="work-button" onClick={snapToEdges}>Snap to edges</button>
         <button type="button" className="work-button" onClick={confirmCorners}>Confirm</button>
@@ -168,7 +183,14 @@ function CalibratePanel() {
         {visionConfigured === false ? "Vision unavailable" : "Ask Grok for a proposal"}
       </button>
       <p className="text-sm text-muted">
-        Drag the four anchors. The loupe reads the original. Grok may suggest a shape; only a fit to measured edges is kept.
+        {visionConfigured === false
+          ? "Grok vision is not available here. Corners come from the photograph itself, or from you."
+          : visionConfigured === null
+            ? "Checking whether Grok vision answers."
+            : "On import, Grok may suggest where the object is. Measured edges decide the corners. A suggestion is not a confirmation."}
+      </p>
+      <p className="text-sm text-muted">
+        Dots are gradients. The solid line is the selected boundary. A dashed side lacks support. Faint quads are other candidates. Dragging an anchor is a manual adjustment and is kept until you detect again.
       </p>
       <Slider label="Edge sensitivity" min={0} max={100} value={boundary.sensitivity} onChange={(value) => patchBoundary({ sensitivity: value })} />
       <Slider label="Color tolerance" min={0} max={100} value={boundary.colorTolerance} onChange={(value) => patchBoundary({ colorTolerance: value })} />
@@ -246,7 +268,20 @@ function CalibratePanel() {
           {candidate.score.aggregate == null ? "none" : candidate.score.aggregate.toFixed(2)} (not a probability).
         </p>
       ) : null}
-      {candidate?.warnings[0] ? <p className="text-sm text-muted">{candidate.warnings[0]}</p> : null}
+      {evidence ? (
+        <ul className="flex flex-col gap-1 text-sm text-muted">
+          {EDGE_IDS.map((edge) => (
+            <li key={edge}>
+              {edge}: support {evidence.support[edge].toFixed(2)}
+              {evidence.support[edge] < 0.34 ? " — uncertain" : ""}
+              {evidence.edgeProvenance[edge] === "manual" ? " — moved by you" : ""}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {candidate?.warnings.map((warning) => (
+        <p key={warning} className="text-sm text-muted">{warning}</p>
+      ))}
     </section>
   );
 }

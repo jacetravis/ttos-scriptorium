@@ -1,9 +1,41 @@
 import exifr from "exifr";
-import { applyOrientation } from "./io.ts";
+import { applyOrientation, decideOrientation, storedRasterSize } from "./io.ts";
 import type { Raster } from "./types.ts";
 
 const MAX_BYTES = 40 * 1024 * 1024;
 const MAX_PIXELS = 18_000_000;
+
+async function readBitmap(blob: Blob, imageOrientation: "none" | "from-image"): Promise<Raster | null> {
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(blob, { imageOrientation });
+  } catch {
+    return null;
+  }
+  try {
+    if (bitmap.width * bitmap.height > MAX_PIXELS) throw new Error("That image is over 18 megapixels.");
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, 0, 0);
+    const image = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    return { width: image.width, height: image.height, data: image.data };
+  } finally {
+    bitmap.close();
+  }
+}
+
+function pixelsDiffer(a: Raster, b: Raster): boolean {
+  if (a.width !== b.width || a.height !== b.height) return true;
+  const spots = [0, Math.floor((a.width * a.height) / 2), a.width * a.height - 1];
+  for (const index of spots) {
+    const o = index * 4;
+    if (a.data[o] !== b.data[o] || a.data[o + 1] !== b.data[o + 1] || a.data[o + 2] !== b.data[o + 2]) return true;
+  }
+  return false;
+}
 
 export async function decodeOriginal(bytes: ArrayBuffer): Promise<{
   raster: Raster;
@@ -19,33 +51,30 @@ export async function decodeOriginal(bytes: ArrayBuffer): Promise<{
     orientation = 1;
   }
   const blob = new Blob([bytes]);
-  let bitmap: ImageBitmap;
-  try {
-    bitmap = await createImageBitmap(blob, { imageOrientation: "none" });
-  } catch {
-    bitmap = await createImageBitmap(blob);
+  const stored = storedRasterSize(bytes);
+  const none = await readBitmap(blob, "none");
+  const needsAuto = orientation !== 1 && (!none || !stored || (orientation >= 2 && orientation <= 4));
+  const auto = needsAuto || !none ? await readBitmap(blob, "from-image") : null;
+  if (!none && !auto) throw new Error("Could not read pixels.");
+  const decision = decideOrientation({
+    orientation,
+    stored,
+    none: none ? { width: none.width, height: none.height } : null,
+    auto: auto ? { width: auto.width, height: auto.height } : null,
+    pixelsDiffer: none && auto ? pixelsDiffer(none, auto) : null,
+  });
+  const chosen = decision.source === "none" ? none : auto;
+  if (!chosen) throw new Error("Could not read pixels.");
+  if (chosen.width * chosen.height > MAX_PIXELS) throw new Error("That image is over 18 megapixels.");
+  if (!decision.apply) {
+    return { raster: chosen, exifOrientation: orientation, orientationMapping: decision.mapping };
   }
-  try {
-    if (bitmap.width * bitmap.height > MAX_PIXELS) throw new Error("That image is over 18 megapixels.");
-    const canvas = document.createElement("canvas");
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) throw new Error("Could not read pixels.");
-    ctx.drawImage(bitmap, 0, 0);
-    const image = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-    const oriented = applyOrientation(
-      { width: image.width, height: image.height, data: image.data },
-      orientation,
-    );
-    return {
-      raster: oriented.raster,
-      exifOrientation: orientation,
-      orientationMapping: oriented.mapping,
-    };
-  } finally {
-    bitmap.close();
-  }
+  const oriented = applyOrientation(chosen, orientation);
+  return {
+    raster: oriented.raster,
+    exifOrientation: orientation,
+    orientationMapping: oriented.mapping,
+  };
 }
 
 export async function thumbnailJpeg(raster: Raster, maxSide = 512): Promise<string> {
