@@ -45,12 +45,15 @@ export async function executeFrozenPlan(
     if (original.sha256 !== item.sha256) {
       throw new Error(`Source hash mismatch for ${item.sourceId}. The plan does not match the original bytes.`);
     }
+    const scale = item.outputScale ?? 1;
     const raster = resampleMaster({
       source: original.raster,
       inverseHomography: item.inverseHomography,
       canvas: item.canvas,
       mode: "final",
       contour: item.contourPolicy === "preserve-contour" ? item.contour : null,
+      content: item.outputPlacement ?? null,
+      kernel: scale > 0 && scale < 1 / 1.75 ? "area" : "bilinear",
     });
     const pngBytes = await encodePng(raster);
     const sha = await sha256Hex(pngBytes);
@@ -70,6 +73,9 @@ export async function executeFrozenPlan(
         plan.decision === "best-effort" ? "Best-effort release. Not fully validated." : "Frozen strict plan.",
         item.aspectProvenance === "estimated" ? "Object proportions were estimated, not supplied as a known measurement." : "",
         item.uncertain && plan.decision === "strict" ? "A review condition was waived. The file is not labeled fully validated." : "",
+        item.outputPlacement && (item.outputPlacement.x > 0 || item.outputPlacement.y > 0 || item.outputPlacement.width < item.canvas.width || item.outputPlacement.height < item.canvas.height)
+          ? "Transparent padding is not photographed content."
+          : "",
       ].filter(Boolean),
       originX: 0,
       originY: 0,

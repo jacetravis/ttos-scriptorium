@@ -47,6 +47,18 @@ import {
 } from "./auto-prepare.ts";
 import { resampleMaster, telemetry } from "./resample.ts";
 import { deleteWorkspaceStorage, sessionGet, sessionSet } from "./session.ts";
+import {
+  defaultOutputPolicy,
+  interpretSavePicker,
+  isIdentityOutput,
+  normalizeOutputPolicy,
+  pixelPolicyKey,
+  retrySavePlan,
+  safeArchiveName,
+  savePickerSupported,
+  writeVerifiedBlob,
+  type OutputPolicy,
+} from "./output-policy.ts";
 import type { Anchor, BatchState, BoundaryDef, BoundaryLocks, CalibrationRevision, CountMode, LayerDef, Quad, Raster } from "./types.ts";
 import { PROMPT_VERSION, VISION_MODEL } from "./types.ts";
 import { proposeBoundary, visionAvailability } from "./vision.ts";
@@ -72,6 +84,8 @@ let analysisAbort = new AbortController();
 let analysisRunning = false;
 let autoSerial = 0;
 let autoRunning = false;
+let saveHandle: { name?: string; createWritable: () => Promise<WritableStream & { write?: (data: Blob) => Promise<void>; close?: () => Promise<void> }> } | null = null;
+let retainedArchive: { blob: Blob; filename: string; dispose: () => Promise<void> } | null = null;
 const offeredArchives = new Map<string, () => Promise<void>>();
 async function readOriginalBytes(id: string): Promise<ArrayBuffer> {
   const bytes = await sessionGet<ArrayBuffer>(`bytes:${id}`);
@@ -168,6 +182,7 @@ type Persisted = {
   stage: Stage;
   mode?: OperatingMode;
   auto?: AutoMetrics;
+  outputPolicy?: OutputPolicy;
 };
 
 type WorkState = {
@@ -190,12 +205,18 @@ type WorkState = {
   decodedEpoch: number;
   mode: OperatingMode;
   auto: AutoMetrics;
+  outputPolicy: OutputPolicy;
+  destinationName: string | null;
   chooseMode: (mode: OperatingMode) => void;
   openAdvanced: (sourceId?: string) => void;
   returnToAutomatic: () => Promise<void>;
   continueAutomatic: () => Promise<void>;
   cancelAutomatic: () => void;
   confirmOmit: (sourceIds: string[]) => Promise<void>;
+  setOutputPolicy: (patch: Partial<OutputPolicy>) => void;
+  chooseDestination: () => Promise<void>;
+  saveVerifiedAgain: () => Promise<void>;
+  exportAutomatic: () => Promise<void>;
   cancelExecution: () => void;
   cancelAnalysis: () => void;
   releaseArchive: () => Promise<void>;
@@ -273,7 +294,7 @@ function commit(batch: BatchState, draft: CalibrationRevision): { batch: BatchSt
   };
 }
 
-async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "stage" | "mode" | "auto">) {
+async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "stage" | "mode" | "auto" | "outputPolicy">) {
   const gen = workspaceGeneration;
   const serial = autoSerial;
   const payload: Persisted = {
@@ -283,9 +304,11 @@ async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "
     stage: state.stage,
     mode: state.mode,
     auto: state.auto,
+    outputPolicy: state.outputPolicy,
   };
   try {
     if (gen !== workspaceGeneration || serial !== autoSerial) return;
+    await sessionSet("output-policy", state.outputPolicy);
     await sessionSet("ledger", payload);
   } catch {
     /* session storage is optional; the in-memory ledger still works */
@@ -372,10 +395,12 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   decodedEpoch: 0,
   mode: "choose",
   auto: emptyAuto(),
+  outputPolicy: defaultOutputPolicy(),
+  destinationName: null,
   cancelExecution: () => exportAbort?.abort(new DOMException("Export cancelled", "AbortError")),
   cancelAnalysis: () => analysisAbort.abort(new DOMException("Analysis cancelled", "AbortError")),
   hasStagedArchive: false,
-  releaseArchive: async () => { try { for (const cleanup of [...offeredArchives.values()]) await cleanup(); set({ hasStagedArchive: false }); } catch (err) { set({ error: err instanceof Error ? err.message : "Could not remove staged archive." }); } },
+  releaseArchive: async () => { try { for (const cleanup of [...offeredArchives.values()]) await cleanup(); if (retainedArchive) { await retainedArchive.dispose().catch(() => {}); retainedArchive = null; } set({ hasStagedArchive: false }); } catch (err) { set({ error: err instanceof Error ? err.message : "Could not remove staged archive." }); } },
   boot: async () => {
     const gen = workspaceGeneration;
     const visionPromise = visionAvailability()
@@ -383,9 +408,11 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       .catch(() => null);
     try {
       const saved = await sessionGet<Persisted>("ledger");
+      const storedPolicy = await sessionGet<Partial<OutputPolicy> | null>("output-policy");
+      const outputPolicy = normalizeOutputPolicy(storedPolicy ?? saved?.outputPolicy);
       if (gen !== workspaceGeneration) return;
       if (!saved?.batch) {
-        set({ restored: true, mode: "choose", auto: emptyAuto() });
+        set({ restored: true, mode: "choose", auto: emptyAuto(), outputPolicy });
       } else {
       const present = [];
       let dropped = false;
@@ -430,10 +457,14 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       const nextBoundary = nextDraft ? primaryBoundary(nextDraft).id : null;
       const restoredCandidate = nextActive && nextBoundary ? latestCandidate(nextBatch, nextActive, nextBoundary) : null;
       const mode = migrateOperatingMode({ mode: saved.mode, sourceCount: present.length });
-      let auto = saved.auto ?? emptyAuto(mode === "automatic" ? "interrupted" : "not-started");
+      let auto = { ...emptyAuto(mode === "automatic" ? "interrupted" : "not-started"), ...(saved.auto ?? {}) };
       if (mode === "automatic") {
         auto = { ...auto, phase: restoreAutoPhase(mode, dropped ? "interrupted" : auto.phase) };
         if (dropped) auto = { ...auto, termination: "Saved corners were cleared because the orientation frame changed. Automatic preparation was not restarted." };
+        if (auto.phase !== "ready" && auto.phase !== "completed") {
+          auto.ready = false;
+          auto.overall = Math.min(0.99, Number(auto.overall) || 0);
+        }
       } else auto = emptyAuto();
       set({
         batch: nextBatch,
@@ -444,6 +475,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         stage: present.length ? saved.stage : "import",
         mode,
         auto,
+        outputPolicy,
         restored: true,
         note: dropped
           ? "Saved corners were cleared because the orientation frame changed. Detect the boundary again. Original bytes were not modified."
@@ -469,6 +501,113 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     if (get().batch.sources.length && mode === "choose") return;
     set({ mode, error: null, auto: mode === "automatic" ? { ...get().auto, phase: get().batch.sources.length ? get().auto.phase : "not-started" } : get().auto });
     void persist(get());
+  },
+  setOutputPolicy: (patch) => {
+    const prev = get().outputPolicy;
+    const next = normalizeOutputPolicy({ ...prev, ...patch });
+    const pixelChanged = pixelPolicyKey(next) !== pixelPolicyKey(prev);
+    let batch = get().batch;
+    let error: string | null = get().error;
+    let note: string | null = null;
+    if (!pixelChanged) {
+      set({ outputPolicy: next, note: patch.filename ? "Archive name updated. The measurements were not repeated." : null });
+      void persist(get());
+      return;
+    }
+    batch = { ...batch, frozen: null, exports: [] };
+    note = "Output size was recalculated from the existing measurements. Boundary discovery was not repeated.";
+    if (batch.candidates.length && batch.detectionFingerprint && !detectionStale(batch, get().draft) && !geometryStale(batch, get().draft)) {
+      const frozen = tryFreeze(batch, "strict", { outputPolicy: next });
+      if (frozen.ok) batch = frozen.batch;
+      else {
+        error = frozen.reason;
+        note = "Measurements were kept. The output plan could not be rebuilt, and nothing was reduced silently.";
+      }
+    }
+    set({ outputPolicy: next, batch, error, note });
+    void persist(get());
+  },
+  chooseDestination: async () => {
+    const host = typeof window === "undefined" ? null : (window as Window & { showSaveFilePicker?: (options: { suggestedName?: string; types?: Array<{ description: string; accept: Record<string, string[]> }> }) => Promise<{ name?: string; createWritable: () => Promise<WritableStream> }> });
+    if (!savePickerSupported(host)) {
+      saveHandle = null;
+      set({ destinationName: null, note: "This browser cannot open a save location. Create export uses the normal download. The browser chooses the folder, and this app cannot see it." });
+      return;
+    }
+    const picked = await interpretSavePicker(() => host!.showSaveFilePicker!({
+      suggestedName: safeArchiveName(get().outputPolicy.filename),
+      types: [{ description: "Zip archive", accept: { "application/zip": [".zip"] } }],
+    }));
+    if (!picked.ok) {
+      set({ note: picked.detail, error: null });
+      return;
+    }
+    saveHandle = picked.value;
+    set({ destinationName: picked.value.name ?? safeArchiveName(get().outputPolicy.filename), note: "Save location selected. The archive is written only after it has been verified. Export has not started.", error: null });
+  },
+  saveVerifiedAgain: async () => {
+    if (retrySavePlan(!!retainedArchive) !== "reuse-staged" || !retainedArchive) {
+      set({ error: "No verified archive is staged. Create export first. Extraction was not repeated." });
+      return;
+    }
+    const filename = safeArchiveName(get().outputPolicy.filename || retainedArchive.filename);
+    if (saveHandle) {
+      const written = await writeVerifiedBlob(retainedArchive.blob, saveHandle);
+      if (!written.ok) {
+        set({
+          busy: null,
+          error: `${written.detail} The verified archive is still staged. Extraction was not repeated.`,
+          auto: get().mode === "automatic" ? { ...get().auto, phase: "ready", ready: true, stage: "Save was not completed" } : get().auto,
+        });
+        return;
+      }
+      set({
+        busy: null,
+        error: null,
+        hasStagedArchive: true,
+        note: `Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. Extraction was not repeated.`,
+        auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, stage: "Export completed", termination: "The verified archive was saved again. Extraction was not repeated." } : get().auto,
+      });
+      return;
+    }
+    triggerDownload(retainedArchive.blob, filename);
+    set({
+      busy: null,
+      error: null,
+      hasStagedArchive: true,
+      note: "The verified archive was offered to the browser again. The browser chooses the folder. This app cannot see it. Extraction was not repeated.",
+      auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, stage: "Export completed" } : get().auto,
+    });
+  },
+  exportAutomatic: async () => {
+    const state = get();
+    if (state.mode !== "automatic") {
+      await state.execute();
+      return;
+    }
+    if (retainedArchive) {
+      set({ error: "A verified archive is already staged. Save it again or release it before extracting once more." });
+      return;
+    }
+    let batch = state.batch;
+    const policy = state.outputPolicy;
+    const frozen = batch.frozen;
+    const currentKey = frozen?.outputPolicy ? pixelPolicyKey(normalizeOutputPolicy(frozen.outputPolicy)) : null;
+    const needsPlan = !frozen || (currentKey ? currentKey !== pixelPolicyKey(policy) : !isIdentityOutput(policy));
+    if (needsPlan) {
+      if (detectionStale(batch, state.draft) || geometryStale(batch, state.draft)) {
+        set({ error: "Measurements changed. Preparation has to run again before export. Discovery was not started automatically." });
+        return;
+      }
+      const rebuilt = tryFreeze(batch, "strict", { outputPolicy: policy });
+      if (!rebuilt.ok) {
+        set({ error: rebuilt.reason });
+        return;
+      }
+      batch = rebuilt.batch;
+      set({ batch });
+    }
+    await get().execute({ includeOriginals: policy.includeOriginals });
   },
   openAdvanced: (sourceId) => {
     autoSerial += 1;
@@ -1180,7 +1319,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   },
   execute: async (options) => {
     if (exportTask || resetting) return;
-    if (offeredArchives.size) { set({ error: "Finish saving the previous archive and release its staging file before exporting again." }); return; }
+    if (retainedArchive || offeredArchives.size) { set({ error: "A verified archive is already staged. Save it or release its staging file before exporting again." }); return; }
     const gen = workspaceGeneration;
     const state = get();
     const plan = state.batch.frozen;
@@ -1188,6 +1327,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     if (detectionStale(state.batch, state.draft) || geometryStale(state.batch, state.draft)) {
       set({ error: "The frozen plan is stale. Reanalyze and freeze again." }); return;
     }
+    const filename = state.mode === "automatic" ? safeArchiveName(state.outputPolicy.filename) : `scriptorium-${plan.id}.zip`;
     const controller = new AbortController();
     exportAbort = controller;
     const before = telemetry.finalResamples;
@@ -1199,25 +1339,74 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       let result: BatchExportResult | undefined;
       let offered = false;
       try {
-        set({ busy: "Staging verified archive", error: null });
+        set({
+          busy: "Staging verified archive",
+          error: null,
+          auto: state.mode === "automatic" ? { ...get().auto, phase: "exporting", exportFraction: 0, stage: "Staging verified archive" } : get().auto,
+        });
         const info = state.batch.sources.map(source => {
           const revision = revisionForSource(state.batch, source.id);
           return { id: source.id, filename: source.filename, sha256: source.sha256, profileId: revision?.profileId ?? null, profileRevisionId: revision?.id ?? null, profileName: revision?.profileName ?? null };
         });
         result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: !!options?.includeOriginals, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
-          progress: (done, total) => { assertCurrent(); set({ busy: `Staging verified archive ${done} of ${total}` }); },
+          progress: (done, total) => {
+            assertCurrent();
+            const fraction = total ? done / total : 0;
+            set({
+              busy: `Staging verified archive ${done} of ${total}`,
+              auto: get().mode === "automatic" ? { ...get().auto, phase: "exporting", exportFraction: fraction, stage: "Staging verified archive" } : get().auto,
+            });
+          },
         });
         assertCurrent();
-        offerStagedArchive(result, `scriptorium-${plan.id}.zip`);
-        offered = true;
+        const bytes = result.blob.size;
         const next = attachExports(get().batch, result.outputs);
         telemetry.finalResamples = before + result.resamples;
         next.instrumentation.finalResamples = telemetry.finalResamples;
         next.instrumentation.previewResamples = telemetry.previewResamples;
-        set({ batch: next, hasStagedArchive: true, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", stage: "Export completed", termination: "Archive verified after Create export. Original bytes were not changed." } : get().auto, note: "Archive verified; browser download requested. Original bytes were not changed." });
+        if (state.mode === "automatic" && saveHandle) {
+          retainedArchive = { blob: result.blob, filename, dispose: () => result!.stage.dispose() };
+          const written = await writeVerifiedBlob(result.blob, saveHandle);
+          if (!written.ok) {
+            offered = true;
+            set({
+              batch: next,
+              hasStagedArchive: true,
+              busy: null,
+              error: `${written.detail} The verified archive is still staged. Extraction was not repeated.`,
+              note: "Saving failed. This is not a completed export.",
+              auto: { ...get().auto, phase: "ready", ready: true, exportFraction: 1, stage: "Save was not completed", termination: "The archive was verified, but saving it failed. Extraction was not repeated." },
+            });
+            await persist(get());
+            return;
+          }
+          offered = true;
+          set({
+            batch: next,
+            hasStagedArchive: true,
+            busy: null,
+            stage: "export",
+            error: null,
+            note: `Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. ${bytes} bytes. Original bytes were not changed.`,
+            auto: { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: `Archive verified and saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}. ${bytes} bytes.` },
+          });
+          await persist(get());
+          return;
+        }
+        offerStagedArchive(result, filename);
+        retainedArchive = { blob: result.blob, filename, dispose: async () => {} };
+        offered = true;
+        const downloadNote = state.mode === "automatic"
+          ? `Archive verified. ${bytes} bytes. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.`
+          : "Archive verified; browser download requested. Original bytes were not changed.";
+        set({ batch: next, hasStagedArchive: true, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: downloadNote } : get().auto, note: downloadNote });
         await persist(get());
       } catch (err) {
-        if (gen === workspaceGeneration) set({ busy: null, error: err instanceof Error ? err.message : "Execution failed." });
+        if (gen === workspaceGeneration) set({
+          busy: null,
+          error: err instanceof Error ? err.message : "Execution failed.",
+          auto: get().mode === "automatic" && get().auto.phase === "exporting" ? { ...get().auto, phase: "ready", ready: !!get().batch.frozen, stage: "Export was not completed", exportFraction: 0 } : get().auto,
+        });
       } finally {
         if (result && !offered) await result.stage.dispose().catch(() => {});
       }
@@ -1234,12 +1423,15 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ error: "Freeze the plan, then preview. The preview is not stored and is not analyzed." });
       return;
     }
+    const scale = item.outputScale ?? 1;
     previewRaster = resampleMaster({
       source: original.raster,
       inverseHomography: item.inverseHomography,
       canvas: item.canvas,
       mode: "preview",
       contour: item.contourPolicy === "preserve-contour" ? item.contour : null,
+      content: item.outputPlacement ?? null,
+      kernel: scale > 0 && scale < 1 / 1.75 ? "area" : "bilinear",
     });
     set({
       batch: {
@@ -1510,6 +1702,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     exportAbort?.abort(new DOMException("Workspace reset", "AbortError"));
     if (exportTask) await exportTask.catch(() => {});
     for (const cleanup of [...offeredArchives.values()]) await cleanup().catch(() => {});
+    if (retainedArchive) { await retainedArchive.dispose().catch(() => {}); retainedArchive = null; }
+    saveHandle = null;
     decoding.clear();
     decodedOrder.length = 0;
     activePhotoId = null;
@@ -1542,6 +1736,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       liveQuad: null,
       mode: "choose",
       auto: emptyAuto(),
+      outputPolicy: get().outputPolicy,
+      destinationName: null,
       opacity: 0.9,
       tool: "corners",
       selectedCorner: 0,
@@ -1585,6 +1781,7 @@ async function runAutomaticPrepare(): Promise<void> {
       maxPasses: 5,
       interventions: useScriptorium.getState().auto.interventions,
       omitted: useScriptorium.getState().auto.omitted,
+      outputPolicy: useScriptorium.getState().outputPolicy,
       vision: useScriptorium.getState().visionConsent && useScriptorium.getState().visionConfigured === true
         ? {
             enabled: true,
@@ -1724,6 +1921,18 @@ function sampleMean(raster: Raster, x: number, y: number, radius: number) {
   }
   if (!n) return null;
   return { r: r / n, g: g / n, b: b / n };
+}
+
+function triggerDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
 }
 
 function offerStagedArchive(result: BatchExportResult, filename: string) {

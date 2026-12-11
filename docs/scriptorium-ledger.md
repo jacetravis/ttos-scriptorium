@@ -130,3 +130,34 @@ Checked on this workspace, synthetic images only:
 
 Not verified: physical Android, the original phone photographs, a weak edge that only a later cohort pass can recover, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
 
+## Finishing studio, UX04
+
+Reviewed checkpoint: `0cc665278bd8c012622249dbd38fa5e390f16376`.
+
+Fully Automated now has an output policy beside the existing preparation path. The default is still Original Fidelity, individual dimensions, lossless PNG, and the browser’s normal download. Optimized strength changes only the final sampling scale. Knots are 0 → 100%, 25 → 83%, 50 → 67%, 75 → 50%, 100 → 33% of linear resolution. Pixel count follows the square. Those labels are not a quality percentage.
+
+The measured object extent is the native master. A partial object is not enlarged to the uncropped photograph, and nothing is silently capped at 1024, 2048, or 4096. A planned side above 8192 is refused with an alternative. The existing engine still rejects a canvas above 8000 at mapping time rather than clamping it. Uniform dimensions reduce similar proportions to the smallest. Different proportions share a canvas with transparent padding, or stay uniform inside a proportion group. They are not stretched.
+
+That scale is baked into the one inverse mapping. A substantial downsample (linear scale below about 1/1.75) uses an area kernel in that same pass. Identity and Original Fidelity individual output keep the previous bilinear sampler. Padding pixels are not sampled from the photograph. JPEG and WebP stay unavailable. Asking for them encodes nothing.
+
+Changing the pixel policy rebuilds the frozen plan from the measurements already kept. It does not rerun boundary discovery. A new filename or the include-originals checkbox does not. The preference is stored under `output-policy`, which workspace reset does not delete. Reset still drops the private staged archive. It does not delete a file the user already saved.
+
+Where the browser exposes a secure-context save picker, the user can choose a file before export. Cancellation does not start extraction. A failed write keeps the verified blob and is not reported as success. Saving again writes that blob and does not resample. If the picker is unavailable, Create export uses the normal download and says the app cannot see the browser’s folder.
+
+Preparation progress is typed: discover, measure, collective, recover, validate. The bar reaches 100% only when the collection is actually ready. An unresolved stop is not ready. Export progress is separate. The processing picture is an SVG instrument, not the user’s photograph. `prefers-reduced-motion` and a hidden document freeze it. The motion-reference HTML named in the request was not in this workspace, so the scenes follow the written direction rather than that file.
+
+Checked on this workspace, synthetic images only:
+
+- `npx tsc --noEmit` passed.
+- `npm test` passed: 197 script tests, 59 app tests, 110 Scriptorium / studio / automatic / output-policy tests. Zero failures.
+- RC01–RC02 tests: 25 passed. Python RC03 tests: 21 passed.
+- Runtime audit: no actionable advisories. `@tanstack/react-start` 1.168.60.
+- `npm run build` succeeded. Database migration skipped because `DATABASE_URL` is not set.
+- Playwright, local preview, synthetic card, Vision left off:
+  - Fully Automated desktop: one Create export, ZIP only after that click. Independent verifier: strict, `fullyValidated` true, 1 master, 0 originals, reported resamples 1, max corner error 2.121 px, staging `opfs`. Quality report records Original Fidelity and `aspectProvenance` estimated.
+  - Fully Automated mobile emulation, 390×844: same shape, Create export inside the viewport. Not a physical phone.
+  - Advanced desktop single-source strict: pass, including ZIP, verifier, reload, and reset. Known aspect, `fullyValidated` true, 1 original, reported resamples 1, max corner error 2.121 px.
+
+Not verified: physical Android, the original phone photographs, an 8K raster (the 8K cases are planner math, not an allocated 8K image), a browser save-picker round trip on a device, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
+
+

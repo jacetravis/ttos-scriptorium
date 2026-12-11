@@ -20,6 +20,7 @@ import { aspectIsUsable,
   viewToCanonical,
 } from "./geometry.ts";
 import { applyOrientation, exifForViewTurns } from "./io.ts";
+import { assertEncodableFormat, isIdentityOutput, linearRetention, normalizeOutputPolicy, planOutputs, retargetSource, type OutputPolicy } from "./output-policy.ts";
 import type {
   Anchor,
   AspectSetting,
@@ -1451,7 +1452,7 @@ export function latestCandidate(batch: BatchState, sourceId: string, boundaryId?
   return preferred.at(-1) ?? null;
 }
 
-export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort", options?: {allowOmissions?:boolean}): { ok: true; batch: BatchState } | { ok: false; reason: string } {
+export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort", options?: {allowOmissions?:boolean; outputPolicy?: OutputPolicy}): { ok: true; batch: BatchState } | { ok: false; reason: string } {
   const revision = activeRevision(batch);
   if (!revision) return { ok: false, reason: "Nothing is calibrated." };
   if (batch.detectionFingerprint !== batchDetectionFingerprint(batch)) {
@@ -1493,15 +1494,38 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort",
       corners:cloneQuad(geom.candidate.corners!),homography:geom.homography.slice(),inverseHomography:geom.inverse.slice(),canvas:{...geom.canvas},contourPolicy:geom.contourPolicy,contour:geom.contour,
       warnings:[...geom.candidate.warnings,...review.waived.map(x=>x.detail)],uncertain:decision==='best-effort'||review.waived.length>0,aspectProvenance:geom.candidate.aspectProvenance,layers:[...built.masks,...geom.extra]});
   }
+  const policy = options?.outputPolicy ? normalizeOutputPolicy(options.outputPolicy) : null;
+  let sources = frozenSources;
+  if (policy) {
+    const encoded = assertEncodableFormat(policy.format);
+    if (!encoded.ok) return { ok: false, reason: encoded.reason };
+    if (!isIdentityOutput(policy)) {
+      const planned = planOutputs(sources.map((source) => ({ sourceId: source.sourceId, width: source.canvas.width, height: source.canvas.height })), policy);
+      if (!planned.ok) return { ok: false, reason: `${planned.reason} ${planned.alternative}` };
+      const byId = new Map(planned.outputs.map((item) => [item.sourceId, item]));
+      const next: FrozenPlan["sources"] = [];
+      for (const source of sources) {
+        const item = byId.get(source.sourceId);
+        if (!item) return { ok: false, reason: `${source.sourceId} is missing from the output plan.` };
+        const placed = retargetSource(source, item);
+        const notes = [...placed.warnings];
+        if (item.padded) notes.push("Shared canvas padding is transparent. It is not photographed content and was not sampled from invented pixels.");
+        if (policy.fidelity === "optimized") notes.push(`Output linear retention is ${Math.round(linearRetention(policy.strength) * 100)}%. This is not a quality percentage. Detection was not changed.`);
+        next.push({ ...placed, warnings: notes });
+      }
+      sources = next;
+    }
+  }
   const plan: FrozenPlan = {
     id: `plan_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     decision,
     createdAt: new Date().toISOString(),
     profileRevisionId: revision.id,
     detectionFingerprint: batch.detectionFingerprint ?? "",
-    sources: frozenSources,
+    sources,
     waivedGates: waived,
     authorizedOmissions,
+    outputPolicy: policy,
   };
   return {
     ok: true,

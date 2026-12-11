@@ -14,7 +14,8 @@ export async function executeSource(job:SourceJob, emit:OutputEmitter, signal?:A
   if(issues.length||item.inverseHomography.length!==9||item.inverseHomography.some(n=>!Number.isFinite(n)))throw new Error(`Invalid frozen geometry for ${filename}: ${issues.join(' ')}`);
   if(!Number.isInteger(item.canvas.width)||!Number.isInteger(item.canvas.height)||!Number.isFinite(item.canvas.x0)||!Number.isFinite(item.canvas.y0))throw new Error('Invalid master canvas.');
   const before=telemetry.finalResamples;
-  const master=resampleMaster({source:job.raster,inverseHomography:item.inverseHomography,canvas:item.canvas,mode:'final',contour:item.contourPolicy==='preserve-contour'?item.contour:null});
+  const scale=item.outputScale??1;
+  const master=resampleMaster({source:job.raster,inverseHomography:item.inverseHomography,canvas:item.canvas,mode:'final',contour:item.contourPolicy==='preserve-contour'?item.contour:null,content:item.outputPlacement??null,kernel:scale>0&&scale<1/1.75?'area':'bilinear'});
   const layers=item.layers??[];
   const hasPartition=layers.some(l=>l.mode==='partition');
   // Byte counter is independent of layer count and saturates at two.
@@ -38,7 +39,7 @@ export async function executeSource(job:SourceJob, emit:OutputEmitter, signal?:A
     // Yield in a no-worker fallback; synchronous resampling itself is not interruptible there.
     await new Promise<void>(resolve=>setTimeout(resolve,0));
   };
-  await emitRaster(master,'corrected-master',outputFilename(filename,item.sourceId,'corrected-master'),0,0,[...item.warnings,decision==='best-effort'?'Best-effort release. Not fully validated.':'Frozen strict plan.',item.aspectProvenance==='estimated'?'Object proportions were estimated, not supplied as a known measurement.':''].filter(Boolean),false);
+  await emitRaster(master,'corrected-master',outputFilename(filename,item.sourceId,'corrected-master'),0,0,[...item.warnings,decision==='best-effort'?'Best-effort release. Not fully validated.':'Frozen strict plan.',item.aspectProvenance==='estimated'?'Object proportions were estimated, not supplied as a known measurement.':'',item.outputPlacement&&(item.outputPlacement.width<item.canvas.width||item.outputPlacement.height<item.canvas.height||item.outputPlacement.x>0||item.outputPlacement.y>0)?'Transparent padding is not photographed content.':''].filter(Boolean),false);
   for(const layer of layers){
     guard();
     if(layer.polygon.length<3||layer.polygon.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y)))throw new Error(`Invalid mask ${layer.role}`);

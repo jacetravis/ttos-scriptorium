@@ -18,6 +18,7 @@ import {
   type RasterPool,
 } from "./plan.ts";
 import type { BatchState, CalibrationRevision, Quad, Raster } from "./types.ts";
+import { preparationFraction, type OutputPolicy, type PrepStage } from "./output-policy.ts";
 
 export const AUTO_PASS_LIMIT = 5;
 const ASPECT_SPLIT = 0.08;
@@ -52,6 +53,12 @@ export type AutoMetrics = {
   estimated: boolean;
   visionUsed: boolean;
   omitted: string[];
+  prepStage: PrepStage;
+  stageFraction: number;
+  overall: number;
+  ready: boolean;
+  skipRecover: boolean;
+  exportFraction: number;
 };
 
 export type AutomaticStop = "continue" | "stop-resolved" | "stop-limit" | "stop-cancelled" | "stop-no-improvement";
@@ -83,6 +90,12 @@ export function emptyAuto(phase: AutoPhase = "not-started"): AutoMetrics {
     estimated: false,
     visionUsed: false,
     omitted: [],
+    prepStage: "discover",
+    stageFraction: 0,
+    overall: 0,
+    ready: false,
+    skipRecover: false,
+    exportFraction: 0,
   };
 }
 
@@ -319,6 +332,7 @@ export async function prepareAutomatically(args: {
   interventions?: number;
   omitted?: string[];
   vision?: { enabled: boolean; propose?: (raster: Raster) => Promise<Quad | null> };
+  outputPolicy?: OutputPolicy;
   onProgress?: (metrics: AutoMetrics, batch: BatchState) => void | Promise<void>;
 }): Promise<{ batch: BatchState; metrics: AutoMetrics }> {
   const started = Date.now();
@@ -345,20 +359,38 @@ export async function prepareAutomatically(args: {
     metrics.estimated = latestProfileRevisions(next).some((revision) => revision.aspect.mode === "estimated");
     metrics.manualCorrections = manualCorrections(next);
     metrics.populations = new Set(next.sources.filter((source) => !next.exclusions.includes(source.id)).map((source) => revisionForSource(next, source.id)?.profileId ?? "profile-default")).size;
+    metrics.ready = phase === "ready";
+    metrics.overall = phase === "ready" ? 1 : preparationFraction("finished", 1, false, metrics.skipRecover);
+    if (phase === "ready") {
+      metrics.prepStage = "finished";
+      metrics.stageFraction = 1;
+    }
     return { batch: next, metrics };
   };
   const guard = () => {
     args.signal?.throwIfAborted();
     args.assertCurrent?.();
   };
-  const publish = async (stage: string) => {
+  let lastPublish = 0;
+  const publish = async (stage: string, prep?: { stage: PrepStage; fraction: number }, force = false) => {
+    if (prep) {
+      metrics.prepStage = prep.stage;
+      metrics.stageFraction = prep.fraction;
+    }
+    const computed = preparationFraction(metrics.prepStage, metrics.stageFraction, false, metrics.skipRecover);
+    metrics.overall = Math.min(0.99, Math.max(metrics.overall, computed));
+    metrics.ready = false;
     metrics.stage = stage;
     metrics.manualCorrections = manualCorrections(batch);
     const tally = counted(batch);
     metrics.resolved = tally.disposition.resolved;
     metrics.unresolved = tally.unresolvedIds.length;
     metrics.analyzed = batch.sources.filter((source) => !batch.exclusions.includes(source.id) && !!latestCandidate(batch, source.id)?.corners).length;
-    await args.onProgress?.(metrics, batch);
+    if (!args.onProgress) return;
+    const now = Date.now();
+    if (!force && now - lastPublish < 120) return;
+    lastPublish = now;
+    await args.onProgress({ ...metrics, recovering: metrics.recovering.slice(), omitted: metrics.omitted.slice(), populationNames: metrics.populationNames.slice() }, batch);
   };
   try {
     guard();
@@ -370,10 +402,12 @@ export async function prepareAutomatically(args: {
       const created = commitRevision(batch, { ...createRevision(first?.id ?? null, null), expectation: { mode: "exact", count: 1 }, layers: [] });
       batch = created.batch;
     }
-    await publish("Discovering outer boundaries");
+    await publish("Discovering outer boundaries", { stage: "discover", fraction: 0 }, true);
     guard();
-    const discovered = await analyzeBatch(batch, args.rasters, 1, false, undefined, async () => {
+    const discovered = await analyzeBatch(batch, args.rasters, 1, false, undefined, async (done, total) => {
       args.signal?.throwIfAborted();
+      if (!args.onProgress) return;
+      await publish("Discovering outer boundaries", { stage: "discover", fraction: total ? done / total : 0 });
     });
     batch = discovered.batch;
     metrics.passesCompleted = discovered.passesRun;
@@ -391,7 +425,7 @@ export async function prepareAutomatically(args: {
       metrics.representativeReason = representative.reason;
       batch = { ...batch, referenceSourceId: representative.sourceId };
     }
-    await publish("Choosing a representative photograph");
+    await publish("Choosing a representative photograph", { stage: "measure", fraction: 0.2 }, true);
     const observations: Array<{ sourceId: string; ratio: number | null; support: number; corners: Quad | null }> = [];
     for (const source of batch.sources) {
       if (batch.exclusions.includes(source.id)) continue;
@@ -410,6 +444,7 @@ export async function prepareAutomatically(args: {
     const populations = clusterPopulations(observations.map(({ sourceId, ratio, support }) => ({ sourceId, ratio, support })));
     metrics.populations = populations.length;
     metrics.populationNames = populations.map((population) => population.name);
+    await publish("Comparing supported proportions", { stage: "measure", fraction: 0.45 }, true);
     const base = activeRevision(batch) ?? batch.revisions.at(-1)!;
     if (populations.length > 1) {
       const assignments = { ...(batch.assignments ?? {}) };
@@ -447,7 +482,7 @@ export async function prepareAutomatically(args: {
         batch = { ...committed.batch, assignments: nextAssignments, pins: nextPins };
       }
     }
-    await publish("Calibrating from the representative photograph");
+    await publish("Calibrating from the representative photograph", { stage: "measure", fraction: 0.85 }, true);
     const seenProfiles = new Set<string>();
     for (const population of populations) {
       guard();
@@ -488,7 +523,7 @@ export async function prepareAutomatically(args: {
       }
     }
     metrics.estimated = latestProfileRevisions(batch).some((revision) => revision.aspect.mode === "estimated");
-    await publish(metrics.estimated ? "Estimated proportions recorded. They are not known measurements." : "Measuring the collection");
+    await publish(metrics.estimated ? "Estimated proportions recorded. They are not known measurements." : "Measuring the collection", { stage: "collective", fraction: 0.7 }, true);
     guard();
     const proposals = new Map<string, Quad | null>();
     if (args.vision?.enabled && args.vision.propose && metrics.representativeId) {
@@ -514,19 +549,22 @@ export async function prepareAutomatically(args: {
     }
     const failing = counted(batch).unresolvedIds;
     metrics.recovering = failing;
+    metrics.skipRecover = failing.length === 0;
     const remaining = Math.max(1, limit - metrics.passesCompleted);
-    await publish(failing.length ? "Recovering unresolved photographs" : "Measuring the collection");
+    const recoverLabel = failing.length ? "Recovering unresolved photographs" : "Checking the measured collection";
+    await publish(recoverLabel, { stage: failing.length ? "recover" : "validate", fraction: 0 }, true);
     guard();
-    let cycle = await analyzeBatch(batch, args.rasters, remaining, true, proposals.size ? proposals : undefined, async () => {
+    const onRecover = async (done: number, total: number) => {
       args.signal?.throwIfAborted();
-    }, { stopWhenResolved: true });
+      if (!args.onProgress) return;
+      await publish(recoverLabel, { stage: failing.length ? "recover" : "validate", fraction: total ? done / total : 0 });
+    };
+    let cycle = await analyzeBatch(batch, args.rasters, remaining, true, proposals.size ? proposals : undefined, onRecover, { stopWhenResolved: true });
     batch = cycle.batch;
     metrics.passesCompleted += cycle.passesRun;
     if (counted(batch).unresolvedIds.length && metrics.passesCompleted < limit && (cycle.stopReport ?? "").includes("current gates")) {
       guard();
-      const again = await analyzeBatch(batch, args.rasters, limit - metrics.passesCompleted, true, proposals.size ? proposals : undefined, async () => {
-        args.signal?.throwIfAborted();
-      }, { stopWhenResolved: true });
+      const again = await analyzeBatch(batch, args.rasters, limit - metrics.passesCompleted, true, proposals.size ? proposals : undefined, onRecover, { stopWhenResolved: true });
       batch = again.batch;
       metrics.passesCompleted += again.passesRun;
       cycle = again;
@@ -544,8 +582,9 @@ export async function prepareAutomatically(args: {
       cancelled: false,
     });
     guard();
+    await publish("Preparing the numerical output plan", { stage: "validate", fraction: 0.85 }, true);
     if (!after.unresolvedIds.length && after.disposition.invalid === 0 && after.disposition.included > 0) {
-      const frozen = tryFreeze(batch, "strict");
+      const frozen = tryFreeze(batch, "strict", args.outputPolicy ? { outputPolicy: args.outputPolicy } : undefined);
       if (frozen.ok) {
         const masters = frozen.batch.frozen?.sources ?? [];
         if (masters.some((source) => (source.layers?.length ?? 0) > 0)) {

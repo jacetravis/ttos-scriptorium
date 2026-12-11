@@ -256,6 +256,10 @@ export type FrozenSource = {
   aspectProvenance?: AspectMode;
   /** Canvas-space masks from this source's own corners. Empty keeps a single file. */
   layers?: Array<{ role: string; polygon: Point[]; subtract?: Point[] | null; tight?: boolean; mode?: CompositionMode }>;
+  /** Where the measured object sits on the export canvas. Null means the whole canvas. */
+  outputPlacement?: { x: number; y: number; width: number; height: number } | null;
+  /** Linear scale from the native master to the placed content. Absent means the native master. */
+  outputScale?: number;
 };
 
 export type FrozenPlan = {
@@ -267,6 +271,17 @@ export type FrozenPlan = {
   sources: FrozenSource[];
   waivedGates: string[];
   authorizedOmissions?: Array<{sourceId:string;layerId:string;detail:string}>;
+  /** Approved output settings. Absent means the native individual PNG master. */
+  outputPolicy?: {
+    version: 1;
+    fidelity: "original" | "optimized";
+    dimensions: "individual" | "uniform" | "grouped";
+    strength: number;
+    format: "png";
+    includeOriginals: boolean;
+    padding: "transparent";
+    filename: string;
+  } | null;
 };
 
 export type ExportResult = {
