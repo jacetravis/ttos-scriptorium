@@ -4,6 +4,8 @@ import test from "node:test";
 import { PNG } from "pngjs";
 import { detectOuterBoundary, detectReporting, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
 import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
+import { augmentDetection, relateQuads } from "../src/lib/scriptorium/cooperate.ts";
+import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
 import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
 import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
 import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
@@ -1071,6 +1073,108 @@ test("the preview finding names weak edges and does not call a score a probabili
   assert.match(finding.note, /Not confirmed/);
   assert.match(finding.note, /not a probability/);
   assert.match(finding.note, /exactly 1/);
+});
+
+test("an exact count of two prefers a nested pair over a higher-scoring unrelated quad", () => {
+  const nested = [0, 1].map((index) => ({
+    quad: [
+      { x: 20 + index * 30, y: 20 + index * 24 },
+      { x: 260 - index * 24, y: 22 + index * 24 },
+      { x: 250 - index * 24, y: 340 - index * 20 },
+      { x: 30 + index * 24, y: 330 - index * 20 },
+    ] as Quad,
+    support: 0.7,
+    minSupport: 0.5,
+    residual: 1.5,
+    quality: 0.62,
+  }));
+  const unrelated = {
+    quad: [
+      { x: 300, y: 20 },
+      { x: 420, y: 24 },
+      { x: 410, y: 160 },
+      { x: 310, y: 150 },
+    ] as Quad,
+    support: 0.95,
+    minSupport: 0.9,
+    residual: 0.4,
+    quality: 0.98,
+  };
+  const set = selectBoundarySet([unrelated, ...nested], { mode: "exact", count: 2 }, 460, 400);
+  assert.equal(set.present, 2);
+  assert.equal(set.unresolved, 0);
+  assert.equal(set.extras, 1);
+  const chosen = set.found.filter((item) => item.status === "direct");
+  assert.equal(chosen.length, 2);
+  assert.ok(chosen.every((item) => (item.quad?.[0].x ?? 0) < 280));
+});
+
+test("shared-plane comparison does not treat a separate quadrilateral as the same perspective", () => {
+  const outer = [
+    { x: 10, y: 10 },
+    { x: 210, y: 14 },
+    { x: 200, y: 300 },
+    { x: 16, y: 290 },
+  ] as Quad;
+  const inner = [
+    { x: 40, y: 40 },
+    { x: 170, y: 44 },
+    { x: 164, y: 240 },
+    { x: 46, y: 232 },
+  ] as Quad;
+  const beside = [
+    { x: 260, y: 30 },
+    { x: 400, y: 34 },
+    { x: 390, y: 180 },
+    { x: 270, y: 170 },
+  ] as Quad;
+  const nested = relateQuads(outer, inner);
+  const separate = relateQuads(outer, beside);
+  assert.equal(nested.containment, "contains");
+  assert.equal(nested.samePlane, true);
+  assert.ok(nested.margins);
+  assert.equal(separate.containment, "separate");
+  assert.equal(separate.samePlane, false);
+});
+
+test("count two searches around a measured boundary and count one does not", () => {
+  const raster = fill(180, 240, (x, y, o, data) => {
+    const outer = x > 20 && x < 150 && y > 16 && y < 210;
+    const inner = x > 48 && x < 120 && y > 60 && y < 160;
+    const n = inner ? 250 : outer ? 30 : 120;
+    data[o] = n;
+    data[o + 1] = n;
+    data[o + 2] = n;
+    data[o + 3] = 255;
+  });
+  const outer = [
+    { x: 20, y: 16 },
+    { x: 150, y: 16 },
+    { x: 150, y: 210 },
+    { x: 20, y: 210 },
+  ] as Quad;
+  const detection = {
+    corners: outer,
+    lines: null,
+    overlayPoints: [],
+    contour: null,
+    cornerRadiusPx: null,
+    support: [0.8, 0.8, 0.8, 0.8] as [number, number, number, number],
+    residualPx: [1, 1, 1, 1] as [number, number, number, number],
+    foregroundFraction: 0.4,
+    alternateQuads: [],
+    ranked: [{ quad: outer, support: 0.8, minSupport: 0.8, residual: 1, quality: 0.8 }],
+    confident: true,
+    explanation: "",
+    warnings: [],
+  };
+  const single = augmentDetection(raster, detection, { mode: "exact", count: 1 });
+  assert.equal(single, detection);
+  const several = augmentDetection(raster, detection, { mode: "exact", count: 2 });
+  assert.ok(several.ranked.length > detection.ranked.length);
+  const extra = several.ranked.find((item) => item.quad !== outer);
+  assert.ok(extra);
+  assert.ok(extra.minSupport >= 0.3);
 });
 
 test("the loupe stays wide while a corner travels and leans in once it is held", () => {

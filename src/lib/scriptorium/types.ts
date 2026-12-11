@@ -73,6 +73,10 @@ export type BoundaryDef = {
   offsetUnit: "px" | "relative";
   contourPolicy: ContourPolicy;
   enabled: boolean;
+  /** Drawing only. Hiding a boundary does not remove it from the ledger. */
+  visible: boolean;
+  /** Drawing only. Not an analysis input. */
+  overlayColor: string;
 };
 
 export type AspectMode = "unset" | "known" | "estimated";

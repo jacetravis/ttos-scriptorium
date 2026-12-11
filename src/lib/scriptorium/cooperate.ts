@@ -1,0 +1,232 @@
+import { measureEdges, snapQuadToRidges, type Detection, type RankedQuad } from "./detect.ts";
+import { applyH, centroid, dist, homography, pointInPoly, polygonArea, quadIssues } from "./geometry.ts";
+import type { BoundaryExpectation, EdgeId, Point, Quad, Raster } from "./types.ts";
+import { EDGE_IDS } from "./types.ts";
+
+export const BOUNDARY_COLORS = ["#d4a574", "#7fbfa4", "#d08a8a", "#8eadd4", "#d2c48a", "#c3a0d4", "#e0b36a", "#9ec4c4"];
+
+export type Containment = "contains" | "inside" | "separate" | "overlap";
+
+export type QuadRelation = {
+  containment: Containment;
+  /** Rectified-pixel gaps from the inner edge to the outer edge. Null when neither contains the other. */
+  margins: Record<EdgeId, number> | null;
+  centerOffset: number;
+  /** Mean absolute departure from a right angle, in the larger boundary's own plane. Degrees. */
+  angularDisagreement: number;
+  scale: number;
+  samePlane: boolean;
+  note: string;
+};
+
+function rectangleFor(quad: Quad): Quad {
+  const width = (dist(quad[0], quad[1]) + dist(quad[3], quad[2])) / 2;
+  const height = (dist(quad[1], quad[2]) + dist(quad[0], quad[3])) / 2;
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  return [
+    { x: 0, y: 0 },
+    { x: w, y: 0 },
+    { x: w, y: h },
+    { x: 0, y: h },
+  ];
+}
+
+function angleAt(prev: Point, point: Point, next: Point): number {
+  const ax = prev.x - point.x;
+  const ay = prev.y - point.y;
+  const bx = next.x - point.x;
+  const by = next.y - point.y;
+  const denom = Math.hypot(ax, ay) * Math.hypot(bx, by);
+  if (denom < 1e-9) return 180;
+  const cos = Math.max(-1, Math.min(1, (ax * bx + ay * by) / denom));
+  return (Math.acos(cos) * 180) / Math.PI;
+}
+
+function containsQuad(outer: Quad, inner: Quad): boolean {
+  return inner.every((point) => pointInPoly(point.x, point.y, outer));
+}
+
+/** Compare two measured quads in the larger one's rectified plane. No raster is produced. */
+export function relateQuads(a: Quad, b: Quad): QuadRelation {
+  const areaA = Math.abs(polygonArea(a));
+  const areaB = Math.abs(polygonArea(b));
+  const outer = areaA >= areaB ? a : b;
+  const inner = areaA >= areaB ? b : a;
+  const containment: Containment = containsQuad(a, b) ? "contains" : containsQuad(b, a) ? "inside" : overlaps(a, b) ? "overlap" : "separate";
+  const target = rectangleFor(outer);
+  const H = homography(outer, target);
+  const mappedOuter = H ? target : null;
+  const mappedInner = H ? (inner.map((point) => applyH(H, point)) as Quad) : null;
+  let angular = 180;
+  if (mappedInner && quadIssues(mappedInner).length === 0) {
+    angular = mappedInner.reduce((sum, point, index) => {
+      const prev = mappedInner[(index + 3) % 4];
+      const next = mappedInner[(index + 1) % 4];
+      return sum + Math.abs(angleAt(prev, point, next) - 90);
+    }, 0) / 4;
+  }
+  const centerOffset = mappedInner && mappedOuter ? dist(centroid(mappedInner), centroid(mappedOuter)) / Math.max(1, dist(mappedOuter[0], mappedOuter[2])) : 1;
+  const margins = mappedInner && mappedOuter && (containment === "contains" || containment === "inside") ? marginRecord(mappedOuter, mappedInner) : null;
+  const scale = areaA > 1 ? Math.min(areaA, areaB) / Math.max(areaA, areaB) : 0;
+  const samePlane = angular < 14 && (containment === "contains" || containment === "inside" || centerOffset < 0.22);
+  const note = samePlane
+    ? `${containment} on one plane. Angular disagreement ${angular.toFixed(1)}°. Center offset ${(centerOffset * 100).toFixed(0)}% of the diagonal.${margins ? ` Margins ${EDGE_IDS.map((edge) => margins[edge].toFixed(1)).join(", ")} px.` : ""}`
+    : `${containment}, not forced onto one plane. Angular disagreement ${angular.toFixed(1)}°.`;
+  return { containment, margins, centerOffset, angularDisagreement: angular, scale, samePlane, note };
+}
+
+function overlaps(a: Quad, b: Quad): boolean {
+  return a.some((point) => pointInPoly(point.x, point.y, b)) || b.some((point) => pointInPoly(point.x, point.y, a));
+}
+
+function marginRecord(outer: Quad, inner: Quad): Record<EdgeId, number> {
+  const record = { top: 0, right: 0, bottom: 0, left: 0 };
+  EDGE_IDS.forEach((edge, index) => {
+    const mid = {
+      x: (inner[index].x + inner[(index + 1) % 4].x) / 2,
+      y: (inner[index].y + inner[(index + 1) % 4].y) / 2,
+    };
+    if (index === 0) record.top = Math.abs(mid.y - outer[0].y);
+    if (index === 1) record.right = Math.abs(outer[1].x - mid.x);
+    if (index === 2) record.bottom = Math.abs(outer[2].y - mid.y);
+    if (index === 3) record.left = Math.abs(mid.x - outer[0].x);
+  });
+  return record;
+}
+
+export function relationNote(quads: Quad[]): string {
+  if (quads.length < 2) return "";
+  const notes: string[] = [];
+  for (let index = 1; index < quads.length; index++) notes.push(relateQuads(quads[0], quads[index]).note);
+  return notes.join(" ");
+}
+
+function pairScore(a: Quad, b: Quad): number {
+  const relation = relateQuads(a, b);
+  if (relation.containment === "contains" || relation.containment === "inside") return relation.samePlane ? 0.28 : 0.12;
+  if (relation.samePlane) return 0.08;
+  if (relation.containment === "separate" && relation.centerOffset > 0.35) return -0.5;
+  return -0.12;
+}
+
+export function combinationScore(choices: RankedQuad[]): number {
+  const base = choices.reduce((sum, choice) => sum + choice.quality, 0);
+  let relation = 0;
+  for (let i = 0; i < choices.length; i++) {
+    for (let j = i + 1; j < choices.length; j++) relation += pairScore(choices[i].quad, choices[j].quad);
+  }
+  return base + relation;
+}
+
+function combinations<T>(items: T[], count: number): T[][] {
+  if (count <= 0) return [[]];
+  if (count > items.length) return [];
+  const found: T[][] = [];
+  const walk = (start: number, acc: T[]) => {
+    if (acc.length === count) {
+      found.push(acc.slice());
+      return;
+    }
+    for (let index = start; index <= items.length - (count - acc.length); index++) {
+      acc.push(items[index]);
+      walk(index + 1, acc);
+      acc.pop();
+    }
+  };
+  walk(0, []);
+  return found;
+}
+
+/** Pick a geometrically compatible subset. Count decides the combination, not a later trim of unrelated winners. */
+export function chooseCompatible(pool: RankedQuad[], expectation: BoundaryExpectation): RankedQuad[] {
+  if (!pool.length) return [];
+  if (expectation.mode === "exact" && expectation.count === 1) return [pool[0]];
+  const capped = pool.slice(0, 7);
+  if (expectation.mode === "discover") {
+    const kept: RankedQuad[] = [];
+    for (const choice of capped) {
+      if (!kept.length || kept.every((item) => pairScore(item.quad, choice.quad) > -0.2)) kept.push(choice);
+    }
+    return kept;
+  }
+  const size = Math.min(expectation.count, capped.length);
+  let best = capped.slice(0, size);
+  let bestScore = combinationScore(best);
+  for (const group of combinations(capped, size)) {
+    const score = combinationScore(group);
+    if (score > bestScore) {
+      best = group;
+      bestScore = score;
+    }
+  }
+  if (expectation.mode === "minimum") {
+    for (const choice of capped) {
+      if (best.includes(choice)) continue;
+      if (best.every((item) => pairScore(item.quad, choice.quad) > -0.15)) best.push(choice);
+    }
+  }
+  return best;
+}
+
+function scaleAbout(quad: Quad, factor: number): Quad {
+  const center = centroid(quad);
+  return quad.map((point) => ({
+    x: center.x + (point.x - center.x) * factor,
+    y: center.y + (point.y - center.y) * factor,
+  })) as Quad;
+}
+
+function distinct(quad: Quad, others: Quad[], diagonal: number): boolean {
+  return others.every((other) => {
+    const errors = quad.map((point, index) => dist(point, other[index])).sort((a, b) => a - b);
+    return errors[1] > Math.max(8, diagonal * 0.03);
+  });
+}
+
+/**
+ * Search the original pixels around an already measured boundary.
+ * A scale or nudge is only a place to look. It is kept only when the edges there are measured.
+ */
+export function seekAround(raster: Raster, anchor: Quad, sensitivity: number, reach: number): RankedQuad[] {
+  if (quadIssues(anchor).length) return [];
+  const diagonal = Math.hypot(raster.width, raster.height) || 1;
+  const predictions = [0.5, 0.62, 0.74, 0.86, 0.94, 1.12, 1.28].map((factor) => scaleAbout(anchor, factor));
+  const found: RankedQuad[] = [];
+  const accepted: Quad[] = [anchor];
+  for (const prediction of predictions) {
+    if (quadIssues(prediction).length) continue;
+    const snapped = snapQuadToRidges(raster, prediction, sensitivity, reach) ?? prediction;
+    if (quadIssues(snapped).length || !distinct(snapped, accepted, diagonal)) continue;
+    const measured = measureEdges(raster, snapped, sensitivity, reach);
+    const support = measured.support.reduce((sum, value) => sum + value, 0) / 4;
+    const minSupport = Math.min(...measured.support);
+    const residual = measured.residualPx.reduce((sum, value) => sum + value, 0) / 4;
+    if (minSupport < 0.3 || support < 0.42 || residual > 6) continue;
+    const relation = relateQuads(anchor, snapped);
+    if (relation.containment === "separate" && !relation.samePlane) continue;
+    const quality = minSupport * 0.45 + support * 0.35 + (1 - Math.min(1, residual / 8)) * 0.2;
+    found.push({ quad: snapped, support, minSupport, residual, quality });
+    accepted.push(snapped);
+    if (found.length >= 4) break;
+  }
+  return found;
+}
+
+export function augmentDetection(raster: Raster, detection: Detection, expectation: BoundaryExpectation | null | undefined): Detection {
+  if (!expectation || (expectation.mode === "exact" && expectation.count <= 1) || !detection.corners) return detection;
+  const extra = seekAround(raster, detection.corners, 28, 10);
+  if (!extra.length) return detection;
+  const ranked = detection.ranked.slice();
+  for (const choice of extra) {
+    const duplicate = ranked.some((item) => !distinct(choice.quad, [item.quad], Math.hypot(raster.width, raster.height)));
+    if (!duplicate) ranked.push(choice);
+  }
+  ranked.sort((a, b) => b.quality - a.quality || b.minSupport - a.minSupport);
+  return {
+    ...detection,
+    ranked,
+    alternateQuads: ranked.slice(1, 4).map((item) => item.quad),
+    warnings: [...detection.warnings, `Searched ${extra.length} additional boundar${extra.length === 1 ? "y" : "ies"} around the measured one. Unsupported predictions were discarded.`],
+  };
+}

@@ -1,5 +1,6 @@
 import type { RankedQuad } from "./detect.ts";
 import { polygonArea } from "./geometry.ts";
+import { chooseCompatible } from "./cooperate.ts";
 import type { BoundaryExpectation, CountMode, Quad } from "./types.ts";
 import { BOUNDARY_COUNT_MAX } from "./types.ts";
 
@@ -39,6 +40,10 @@ export function parseBoundaryCount(
   return { ok: true, expectation: { mode, count } };
 }
 
+function quadKey(quad: Quad): string {
+  return quad.map((point) => `${Math.round(point.x)}:${Math.round(point.y)}`).join("|");
+}
+
 function cornerMedian(found: Quad, truth: Quad): number {
   const errors = found.map((point, index) => Math.hypot(point.x - truth[index].x, point.y - truth[index].y)).sort((a, b) => a - b);
   const mid = Math.floor(errors.length / 2);
@@ -64,11 +69,12 @@ export function selectBoundarySet(ranked: RankedQuad[], expectation: BoundaryExp
   }
   const pool = distinct.filter(credible);
   const target = expectation.mode === "discover" ? pool.length : expectation.count;
-  const chosen = pool.slice(0, expectation.mode === "exact" ? expectation.count : pool.length);
-  const extraSource = expectation.mode === "exact" ? pool.slice(expectation.count) : [];
-  const present = chosen.length;
+  const chosenChoices = chooseCompatible(pool, expectation);
+  const chosenKeys = new Set(chosenChoices.map((choice) => quadKey(choice.quad)));
+  const extraSource = expectation.mode === "exact" ? pool.filter((choice) => !chosenKeys.has(quadKey(choice.quad))) : [];
+  const present = chosenChoices.length;
   const unresolvedCount = expectation.mode === "discover" ? 0 : Math.max(0, expectation.count - present);
-  const byArea = chosen.slice().sort((a, b) => Math.abs(polygonArea(b.quad)) - Math.abs(polygonArea(a.quad)));
+  const byArea = chosenChoices.slice().sort((a, b) => Math.abs(polygonArea(b.quad)) - Math.abs(polygonArea(a.quad)));
   const found: FoundBoundary[] = byArea.map((choice, index) => ({
     index,
     quad: choice.quad,

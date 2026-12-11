@@ -5,11 +5,12 @@ import { applyOrientation, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeome
 import { viewToCanonical } from "./geometry.ts";
 import { defaultQuad, judgeSnap } from "./detect.ts";
 import { clearBitmapCache } from "./caches.ts";
-import { applyUnlocked, autoCalibrateReference } from "./calibrate.ts";
+import { applyUnlocked, autoCalibrateNeighborhood, autoCalibrateReference } from "./calibrate.ts";
 import { parseBoundaryCount } from "./boundaries.ts";
 import {
   activeRevision,
   analyzeBatch,
+  blankBoundary,
   boundaryById,
   createRevision,
   detectionFingerprint,
@@ -114,8 +115,13 @@ type WorkState = {
   setVisionConsent: (consent: boolean) => void;
   setExpectation: (mode: CountMode, count: number) => void;
   selectBoundary: (id: string) => void;
+  addBoundary: () => void;
+  removeBoundary: (id: string) => void;
+  renameBoundary: (id: string, label: string) => void;
+  setBoundaryVisible: (id: string, visible: boolean) => void;
+  setCropBoundary: (id: string) => void;
   toggleLock: (key: keyof BoundaryLocks) => void;
-  autoCalibrate: (scope: "reference" | "all") => Promise<void>;
+  autoCalibrate: (scope: "reference" | "all" | "selected" | "boundaries") => Promise<void>;
   undoCalibration: () => void;
   resetCalibration: () => void;
   requestReset: () => void;
@@ -853,6 +859,71 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     if (!boundary) return;
     set({ activeBoundaryId: id, liveQuad: boundary.corners ? structuredClone(boundary.corners) : get().liveQuad });
   },
+  addBoundary: () => {
+    const draft = get().draft;
+    if (!draft) return;
+    if (draft.boundaries.length >= 8) {
+      set({ error: "Eight boundaries is the practical maximum. None was added." });
+      return;
+    }
+    const boundary = blankBoundary(draft.boundaries.length + 1);
+    boundary.id = `b${draft.boundaries.length + 1}_${Math.random().toString(36).slice(2, 6)}`;
+    boundary.roles = ["supporting"];
+    boundary.policy = "optional";
+    boundary.cornerStatus = "empty";
+    set({
+      draft: { ...draft, boundaries: [...draft.boundaries, boundary] },
+      activeBoundaryId: boundary.id,
+      batch: { ...get().batch, detectionFingerprint: null, frozen: null, exports: [] },
+      note: `${boundary.label} was added. It has no corners until it is measured or you place them. Nothing was invented.`,
+    });
+  },
+  removeBoundary: (id) => {
+    const draft = get().draft;
+    if (!draft) return;
+    if (draft.boundaries.length <= 1) {
+      set({ error: "The last boundary cannot be removed." });
+      return;
+    }
+    const boundaries = draft.boundaries.filter((item) => item.id !== id);
+    if (!boundaries.some((item) => item.roles.includes("crop"))) boundaries[0] = { ...boundaries[0], roles: [...new Set([...boundaries[0].roles, "crop" as const])] };
+    const active = get().activeBoundaryId === id ? boundaries[0].id : get().activeBoundaryId;
+    set({
+      draft: { ...draft, boundaries },
+      activeBoundaryId: active,
+      liveQuad: boundaries.find((item) => item.id === active)?.corners ?? null,
+      batch: { ...get().batch, detectionFingerprint: null, frozen: null, exports: [] },
+    });
+  },
+  renameBoundary: (id, label) => {
+    const draft = get().draft;
+    if (!draft) return;
+    const name = label.trim();
+    if (!name) return;
+    set({
+      draft: { ...draft, boundaries: draft.boundaries.map((item) => (item.id === id ? { ...item, label: name } : item)) },
+    });
+  },
+  setBoundaryVisible: (id, visible) => {
+    const draft = get().draft;
+    if (!draft) return;
+    set({
+      draft: { ...draft, boundaries: draft.boundaries.map((item) => (item.id === id ? { ...item, visible } : item)) },
+    });
+  },
+  setCropBoundary: (id) => {
+    const draft = get().draft;
+    if (!draft) return;
+    const boundaries = draft.boundaries.map((item) => {
+      const roles = item.roles.filter((role) => role !== "crop" && role !== "canvas");
+      return item.id === id ? { ...item, roles: [...roles, "crop" as const, "canvas" as const] } : { ...item, roles };
+    });
+    set({
+      draft: { ...draft, boundaries },
+      batch: { ...get().batch, frozen: null, exports: [] },
+      note: "The crop boundary changed. Run analysis before a strict release so every source is measured for that boundary. No image was resampled.",
+    });
+  },
   toggleLock: (key) => {
     const draft = get().draft;
     if (!draft) return;
@@ -870,9 +941,50 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ error: "Import a reference image before auto calibration." });
       return;
     }
+    if (scope === "boundaries") {
+      let current = draft;
+      for (let index = 0; index < current.boundaries.length; index++) {
+        const item = current.boundaries[index];
+        if (gen !== workspaceGeneration) return;
+        set({ busy: `Calibrating ${item.label} ${index} of ${current.boundaries.length}` });
+        const result = item.corners
+          ? await autoCalibrateNeighborhood(original.raster, { boundary: item, orientationTurns: current.orientationTurns }, { cancelled: () => gen !== workspaceGeneration })
+          : await autoCalibrateReference(
+              original.raster,
+              { boundary: item, orientationTurns: current.orientationTurns, proposal: null },
+              { cancelled: () => gen !== workspaceGeneration },
+            );
+        if (gen !== workspaceGeneration || result.cancelled) return;
+        const next = applyUnlocked(item, result);
+        const locked = next.locks.anchors || !!batch.anchors[referenceId]?.userAdjusted;
+        if (!locked && result.detection.corners) {
+          next.corners = result.detection.corners;
+          next.cornerStatus = result.detection.confident ? "direct" : "uncertain";
+        }
+        current = { ...current, boundaries: current.boundaries.map((entry) => (entry.id === item.id ? next : entry)) };
+        set({ busy: `Calibrating ${item.label} ${index + 1} of ${current.boundaries.length}` });
+      }
+      const committed = commit({ ...batch, frozen: null, exports: [], detectionFingerprint: null }, current);
+      set({ busy: "Measuring the batch 0 of 100", draft: committed.draft, batch: committed.batch });
+      const analyzed = await analyzeBatch(committed.batch, rasters(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
+      if (gen !== workspaceGeneration) return;
+      const active = current.boundaries.find((item) => item.id === get().activeBoundaryId) ?? current.boundaries[0];
+      set({
+        batch: analyzed.batch,
+        draft: analyzed.revision ?? committed.draft,
+        liveQuad: active?.corners ?? null,
+        busy: null,
+        stage: "calibrate",
+        error: null,
+        note: "Every registered boundary was calibrated on its own. Locked values were kept. Unsupported predictions were not stored as edges.",
+      });
+      await persist(get());
+      return;
+    }
     const boundary = boundaryById(draft, get().activeBoundaryId);
-    set({ busy: "Reading the original for calibration", error: null });
-    const result = await autoCalibrateReference(
+    const local = scope === "selected" && !!boundary.corners;
+    set({ busy: local ? "Measuring this boundary" : "Reading the original for calibration", error: null });
+    const result = await (local ? autoCalibrateNeighborhood : autoCalibrateReference)(
       original.raster,
       { boundary, orientationTurns: draft.orientationTurns, proposal: null },
       {

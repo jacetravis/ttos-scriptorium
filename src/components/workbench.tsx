@@ -176,6 +176,11 @@ function CalibratePanel() {
   const setVisionConsent = useScriptorium((s) => s.setVisionConsent);
   const setExpectation = useScriptorium((s) => s.setExpectation);
   const autoCalibrate = useScriptorium((s) => s.autoCalibrate);
+  const addBoundary = useScriptorium((s) => s.addBoundary);
+  const removeBoundary = useScriptorium((s) => s.removeBoundary);
+  const renameBoundary = useScriptorium((s) => s.renameBoundary);
+  const setBoundaryVisible = useScriptorium((s) => s.setBoundaryVisible);
+  const setCropBoundary = useScriptorium((s) => s.setCropBoundary);
   const undoCalibration = useScriptorium((s) => s.undoCalibration);
   const resetCalibration = useScriptorium((s) => s.resetCalibration);
   const selectBoundary = useScriptorium((s) => s.selectBoundary);
@@ -222,26 +227,51 @@ function CalibratePanel() {
           }}
         />
       </label>
-      <button type="button" className="work-button stage-on" onClick={() => void autoCalibrate("reference")}>
-        Auto calibrate
+      <button type="button" className="work-button stage-on" onClick={() => void autoCalibrate("selected")}>
+        Auto calibrate selected
+      </button>
+      <button type="button" className="work-button" onClick={() => void autoCalibrate("boundaries")}>
+        Auto calibrate all
       </button>
       <button type="button" className="work-button" onClick={() => void autoCalibrate("all")}>
-        Auto calibrate all sources
+        Measure every source
       </button>
       <div className="flex flex-wrap gap-2">
         <button type="button" className="work-button" onClick={undoCalibration}>Undo calibration</button>
         <button type="button" className="work-button" onClick={resetCalibration}>Reset calibration</button>
       </div>
       <p className="text-sm text-muted">Reset calibration restores default settings and keeps the uploads. Start over clears the workspace.</p>
-      {draft.boundaries.length > 1 ? (
-        <div className="flex flex-wrap gap-2">
-          {draft.boundaries.map((item) => (
-            <button key={item.id} type="button" className={item.id === boundary.id ? "work-button stage-on" : "work-button"} onClick={() => selectBoundary(item.id)}>
-              {item.label} · {item.cornerStatus}
+      <div className="flex flex-col gap-2">
+        {draft.boundaries.map((item) => (
+          <div key={item.id} className="flex items-center gap-2">
+            <button type="button" className="h-4 w-4 shrink-0 border border-line" style={{ background: item.overlayColor }} aria-label={item.label} onClick={() => selectBoundary(item.id)} />
+            <input
+              className="field"
+              aria-label={`Name ${item.label}`}
+              value={item.label}
+              onChange={(event) => renameBoundary(item.id, event.target.value)}
+              onFocus={() => selectBoundary(item.id)}
+            />
+            <button type="button" className={item.id === boundary.id ? "work-button stage-on" : "work-button"} onClick={() => selectBoundary(item.id)}>
+              {item.cornerStatus}
             </button>
-          ))}
-        </div>
-      ) : null}
+            <button type="button" className="work-button" onClick={() => setBoundaryVisible(item.id, item.visible === false)}>
+              {item.visible === false ? "Show" : "Hide"}
+            </button>
+            <button type="button" className={item.roles.includes("crop") ? "work-button stage-on" : "work-button"} onClick={() => setCropBoundary(item.id)}>
+              Crop
+            </button>
+            {draft.boundaries.length > 1 ? (
+              <button type="button" className="work-button" onClick={() => removeBoundary(item.id)}>
+                Remove
+              </button>
+            ) : null}
+          </div>
+        ))}
+        <button type="button" className="work-button" onClick={addBoundary}>
+          Add boundary
+        </button>
+      </div>
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={visionConsent} onChange={(event) => setVisionConsent(event.target.checked)} />
         Allow Grok to see a thumbnail for a geometric proposal

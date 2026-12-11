@@ -162,11 +162,11 @@ export function Viewport() {
       ctx.setLineDash([]);
     }
     for (const boundary of boundaries) {
-      if (!boundary.corners || !boundary.enabled) continue;
+      if (!boundary.corners || !boundary.enabled || boundary.visible === false) continue;
       const same = quad && boundary.corners.every((point, index) => Math.abs(point.x - quad[index].x) < 0.5 && Math.abs(point.y - quad[index].y) < 0.5);
       if (same) continue;
-      ctx.setLineDash(boundary.cornerStatus === "extra" || boundary.cornerStatus === "uncertain" ? [4, 4] : []);
-      strokeQuadScreen(ctx, boundary.corners, toScreen, boundary.cornerStatus === "unresolved" ? muted : brass, 1);
+      ctx.setLineDash(boundary.cornerStatus === "extra" || boundary.cornerStatus === "uncertain" || boundary.cornerStatus === "inferred" ? [4, 4] : []);
+      strokeQuadScreen(ctx, boundary.corners, toScreen, boundary.overlayColor || brass, 1.75);
       ctx.setLineDash([]);
     }
     ctx.globalAlpha = opacity;

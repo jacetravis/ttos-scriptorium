@@ -1,4 +1,4 @@
-import { detectOuterBoundary, measureEdges, type Detection } from "./detect.ts";
+import { detectOuterBoundary, measureEdges, snapQuadToRidges, type Detection } from "./detect.ts";
 import { quadIssues } from "./geometry.ts";
 import type { BoundaryDef, Quad, Raster, Sample } from "./types.ts";
 
@@ -268,6 +268,89 @@ export async function autoCalibrateReference(
     warnings.push(`Weak edge support ${Math.min(...measured.support).toFixed(2)}. Auto calibration did not confirm it.`);
   }
   return finish(raster, retainedSettings, { inside, outside }, input, trials, baselineQuality, qualityOf(retainedDetection), false, !locked, started, warnings, retainedDetection, keptBaseline);
+}
+
+/** Search settings around an existing boundary. Does not run the outer-object detector. */
+export async function autoCalibrateNeighborhood(
+  raster: Raster,
+  input: { boundary: BoundaryDef; orientationTurns: 0 | 1 | 2 | 3 },
+  hooks?: { cancelled?: () => boolean; onProgress?: (done: number, total: number) => void },
+): Promise<AutoCalibration> {
+  if (!input.boundary.corners) return autoCalibrateReference(raster, input, hooks);
+  const started = Date.now();
+  const current: Settings = {
+    sensitivity: input.boundary.sensitivity,
+    colorTolerance: input.boundary.colorTolerance,
+    searchRadius: input.boundary.searchRadius ?? 8,
+  };
+  const locked = input.boundary.locks.sensitivity && input.boundary.locks.colorTolerance && input.boundary.locks.searchRadius;
+  const settings = locked ? [current] : grid(current, input.boundary.locks);
+  const anchor = input.boundary.corners;
+  const trials: AutoTrial[] = [];
+  let best = current;
+  let bestQuality = -Infinity;
+  let bestDetection = measuredDetection(raster, anchor, current);
+  for (let index = 0; index < settings.length; index++) {
+    if (hooks?.cancelled?.()) {
+      return finish(raster, current, { inside: input.boundary.insideSamples, outside: input.boundary.outsideSamples }, input, trials, -1, -1, true, !locked, started, ["Calibration was cancelled. No setting was applied."], null);
+    }
+    const detection = measuredDetection(raster, anchor, settings[index]);
+    const trial = trialFrom(settings[index], detection, "full");
+    trials.push(trial);
+    if (trial.quality > bestQuality) {
+      bestQuality = trial.quality;
+      best = settings[index];
+      bestDetection = detection;
+    }
+    hooks?.onProgress?.(index + 1, settings.length);
+    if (index % 2 === 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const baseline = measuredDetection(raster, anchor, current);
+  const keptBaseline = qualityOf(bestDetection) < qualityOf(baseline) - 0.01 || !bestDetection.corners;
+  const retainedSettings = keptBaseline ? current : best;
+  const retained = keptBaseline ? baseline : bestDetection;
+  let inside = input.boundary.insideSamples;
+  let outside = input.boundary.outsideSamples;
+  const warnings = ["Settings were searched around this boundary, not across the whole photograph."];
+  if (!input.boundary.locks.samples && retained.corners) {
+    const sampled = sampleAcrossEdges(raster, retained.corners);
+    if (sampled.inside.length && sampled.outside.length) {
+      inside = sampled.inside;
+      outside = sampled.outside;
+    }
+  }
+  if (!retained.confident) warnings.push("The boundary still has a weak edge. It was not confirmed.");
+  return finish(raster, retainedSettings, { inside, outside }, input, trials, qualityOf(baseline), qualityOf(retained), false, !locked, started, warnings, retained, keptBaseline);
+}
+
+function measuredDetection(raster: Raster, corners: Quad, settings: Settings): Detection {
+  const snapped = snapQuadToRidges(raster, corners, settings.sensitivity, settings.searchRadius) ?? corners;
+  const measured = measureEdges(raster, snapped, settings.sensitivity, settings.searchRadius);
+  const support = measured.support;
+  const residual = measured.residualPx;
+  const mean = support.reduce((sum, value) => sum + value, 0) / 4;
+  const minSupport = Math.min(...support);
+  const meanResidual = residual.reduce((sum, value) => sum + value, 0) / 4;
+  const confident = minSupport >= 0.34 && mean >= 0.45 && residual.every((value) => value <= 5.5);
+  return {
+    corners: snapped,
+    lines: null,
+    overlayPoints: [],
+    contour: null,
+    cornerRadiusPx: null,
+    support: [support[0], support[1], support[2], support[3]],
+    residualPx: [residual[0], residual[1], residual[2], residual[3]],
+    foregroundFraction: 0,
+    alternateQuads: [],
+    ranked: [{ quad: snapped, support: mean, minSupport, residual: meanResidual, quality: qualityFrom(mean, minSupport, meanResidual) }],
+    confident,
+    explanation: confident ? "Edges around this boundary were measured." : "At least one edge around this boundary is still weak.",
+    warnings: [],
+  };
+}
+
+function qualityFrom(mean: number, minSupport: number, residual: number): number {
+  return minSupport * 0.55 + mean * 0.35 - Math.min(0.45, residual / 18);
 }
 
 function finish(
