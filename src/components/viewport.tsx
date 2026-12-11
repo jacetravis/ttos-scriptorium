@@ -3,8 +3,10 @@ import { applyH, canonicalToView, fitView, screenToSource, sourceToScreen, viewD
 import { getOriginal, getPreviewRaster, useScriptorium } from "@/lib/scriptorium/store.ts";
 import { latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { registerBitmapClear } from "@/lib/scriptorium/caches.ts";
-import type { EdgeId, Point, Quad } from "@/lib/scriptorium/types.ts";
+import type { BoundaryDef, EdgeId, Point, Quad } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
+
+const NO_BOUNDARIES: BoundaryDef[] = [];
 
 function cssVar(name: string, fallback: string): string {
   const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -23,7 +25,7 @@ export function Viewport() {
   const tool = useScriptorium((s) => s.tool);
   const liveQuad = useScriptorium((s) => s.liveQuad);
   const batch = useScriptorium((s) => s.batch);
-  const boundaries = useScriptorium((s) => s.draft?.boundaries ?? []);
+  const boundaries = useScriptorium((s) => s.draft?.boundaries ?? NO_BOUNDARIES);
   const moveCorner = useScriptorium((s) => s.moveCorner);
   const addSample = useScriptorium((s) => s.addSample);
   const setTool = useScriptorium((s) => s.setTool);
