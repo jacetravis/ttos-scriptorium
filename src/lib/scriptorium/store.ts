@@ -40,6 +40,14 @@ const visionCache = new Map<string, string>();
 let previewRaster: Raster | null = null;
 let workspaceGeneration = 1;
 
+function boundaryProgress(label: string, set: (partial: { busy: string }) => void, gen: number) {
+  return async (done: number, total: number) => {
+    if (gen !== workspaceGeneration) return;
+    set({ busy: `${label} ${done} of ${total}` });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+}
+
 export function workspaceGenerationNow(): number {
   return workspaceGeneration;
 }
@@ -367,22 +375,22 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const committed = commit(batch, draft);
     const referenceId = committed.batch.referenceSourceId;
     const reference = referenceId ? committed.batch.sources.find((item) => item.id === referenceId) : undefined;
-    set({
-      batch: committed.batch,
-      draft: committed.draft,
-      activeId: firstNew ?? referenceId,
-      stage: "calibrate",
-      busy: "Measuring boundaries",
-    });
-    const proposals = new Map<string, Quad | null>();
-    let visionDetail: string | null = null;
-    let visionBatch = committed.batch;
     const expectationKey = `${committed.draft.expectation?.mode ?? "exact"}:${committed.draft.expectation?.count ?? 1}`;
     const plan = visionRequestPlan({
       consent: get().visionConsent,
       configured: get().visionConfigured,
       sourcePresent: !!reference && !!referenceId && originals.has(referenceId),
     });
+    set({
+      batch: committed.batch,
+      draft: committed.draft,
+      activeId: firstNew ?? referenceId,
+      stage: "calibrate",
+      busy: plan.call ? "Asking for a geometric proposal" : "Measuring boundaries 0 of 100",
+    });
+    const proposals = new Map<string, Quad | null>();
+    let visionDetail: string | null = null;
+    let visionBatch = committed.batch;
     if (!plan.call) visionDetail = plan.reason;
     if (plan.call && reference && referenceId) {
       const original = originals.get(referenceId);
@@ -397,7 +405,14 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       }
     }
     if (gen !== workspaceGeneration) return;
-    const analyzed = analyzeBatch(visionBatch, rasters(), visionBatch.passesRequested || 1, visionBatch.earlyStop, proposals);
+    const analyzed = await analyzeBatch(
+      visionBatch,
+      rasters(),
+      visionBatch.passesRequested || 1,
+      visionBatch.earlyStop,
+      proposals,
+      boundaryProgress("Measuring boundaries", set, gen),
+    );
     if (gen !== workspaceGeneration) return;
     const activeId = firstNew ?? get().activeId ?? analyzed.batch.sources[0]?.id ?? null;
     const corners = activeId ? latestCandidate(analyzed.batch, activeId)?.corners ?? null : null;
@@ -529,7 +544,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       nextBatch = countVision(get().batch, located);
     }
     if (gen !== workspaceGeneration) return;
-    const analyzed = analyzeBatch(nextBatch, rasters(), 1, false, proposals);
+    const analyzed = await analyzeBatch(nextBatch, rasters(), 1, false, proposals, boundaryProgress("Detecting the boundary again", set, gen));
     if (gen !== workspaceGeneration) return;
     const corners = latestCandidate(analyzed.batch, state.activeId)?.corners ?? null;
     const evidence = analyzed.batch.evidence.filter((item) => item.sourceId === state.activeId).at(-1);
@@ -642,7 +657,14 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const committed = commit(state.batch, state.draft);
     await new Promise((resolve) => setTimeout(resolve, 20));
     if (gen !== workspaceGeneration) return;
-    const analyzed = analyzeBatch(committed.batch, rasters(), committed.batch.passesRequested || 1, committed.batch.earlyStop);
+    const analyzed = await analyzeBatch(
+      committed.batch,
+      rasters(),
+      committed.batch.passesRequested || 1,
+      committed.batch.earlyStop,
+      undefined,
+      boundaryProgress("Analyzing originals", set, gen),
+    );
     if (gen !== workspaceGeneration) return;
     const corners = state.activeId ? latestCandidate(analyzed.batch, state.activeId)?.corners ?? null : null;
     set({
@@ -873,10 +895,10 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       anchors[referenceId] = { quad: result.detection.corners, confirmed: false, userAdjusted: false };
     }
     const committed = commit({ ...batch, anchors, frozen: null, exports: [], detectionFingerprint: null }, nextDraft);
-    let analyzed: ReturnType<typeof analyzeBatch> | null = null;
+    let analyzed: Awaited<ReturnType<typeof analyzeBatch>> | null = null;
     if (scope === "all") {
-      set({ busy: "Measuring the batch with the calibrated settings", draft: committed.draft, batch: committed.batch });
-      analyzed = analyzeBatch(committed.batch, rasters(), 1, false);
+      set({ busy: "Measuring the batch 0 of 100", draft: committed.draft, batch: committed.batch });
+      analyzed = await analyzeBatch(committed.batch, rasters(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
       if (gen !== workspaceGeneration) return;
     }
     const qualityNote = `Auto calibration ran ${result.trials.length} measured trials in ${result.elapsedMs} ms. Baseline quality ${result.baselineQuality.toFixed(3)}, chosen ${result.chosenQuality.toFixed(3)}. ${result.keptBaseline ? "Previous settings scored higher and were kept." : "A measured candidate replaced the previous settings."} ${result.searched ? "Settings were searched, not preset." : "Locked parameters were not searched."}`;

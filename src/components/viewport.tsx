@@ -16,11 +16,7 @@ export function WorkMeter({ busy }: { busy: string }) {
     <div className="meter px-3 py-2" role="status" aria-live="polite">
       <div className="flex items-baseline justify-between gap-3">
         <p className="font-display text-base leading-none">{meter.label}</p>
-        {ratio != null ? (
-          <p className="text-xs text-muted">
-            {meter.done} of {meter.total}
-          </p>
-        ) : null}
+        {ratio != null ? <p className="text-xs text-muted">{Math.round(ratio * 100)}%</p> : null}
       </div>
       <div
         className="meter-track mt-2"

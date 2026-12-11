@@ -88,7 +88,9 @@
   }
   .meter-fill {
     height: 100%;
+    width: 0;
     background: linear-gradient(90deg, #8c6239, var(--color-brass) 58%, #f3e6d0);
+    transition: width 160ms linear;
   }
   .meter-fill-indet {
     width: 36%;

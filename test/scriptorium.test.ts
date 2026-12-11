@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PNG } from "pngjs";
-import { detectOuterBoundary, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
+import { detectOuterBoundary, detectReporting, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
 import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
 import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
 import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
-import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
+import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
 import {
   applyH,
@@ -179,6 +179,21 @@ test("clear fixture automatic corners stay within 3px median", () => {
   assert.ok(error.median <= 3, `median ${error.median} max ${error.max} ${error.errors.join(",")}`);
 });
 
+test("boundary measurement reports progress that moves forward and matches the sync result", async () => {
+  const { raster } = load("01_clear.png");
+  const params = { sensitivity: 28, colorTolerance: 24, insideSamples: [], outsideSamples: [], orientationTurns: 0 as const };
+  const marks: number[] = [];
+  const found = await detectReporting(raster, params, async (fraction) => {
+    marks.push(fraction);
+  });
+  const sync = detectOuterBoundary(raster, params);
+  assert.ok(marks.length >= 4);
+  assert.equal(marks[0], 0);
+  for (let index = 1; index < marks.length; index++) assert.ok(marks[index] >= marks[index - 1]);
+  assert.ok((marks.at(-1) ?? 0) >= 0.62);
+  assert.deepEqual(found.corners, sync.corners);
+});
+
 test("rounded fixture recovers virtual corners from straight edges", () => {
   const { raster } = load("02_rounded.png");
   const found = detectOuterBoundary(raster, {
@@ -265,26 +280,26 @@ test("a bright rectangle on noisy stone is preferred to the color blob", () => {
   assert.ok(error.median <= 4, `median ${error.median} max ${error.max}`);
 });
 
-test("analysis passes write no corrected pixels and do not resample", () => {
+test("analysis passes write no corrected pixels and do not resample", async () => {
   resetTelemetry();
   const { raster } = load("01_clear.png");
   const before = checksum(raster);
   const { batch, id } = batchFor("photo.png", raster, quadOf("01_clear.png"), knownAspect(480, 720));
   const rasters = new Map([[id, raster]]);
-  const once = analyzeBatch(batch, rasters, 1, false);
+  const once = await analyzeBatch(batch, rasters, 1, false);
   assert.equal(once.passesRun, 1);
   assert.equal(telemetry.finalResamples, 0);
   assert.equal(telemetry.previewResamples, 0);
   assert.equal(checksum(raster), before);
-  const thrice = analyzeBatch(once.batch, rasters, 3, false);
+  const thrice = await analyzeBatch(once.batch, rasters, 3, false);
   assert.equal(thrice.passesRun, 3);
   assert.equal(thrice.batch.passesCompleted, 3);
   assert.equal(telemetry.finalResamples, 0);
-  const ten = analyzeBatch(thrice.batch, rasters, 10, false);
+  const ten = await analyzeBatch(thrice.batch, rasters, 10, false);
   assert.equal(ten.passesRun, 10);
   assert.equal(telemetry.finalResamples, 0);
   assert.equal(checksum(raster), before);
-  const early = analyzeBatch(batch, rasters, 10, true);
+  const early = await analyzeBatch(batch, rasters, 10, true);
   assert.ok(early.passesRun < 10);
   assert.match(early.stopReport ?? "", /0\.01/);
   assert.match(early.stopReport ?? "", /0\.5/);
@@ -295,7 +310,7 @@ test("validated records still produce no output until execution", async () => {
   resetTelemetry();
   const { raster } = load("01_clear.png");
   const { batch, id } = batchFor("01_clear.png", raster, quadOf("01_clear.png"), knownAspect(480, 720));
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   const candidate = analyzed.candidates.find((item) => item.sourceId === id);
   assert.ok(candidate?.resolved, candidate?.gates.map((g) => `${g.id}:${g.pass}`).join(" "));
   assert.equal(analyzed.exports.length, 0);
@@ -303,11 +318,11 @@ test("validated records still produce no output until execution", async () => {
   assert.equal(telemetry.finalResamples, 0);
 });
 
-test("offsets do not move the reference corners", () => {
+test("offsets do not move the reference corners", async () => {
   const { raster } = load("01_clear.png");
   const corners = quadOf("01_clear.png");
   const { batch, id } = batchFor("01_clear.png", raster, corners, knownAspect(480, 720));
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   const before = analyzed.candidates.at(-1)!;
   const rev = activeRevision(analyzed)!;
   rev.boundaries[0].offsetGlobal = 20;
@@ -331,7 +346,7 @@ test("strict release of the clear fixture resamples once and keeps source colors
   const { batch, id } = batchFor("photo.png", raster, quadOf("01_clear.png"), aspect);
   batch.sources[0].sha256 = hash;
   batch.sources[0].filename = "photo.png";
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   const frozen = tryFreeze(analyzed, "strict");
   assert.equal(frozen.ok, true, frozen.ok ? "" : frozen.reason);
   if (!frozen.ok) return;
@@ -376,7 +391,7 @@ test("clipped geometry cannot be strict and does not invent missing pixels", asy
   const hash = "b".repeat(64);
   const { batch, id } = batchFor("05_clipped.png", raster, quadOf("05_clipped.png"), knownAspect(480, 720));
   batch.sources[0].sha256 = hash;
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   const candidate = analyzed.candidates.at(-1)!;
   assert.ok((candidate.coverage ?? 1) < 0.995, `coverage ${candidate.coverage}`);
   const strict = tryFreeze(analyzed, "strict");
@@ -403,7 +418,7 @@ test("clipped geometry cannot be strict and does not invent missing pixels", asy
   assert.ok(transparent > 100);
 });
 
-test("best effort still refuses a self-intersecting quadrilateral", () => {
+test("best effort still refuses a self-intersecting quadrilateral", async () => {
   const { raster } = load("01_clear.png");
   const bow: Quad = [
     { x: 80, y: 80 },
@@ -412,7 +427,7 @@ test("best effort still refuses a self-intersecting quadrilateral", () => {
     { x: 120, y: 900 },
   ];
   const { batch, id } = batchFor("01_clear.png", raster, bow, knownAspect(2, 3));
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   const effort = tryFreeze(analyzed, "best-effort");
   assert.equal(effort.ok, false);
   assert.match(effort.ok ? "" : effort.reason, /invalid geometry|self-intersecting|degenerate|No valid/i);
@@ -463,10 +478,10 @@ test("canonical order is stable for the clear fixture", () => {
   assert.ok(quadMeanError(ordered, quad).max < 1e-6);
 });
 
-test("ledger snapshots do not contain pixel buffers", () => {
+test("ledger snapshots do not contain pixel buffers", async () => {
   const { raster } = load("01_clear.png");
   const { batch, id } = batchFor("01_clear.png", raster, quadOf("01_clear.png"), knownAspect(2, 3));
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   const json = JSON.stringify(analyzed);
   assert.equal(json.includes("data:image"), false);
   assert.equal(/"data":\[/.test(json), false);
@@ -769,24 +784,24 @@ test("snapping stays in the neighborhood and will not jump to an inner feature",
   assert.ok(quadMeanError(stayed, inner).median < 12, `jumped ${quadMeanError(stayed, inner).median}`);
 });
 
-test("manual corners are kept when detection runs again", () => {
+test("manual corners are kept when detection runs again", async () => {
   const { raster } = load("01_clear.png");
   const moved = quadOf("01_clear.png").map((point) => ({ x: point.x + 12, y: point.y - 9 })) as Quad;
   const { batch, id } = batchFor("01_clear.png", raster, moved, knownAspect(2, 3));
   batch.anchors[id] = { quad: moved, confirmed: false, userAdjusted: true };
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   const kept = latestCandidate(analyzed, id)?.corners;
   assert.ok(kept);
   assert.ok(quadMeanError(kept, moved).median < 0.05);
 });
 
-test("turning the view does not change corner-label order by itself", () => {
+test("turning the view does not change corner-label order by itself", async () => {
   resetTelemetry();
   const { raster } = load("01_clear.png");
   const { batch, id } = batchFor("01_clear.png", raster, quadOf("01_clear.png"), knownAspect(2, 3));
   batch.sources[0].viewTurns = 1;
   const before = activeRevision(batch)?.orientationTurns;
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   assert.equal(activeRevision(analyzed)?.orientationTurns, before);
   assert.equal(telemetry.finalResamples, 0);
 });
@@ -854,7 +869,7 @@ test("workspace reset keys do not include unrelated storage", () => {
   assert.deepEqual(keys, ["ledger", "bytes:abc", "profile:one", "cache:preview", "vision:x"]);
 });
 
-test("a weak bottom edge fails review even when the other edges are strong", () => {
+test("a weak bottom edge fails review even when the other edges are strong", async () => {
   const raster = fill(240, 300, (x, y, o, data) => {
     const top = y >= 28 && y <= 36 && x >= 40 && x <= 200;
     const left = x >= 38 && x <= 46 && y >= 30 && y <= 250;
@@ -873,7 +888,7 @@ test("a weak bottom edge fails review even when the other edges are strong", () 
   ];
   const { batch, id } = batchFor("weak-bottom.png", raster, quad, knownAspect(156, 218));
   batch.anchors[id].confirmed = false;
-  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
   const candidate = latestCandidate(analyzed, id);
   const edge = candidate?.gates.find((gate) => gate.id === "edge-support");
   const evidenceGate = candidate?.gates.find((gate) => gate.id === "evidence");
@@ -884,7 +899,7 @@ test("a weak bottom edge fails review even when the other edges are strong", () 
   if ((candidate?.score.aggregate ?? 0) >= 0.45) assert.equal(evidenceGate?.pass, true);
 });
 
-test("explicit confirmation does not waive invalid geometry", () => {
+test("explicit confirmation does not waive invalid geometry", async () => {
   const { raster } = load("01_clear.png");
   const crossed: Quad = [
     { x: 10, y: 10 },
@@ -894,9 +909,9 @@ test("explicit confirmation does not waive invalid geometry", () => {
   ];
   const { batch, id } = batchFor("01_clear.png", raster, crossed, knownAspect(2, 3));
   batch.anchors[id] = { quad: crossed, confirmed: true, userAdjusted: true };
-  const candidate = latestCandidate(analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch, id);
+  const candidate = latestCandidate((await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch, id);
   assert.equal(candidate?.gates.find((gate) => gate.id === "geometry-valid")?.pass, false);
-  assert.equal(tryFreeze(analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch, "best-effort").ok, false);
+  assert.equal(tryFreeze((await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch, "best-effort").ok, false);
 });
 
 test("locked calibration values survive an auto result", () => {
@@ -959,7 +974,7 @@ test("changing the expected count changes the detection fingerprint", () => {
   assert.equal(first.includes("opacity"), false);
 });
 
-test("an exact count of two does not duplicate one quad or invent a missing mate", () => {
+test("an exact count of two does not duplicate one quad or invent a missing mate", async () => {
   const raster = fill(300, 400, (x, y, o, data) => {
     const outer = x > 40 && x < 250 && y > 30 && y < 360;
     const inner = x > 80 && x < 200 && y > 90 && y < 250;
@@ -974,7 +989,7 @@ test("an exact count of two does not duplicate one quad or invent a missing mate
   assert.ok(rev);
   rev.expectation = { mode: "exact", count: 2 };
   batch.anchors = {};
-  const cycle = analyzeBatch(batch, new Map([[id, raster]]), 1, false);
+  const cycle = await analyzeBatch(batch, new Map([[id, raster]]), 1, false);
   const boundaries = cycle.revision?.boundaries ?? [];
   const withCorners = boundaries.filter((boundary) => boundary.corners);
   const unresolved = boundaries.filter((boundary) => boundary.cornerStatus === "unresolved");

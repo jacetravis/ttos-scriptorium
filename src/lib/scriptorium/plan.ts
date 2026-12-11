@@ -1,4 +1,4 @@
-import { detectOuterBoundary, measureEdges, type DetectParams, type Detection } from "./detect.ts";
+import { detectReporting, measureEdges, type DetectParams, type Detection } from "./detect.ts";
 import { selectBoundarySet, type BoundarySet } from "./boundaries.ts";
 import {
   aspectIsUsable,
@@ -262,7 +262,7 @@ export function buildCandidate(input: {
   userAdjusted: boolean;
   userConfirmed: boolean;
   pass: number;
-  detection: ReturnType<typeof detectOuterBoundary> | null;
+  detection: Detection | null;
 }): { evidence: Evidence; candidate: Candidate } {
   const boundary = primaryBoundary(input.revision);
   const corners = input.corners ? cloneQuad(input.corners) : null;
@@ -653,12 +653,7 @@ function mapQuad(quad: Quad, width: number, height: number, turns: 0 | 1 | 2 | 3
   return quad.map((point) => map(point, width, height, turns)) as Quad;
 }
 
-function mapDetection(
-  detection: ReturnType<typeof detectOuterBoundary>,
-  width: number,
-  height: number,
-  turns: 0 | 1 | 2 | 3,
-): ReturnType<typeof detectOuterBoundary> {
+function mapDetection(detection: Detection, width: number, height: number, turns: 0 | 1 | 2 | 3): Detection {
   if (!turns) return detection;
   const map = (point: { x: number; y: number }) => viewToCanonical(point, width, height, turns);
   return {
@@ -677,13 +672,14 @@ function mapDetection(
  * A later pass replaces a corner set only when support improves and residual does not worsen.
  * There is no cross-image baseline in this milestone; inference is not treated as an observation.
  */
-export function analyzeBatch(
+export async function analyzeBatch(
   batch: BatchState,
   rasters: Map<string, Raster>,
   passes: number,
   earlyStop: boolean,
   proposals?: ReadonlyMap<string, Quad | null>,
-): AnalysisCycle {
+  onProgress?: (done: number, total: number) => void | Promise<void>,
+): Promise<AnalysisCycle> {
   const revision = activeRevision(batch);
   if (!revision) throw new Error("No calibration revision.");
   const requested = Math.max(1, Math.min(10, Math.round(passes)));
@@ -696,6 +692,12 @@ export function analyzeBatch(
   let referenceCorners: Quad | null = null;
   let referenceLocked = false;
   const referenceId = revision.sourceReferenceId ?? batch.sources[0]?.id ?? null;
+  const planned = Math.max(
+    1,
+    batch.sources.filter((source) => !batch.exclusions.includes(source.id) && rasters.has(source.id)).length * requested,
+  );
+  const totalUnits = planned * 100;
+  let completed = 0;
 
   for (let pass = 1; pass <= requested; pass++) {
     const passCandidates: Candidate[] = [];
@@ -709,10 +711,18 @@ export function analyzeBatch(
       const view = viewRaster(raster, turns);
       const proposal = proposals?.get(source.id) ?? null;
       const detection = mapDetection(
-        detectOuterBoundary(view, {
-          ...detectParams(revision),
-          proposal: proposal ? mapQuad(proposal, raster.width, raster.height, turns, "to-view") : null,
-        }),
+        await detectReporting(
+          view,
+          {
+            ...detectParams(revision),
+            proposal: proposal ? mapQuad(proposal, raster.width, raster.height, turns, "to-view") : null,
+          },
+          async (fraction) => {
+            if (!onProgress) return;
+            const done = Math.min(totalUnits - 1, Math.round((completed + Math.min(0.999, fraction)) * 100));
+            await onProgress(done, totalUnits);
+          },
+        ),
         raster.width,
         raster.height,
         turns,
@@ -740,6 +750,8 @@ export function analyzeBatch(
         referenceCorners = chosen.corners;
         referenceLocked = locked;
       }
+      completed += 1;
+      if (onProgress) await onProgress(Math.min(totalUnits, completed * 100), totalUnits);
     }
     evidence.push(...passEvidence);
     const moves: number[] = [];

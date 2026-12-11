@@ -926,13 +926,16 @@ function quadKey(quad: Quad): string {
   return quad.map((p) => `${Math.round(p.x / 6)}:${Math.round(p.y / 6)}`).join("|");
 }
 
-export function detectOuterBoundary(raster: Raster, params: DetectParams): Detection {
+function* detectionSteps(raster: Raster, params: DetectParams): Generator<number, Detection> {
+  yield 0;
   const built = buildMask(raster, params);
   const warnings: string[] = [];
   if (built.warning) warnings.push(built.warning);
+  yield 0.2;
   const points = boundaryPoints(built.mask, raster.width, raster.height);
   const traced = traceContour(built.mask, raster.width, raster.height);
   const maskContour = traced ? simplify(traced, 1.35) : simplify(convexHull(subsample(points, 2000)), 1.35);
+  yield 0.36;
   const edges = gradientPoints(raster, params.sensitivity);
   const candidates: Quad[] = [];
   if (points.length >= 40) {
@@ -946,6 +949,7 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
     if (fromEdges) candidates.push(fromEdges);
   }
   if (params.proposal && quadIssues(params.proposal).length === 0) candidates.unshift(params.proposal);
+  yield 0.62;
   const overlayFallback = subsample(edges.length ? edges : points, 500);
   const reach = clamp(params.searchRadius ?? 8, 2, 28);
   if (!candidates.length) {
@@ -965,7 +969,8 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
   const choices: Choice[] = [];
   const seen = new Set<string>();
   const refinePool = edges.length >= 40 ? subsample(edges, 4000) : subsample(points, 3500);
-  for (const quad of candidates) {
+  for (let index = 0; index < candidates.length; index++) {
+    const quad = candidates[index];
     if (seen.has(quadKey(quad))) continue;
     seen.add(quadKey(quad));
     const refined = refineQuad(quad, refinePool) ?? { quad, lines: [] as LineEq[] };
@@ -996,6 +1001,7 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
       area,
       quality,
     });
+    yield 0.62 + 0.3 * ((index + 1) / candidates.length);
   }
   const supported = choices.filter((c) => c.support >= 0.45 && c.residual <= 4.5);
   const pool = supported.length ? supported : choices.filter((c) => c.minSupport >= 0.18 || c.support >= 0.22);
@@ -1050,6 +1056,28 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
     explanation: warnings[0] ?? "",
     warnings,
   };
+}
+
+export function detectOuterBoundary(raster: Raster, params: DetectParams): Detection {
+  const steps = detectionSteps(raster, params);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+/** Same measurement, pausing at each finished stage so a caller can show real progress. */
+export async function detectReporting(
+  raster: Raster,
+  params: DetectParams,
+  onProgress: (fraction: number) => void | Promise<void>,
+): Promise<Detection> {
+  const steps = detectionSteps(raster, params);
+  let step = steps.next();
+  while (!step.done) {
+    await onProgress(step.value);
+    step = steps.next();
+  }
+  return step.value;
 }
 
 function rankBySupportArea(usable: Array<{ quad: Quad; lines: LineEq[]; support: number; area: number }>, sensitivity: number) {
