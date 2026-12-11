@@ -1,5 +1,6 @@
 import exifr from "exifr";
 import { applyOrientation, decideOrientation, storedRasterSize } from "./io.ts";
+import { decodeStraightPng, encodeStraightPng } from "./png-straight.ts";
 import type { Raster } from "./types.ts";
 
 const MAX_BYTES = 40 * 1024 * 1024;
@@ -96,43 +97,17 @@ export async function thumbnailJpeg(raster: Raster, maxSide = 512): Promise<stri
 }
 
 export async function rasterToPng(raster: Raster): Promise<Uint8Array> {
-  const canvas = document.createElement("canvas");
-  canvas.width = raster.width;
-  canvas.height = raster.height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Could not encode PNG.");
-  ctx.putImageData(new ImageData(new Uint8ClampedArray(raster.data), raster.width, raster.height), 0, 0);
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("PNG encoding failed."))), "image/png");
-  });
-  return new Uint8Array(await blob.arrayBuffer());
+  return encodeStraightPng(raster);
 }
 
 export async function verifyPng(bytes: Uint8Array, raster: Raster): Promise<string | null> {
   try {
-    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(bytes)], { type: "image/png" }));
-    if (bitmap.width !== raster.width || bitmap.height !== raster.height) {
-      bitmap.close();
-      return `PNG readback is ${bitmap.width}×${bitmap.height}, expected ${raster.width}×${raster.height}.`;
+    const back = await decodeStraightPng(bytes);
+    if (back.width !== raster.width || back.height !== raster.height) {
+      return `PNG readback is ${back.width}×${back.height}, expected ${raster.width}×${raster.height}.`;
     }
-    const canvas = document.createElement("canvas");
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      bitmap.close();
-      return "Could not read the PNG back.";
-    }
-    ctx.drawImage(bitmap, 0, 0);
-    bitmap.close();
-    const back = ctx.getImageData(0, 0, raster.width, raster.height).data;
-    const spots = [0, Math.floor(back.length / 2), back.length - 4];
-    for (const offset of spots) {
-      for (let c = 0; c < 4; c++) {
-        if (Math.abs(back[offset + c] - raster.data[offset + c]) > 1) {
-          return "PNG readback does not match the single resampled buffer.";
-        }
-      }
+    for (let index = 0; index < raster.data.length; index++) {
+      if (back.data[index] !== raster.data[index]) return "PNG readback does not match the straight-alpha buffer.";
     }
     return null;
   } catch (err) {

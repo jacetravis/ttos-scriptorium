@@ -117,6 +117,8 @@ export type CalibrationRevision = {
   angularToleranceDeg: number;
   /** Empty means the corrected master only. Masks do not change analysis. */
   layers: LayerDef[];
+  /** Stable name for this calibration population. Not a detection result. */
+  profileName: string;
   createdAt: string;
 };
 
@@ -280,6 +282,8 @@ export type BatchState = {
   frozen: FrozenPlan | null;
   exports: ExportResult[];
   exclusions: string[];
+  /** Source id to revision id. Missing means the active profile. */
+  assignments: Record<string, string>;
   /** Human-readable found-versus-expected note. Not a confidence score. */
   boundaryReport: string | null;
   instrumentation: {

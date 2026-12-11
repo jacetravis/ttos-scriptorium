@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { PreviewPlate, Viewport, WorkMeter } from "@/components/viewport.tsx";
-import { primaryBoundary, latestCandidate, batchDisposition } from "@/lib/scriptorium/plan.ts";
+import { complementaryCoverage } from "@/lib/scriptorium/layers.ts";
+import { primaryBoundary, latestCandidate, batchDisposition, exceptionGroups } from "@/lib/scriptorium/plan.ts";
 import { detectionStale, geometryStale, useScriptorium, type Stage } from "@/lib/scriptorium/store.ts";
 import type { EdgeId } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
@@ -446,14 +447,37 @@ function ReviewPanel() {
   const selectSource = useScriptorium((s) => s.selectSource);
   const exclude = useScriptorium((s) => s.exclude);
   const useAsReference = useScriptorium((s) => s.useAsReference);
+  const forkProfile = useScriptorium((s) => s.forkProfile);
+  const setStage = useScriptorium((s) => s.setStage);
   const activeId = useScriptorium((s) => s.activeId);
   const summary = batchDisposition(batch);
+  const groups = exceptionGroups(batch);
   return (
     <section className="flex flex-col gap-3">
       <h2 className="font-display text-xl">Review</h2>
       <p className="text-sm text-muted">
         {summary.included} included · {summary.resolved} resolved · {summary.review} in review · {summary.invalid} invalid · {summary.excluded} excluded
       </p>
+      {groups.map((group) => (
+        <article key={group.gate} className="source">
+          <p className="text-sm">
+            {group.gate}: {group.filenames.join(", ")}
+          </p>
+          <button
+            type="button"
+            className="work-button mt-2"
+            onClick={() => {
+              selectSource(group.sourceIds[0]);
+              setStage("calibrate");
+            }}
+          >
+            Calibrate a representative
+          </button>
+          <button type="button" className="work-button mt-2" onClick={() => forkProfile(group.gate, group.sourceIds[0])}>
+            New profile for this group’s representative
+          </button>
+        </article>
+      ))}
       {batch.sources.map((source) => {
         const candidate = latestCandidate(batch, source.id);
         const excluded = batch.exclusions.includes(source.id);
@@ -488,8 +512,21 @@ function FinalizePanel() {
   const draft = useScriptorium((s) => s.draft);
   const freeze = useScriptorium((s) => s.freeze);
   const setComplement = useScriptorium((s) => s.setComplement);
+  const addLayer = useScriptorium((s) => s.addLayer);
+  const patchLayer = useScriptorium((s) => s.patchLayer);
+  const removeLayer = useScriptorium((s) => s.removeLayer);
   const [effort, setEffort] = useState(false);
   const blocked = detectionStale(batch, draft) || geometryStale(batch, draft);
+  const outer = draft?.boundaries.filter((boundary) => boundary.corners).sort((a, b) => Math.abs((b.corners![2].x - b.corners![0].x) * (b.corners![2].y - b.corners![0].y)) - Math.abs((a.corners![2].x - a.corners![0].x) * (a.corners![2].y - a.corners![0].y)))[0];
+  const enabled = draft?.layers.filter((layer) => layer.enabled) ?? [];
+  const parts = enabled.flatMap((layer) => {
+    const include = draft?.boundaries.find((boundary) => boundary.id === layer.boundaryId)?.corners;
+    if (!include) return [];
+    const subtract = layer.subtractBoundaryId ? draft?.boundaries.find((boundary) => boundary.id === layer.subtractBoundaryId)?.corners ?? null : null;
+    return [{ include, subtract }];
+  });
+  const coverage = outer?.corners && parts.length ? complementaryCoverage(outer.corners, parts) : null;
+  const complementary = !!coverage && coverage.overlap === 0 && coverage.uncovered === 0 && coverage.covered > 0;
   return (
     <section className="flex flex-col gap-3">
       <h2 className="font-display text-xl">Finalize</h2>
@@ -499,6 +536,47 @@ function FinalizePanel() {
       <button type="button" className="work-button" onClick={setComplement}>
         Add frame and interior masks
       </button>
+      <button type="button" className="work-button" onClick={addLayer}>
+        Add a layer
+      </button>
+      {draft?.layers.map((layer) => (
+        <article key={layer.id} className="source">
+          <input className="field" value={layer.role} onChange={(event) => patchLayer(layer.id, { role: event.target.value })} />
+          <label className="mt-2 block text-sm">
+            Include
+            <select className="field mt-1" value={layer.boundaryId} onChange={(event) => patchLayer(layer.id, { boundaryId: event.target.value })}>
+              {draft.boundaries.map((boundary) => (
+                <option key={boundary.id} value={boundary.id}>{boundary.label}</option>
+              ))}
+            </select>
+          </label>
+          <label className="mt-2 block text-sm">
+            Subtract
+            <select className="field mt-1" value={layer.subtractBoundaryId ?? ""} onChange={(event) => patchLayer(layer.id, { subtractBoundaryId: event.target.value || null })}>
+              <option value="">None</option>
+              {draft.boundaries.map((boundary) => (
+                <option key={boundary.id} value={boundary.id}>{boundary.label}</option>
+              ))}
+            </select>
+          </label>
+          <label className="mt-2 flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={!!layer.tight} onChange={(event) => patchLayer(layer.id, { tight: event.target.checked })} />
+            Tight crop, origin recorded
+          </label>
+          <label className="mt-2 flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={layer.enabled} onChange={(event) => patchLayer(layer.id, { enabled: event.target.checked })} />
+            Export this layer
+          </label>
+          <button type="button" className="work-button mt-2" onClick={() => removeLayer(layer.id)}>Remove</button>
+        </article>
+      ))}
+      {coverage ? (
+        <p className="text-sm text-muted">
+          {complementary
+            ? "These masks are complementary on the reference corners: the samples sit in exactly one layer. Each photograph still uses its own corners at export."
+            : `Not complementary. Overlap samples ${coverage.overlap}, uncovered ${coverage.uncovered}. Independent masks are still exported; they are just not a partition.`}
+        </p>
+      ) : null}
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={effort} onChange={(event) => setEffort(event.target.checked)} />
         Best-effort release
@@ -517,6 +595,7 @@ function ExportPanel() {
   const showPreview = useScriptorium((s) => s.showPreview);
   const clearPreview = useScriptorium((s) => s.clearPreview);
   const plan = batch.frozen;
+  const [originalsToo, setOriginalsToo] = useState(false);
   return (
     <section className="flex flex-col gap-3">
       <h2 className="font-display text-xl">Export</h2>
@@ -531,7 +610,11 @@ function ExportPanel() {
       <button type="button" className="work-button" onClick={showPreview}>Ephemeral preview</button>
       <button type="button" className="work-button" onClick={clearPreview}>Discard preview</button>
       <PreviewPlate />
-      <button type="button" className="work-button stage-on" disabled={!plan} onClick={() => void execute()}>
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={originalsToo} onChange={(event) => setOriginalsToo(event.target.checked)} />
+        Include the original files in the archive
+      </label>
+      <button type="button" className="work-button stage-on" disabled={!plan} onClick={() => void execute({ includeOriginals: originalsToo })}>
         Execute and download
       </button>
       {batch.exports.length ? (
@@ -545,7 +628,7 @@ function ExportPanel() {
         </ul>
       ) : null}
       <p className="text-sm text-muted">
-        Host: in-browser edge fit (no OpenCV). Grok vision is optional and checked against the original. Output is one inverse sample per master, then a lossless PNG.
+        Host: in-browser edge fit (no OpenCV). Grok vision is optional and checked against the original. Output is one inverse sample per master, then a straight-alpha PNG. A browser may premultiply that file when displaying it.
       </p>
     </section>
   );

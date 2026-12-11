@@ -178,3 +178,41 @@ export function rgbaEqual(a: Raster, b: Raster): boolean {
   for (let index = 0; index < a.data.length; index++) if (a.data[index] !== b.data[index]) return false;
   return true;
 }
+
+/** Sample the outer quad. Complementary means every sample is in exactly one mask. */
+export function complementaryCoverage(
+  outer: Point[],
+  parts: Array<{ include: Point[]; subtract: Point[] | null }>,
+): { covered: number; overlap: number; uncovered: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const point of outer) {
+    minX = Math.min(minX, point.x);
+    minY = Math.min(minY, point.y);
+    maxX = Math.max(maxX, point.x);
+    maxY = Math.max(maxY, point.y);
+  }
+  const steps = 24;
+  let covered = 0;
+  let overlap = 0;
+  let uncovered = 0;
+  for (let y = 0; y < steps; y++) {
+    for (let x = 0; x < steps; x++) {
+      const px = minX + ((x + 0.5) / steps) * (maxX - minX);
+      const py = minY + ((y + 0.5) / steps) * (maxY - minY);
+      if (outer.length < 3 || !pointInPoly(px, py, outer)) continue;
+      let owners = 0;
+      for (const part of parts) {
+        if (part.include.length < 3 || !pointInPoly(px, py, part.include)) continue;
+        if (part.subtract && part.subtract.length >= 3 && pointInPoly(px, py, part.subtract)) continue;
+        owners += 1;
+      }
+      if (owners === 1) covered += 1;
+      else if (owners > 1) overlap += 1;
+      else uncovered += 1;
+    }
+  }
+  return { covered, overlap, uncovered };
+}

@@ -1,5 +1,5 @@
 import { detectReporting, measureEdges, type DetectParams, type Detection } from "./detect.ts";
-import { BOUNDARY_COLORS, augmentDetection, cohortScales, measuredCohortRows, relateQuads, relationNote } from "./cooperate.ts";
+import { BOUNDARY_COLORS, augmentDetection, collectiveBaseline, marginFractions, measuredCohortRows, relateQuads, relationNote, type MarginFractions } from "./cooperate.ts";
 import { sourceLayerPolygons } from "./layers.ts";
 import { selectBoundarySet, type BoundarySet } from "./boundaries.ts";
 import { aspectIsUsable,
@@ -101,6 +101,7 @@ export function createRevision(sourceReferenceId: string | null, parent: Calibra
     orientationTurns: 0,
     angularToleranceDeg: 5,
     layers: parent?.layers?.map((layer) => ({ ...layer })) ?? [],
+    profileName: parent?.profileName ?? "Default",
     createdAt: new Date().toISOString(),
   };
 }
@@ -124,6 +125,7 @@ export function emptyBatch(): BatchState {
     frozen: null,
     exports: [],
     exclusions: [],
+    assignments: {},
     boundaryReport: null,
     instrumentation: {
       analysisPasses: 0,
@@ -198,6 +200,7 @@ export function normalizeRevision(rev: CalibrationRevision): CalibrationRevision
     orientationTurns: rev.orientationTurns ?? 0,
     angularToleranceDeg: rev.angularToleranceDeg ?? 5,
     layers: rev.layers ?? [],
+    profileName: rev.profileName || "Default",
   };
 }
 
@@ -207,6 +210,7 @@ export function normalizeBatch(batch: BatchState): BatchState {
     ...blank,
     ...batch,
     revisions: (batch.revisions ?? []).map(normalizeRevision),
+    assignments: batch.assignments ?? {},
     boundaryReport: batch.boundaryReport ?? null,
     instrumentation: { ...blank.instrumentation, ...(batch.instrumentation ?? {}) },
   };
@@ -228,6 +232,22 @@ export function detectionFingerprint(rev: CalibrationRevision, sources?: Array<{
     turns: rev.orientationTurns,
     views: (sources ?? []).map((source) => [source.id, source.viewTurns ?? 0]),
     boundaryId: b.id,
+  });
+}
+
+export function batchDetectionFingerprint(batch: BatchState): string {
+  const rev = activeRevision(batch);
+  if (!rev) return "";
+  return JSON.stringify({
+    base: JSON.parse(detectionFingerprint(rev, batch.sources)) as unknown,
+    assignments: batch.assignments ?? {},
+    profiles: batch.revisions.map((item) => ({
+      id: item.id,
+      name: item.profileName || "Default",
+      expectation: item.expectation,
+      sensitivity: item.boundaries[0]?.sensitivity ?? 0,
+      tolerance: item.angularToleranceDeg ?? 5,
+    })),
   });
 }
 
@@ -762,8 +782,8 @@ function mapDetection(detection: Detection, width: number, height: number, turns
 
 /**
  * Reads original rasters and writes ledger records only.
- * A later pass replaces a corner set only when support improves and residual does not worsen.
- * There is no cross-image baseline in this milestone; inference is not treated as an observation.
+ * A later pass may look near a rectified inset from other photographs.
+ * That inset is a place to search, not an observation, and a worse measurement is not kept.
  */
 export async function analyzeBatch(
   batch: BatchState,
@@ -777,7 +797,6 @@ export async function analyzeBatch(
   if (!revision) throw new Error("No calibration revision.");
   const requested = Math.max(1, Math.min(10, Math.round(passes)));
   const evidence = batch.evidence.slice();
-  let candidates = batch.candidates.filter((c) => c.profileRevisionId !== revision.id);
   let passesRun = 0;
   let stopReport: string | null = null;
   const previousBySource = new Map<string, Candidate>();
@@ -792,8 +811,13 @@ export async function analyzeBatch(
   const totalUnits = planned * 100;
   let completed = 0;
   const seen = new Map<string, Detection>();
-  let cohort: number[] | undefined;
+  const guides = new Map<string, { scales?: number[]; insets?: MarginFractions[] }>();
   let cohortNote = "";
+  const previousInner = new Map<string, Quad | null>();
+  const profileFor = (sourceId: string) => batch.revisions.find((item) => item.id === batch.assignments?.[sourceId]) ?? revision;
+  const analyzedIds = new Set(batch.sources.filter((source) => !batch.exclusions.includes(source.id)).map((source) => profileFor(source.id).id));
+  const priorSame = batch.candidates.filter((candidate) => analyzedIds.has(candidate.profileRevisionId));
+  let candidates = batch.candidates.filter((candidate) => !analyzedIds.has(candidate.profileRevisionId));
 
   for (let pass = 1; pass <= requested; pass++) {
     const passCandidates: Candidate[] = [];
@@ -802,7 +826,9 @@ export async function analyzeBatch(
       if (batch.exclusions.includes(source.id)) continue;
       const raster = rasters.get(source.id);
       if (!raster) throw new Error(`Original pixels for ${source.filename} are not in memory.`);
-      const primaryId = primaryBoundary(revision).id;
+      const profile = profileFor(source.id);
+      const primaryId = primaryBoundary(profile).id;
+      const guide = pass > 1 ? guides.get(profile.id) : undefined;
       const anchor = anchorFor(batch.anchors, source.id, primaryId, primaryId);
       const turns = source.viewTurns ?? 0;
       const view = viewRaster(raster, turns);
@@ -810,7 +836,7 @@ export async function analyzeBatch(
       const raw = await detectReporting(
         view,
         {
-          ...detectParams(revision),
+          ...detectParams(profile),
           proposal: proposal ? mapQuad(proposal, raster.width, raster.height, turns, "to-view") : null,
         },
         async (fraction) => {
@@ -819,13 +845,18 @@ export async function analyzeBatch(
           await onProgress(done, totalUnits);
         },
       );
-      const detection = mapDetection(augmentDetection(view, raw, revision.expectation, pass > 1 ? cohort : undefined), raster.width, raster.height, turns);
+      const detection = mapDetection(
+        augmentDetection(view, raw, profile.expectation, guide?.scales, guide?.insets),
+        raster.width,
+        raster.height,
+        turns,
+      );
       seen.set(source.id, detection);
       const locked = !!anchor?.userAdjusted;
       const built = buildCandidate({
         source,
         raster,
-        revision,
+        revision: profile,
         corners: locked ? anchor.quad : detection.corners,
         userAdjusted: locked,
         userConfirmed: !!anchor?.confirmed,
@@ -858,29 +889,44 @@ export async function analyzeBatch(
     }
     candidates = candidates.filter((c) => !passCandidates.some((n) => n.sourceId === c.sourceId)).concat(passCandidates);
     passesRun = pass;
-    if ((revision.expectation?.count ?? 1) > 1) {
-      const measured = [];
+    if ((revision.expectation?.count ?? 1) > 1 || batch.revisions.some((item) => (item.expectation?.count ?? 1) > 1)) {
+      const grouped = new Map<string, Array<{ sourceId: string; slot: string; margins: MarginFractions }>>();
       for (const source of batch.sources) {
         if (batch.exclusions.includes(source.id)) continue;
         const detection = seen.get(source.id);
         const raster = rasters.get(source.id);
-        if (!detection || !raster) continue;
-        const set = selectBoundarySet(detection.ranked ?? [], revision.expectation, raster.width, raster.height);
+        const profile = profileFor(source.id);
+        if (!detection || !raster || (profile.expectation?.count ?? 1) <= 1) continue;
+        const set = selectBoundarySet(detection.ranked ?? [], profile.expectation, raster.width, raster.height);
         const direct = set.found.filter((item) => item.quad && item.status === "direct");
-        if (direct.length < 2 || !direct[0].quad || !direct[1].quad) continue;
-        measured.push({
-          sourceId: source.id,
-          outer: direct[0].quad,
-          inner: direct[1].quad,
-          raster,
-          sensitivity: primaryBoundary(revision).sensitivity,
-        });
+        const inner = direct[1]?.quad ?? null;
+        const priorInner = previousInner.get(source.id) ?? null;
+        if (inner && priorInner) moves.push(cornerMove(inner, priorInner));
+        else if (!!inner !== !!priorInner) moves.push(1000);
+        previousInner.set(source.id, inner);
+        if (direct.length < 2 || !direct[0].quad) continue;
+        for (let index = 1; index < direct.length; index++) {
+          const quad = direct[index]?.quad;
+          if (!quad) continue;
+          const supported = measuredCohortRows([
+            { sourceId: source.id, outer: direct[0].quad, inner: quad, raster, sensitivity: primaryBoundary(profile).sensitivity },
+          ]);
+          if (!supported.length) continue;
+          const fractions = marginFractions(direct[0].quad, quad);
+          if (!fractions) continue;
+          const list = grouped.get(profile.id) ?? [];
+          list.push({ sourceId: source.id, slot: String(index), margins: fractions });
+          grouped.set(profile.id, list);
+        }
       }
-      const result = cohortScales(measuredCohortRows(measured));
-      cohort = result.ok ? result.scales : undefined;
-      cohortNote = result.ok
-        ? `Cohort inset scale ${result.scales[0]} from ${measured.length} measured pair${measured.length === 1 ? "" : "s"}. Later passes search there. The scale is not evidence by itself.`
-        : result.reason;
+      const notes: string[] = [];
+      guides.clear();
+      for (const [profileId, rows] of grouped) {
+        const baseline = collectiveBaseline(rows);
+        notes.push(baseline.note);
+        if (baseline.insets.length) guides.set(profileId, { scales: baseline.scales, insets: baseline.insets });
+      }
+      cohortNote = notes.filter(Boolean).join(" ");
     }
     if (earlyStop && pass >= 2) {
       const meanDelta = supportDelta.reduce((s, v) => s + v, 0) / Math.max(1, supportDelta.length);
@@ -946,28 +992,30 @@ export async function analyzeBatch(
       if (batch.exclusions.includes(source.id) || source.id === referenceId) continue;
       const detection = seen.get(source.id);
       const raster = rasters.get(source.id);
-      if (!detection || !raster) continue;
-      const set = selectBoundarySet(detection.ranked ?? [], expectation, raster.width, raster.height);
-      const countPass = set.unresolved === 0 && (expectation.mode !== "exact" || set.extras === 0);
+      const profile = profileFor(source.id);
+      const expected = profile.expectation ?? expectation;
+      if (!detection || !raster || (expected.mode === "exact" && expected.count === 1)) continue;
+      const set = selectBoundarySet(detection.ranked ?? [], expected, raster.width, raster.height);
+      const countPass = set.unresolved === 0 && (expected.mode !== "exact" || set.extras === 0);
       const detail = `${source.filename}: ${set.note}`;
-      const candidateIndex = candidates.findIndex((candidate) => candidate.sourceId === source.id && candidate.boundaryId === primaryBoundary(working).id);
-      const evidenceIndex = lastIndex(evidence, (item) => item.sourceId === source.id && item.boundaryId === primaryBoundary(working).id);
+      const candidateIndex = candidates.findIndex((candidate) => candidate.sourceId === source.id && candidate.boundaryId === primaryBoundary(profile).id);
+      const evidenceIndex = lastIndex(evidence, (item) => item.sourceId === source.id && item.boundaryId === primaryBoundary(profile).id);
       if (candidateIndex >= 0 && evidenceIndex >= 0) {
         const gated = withCountGate(candidates[candidateIndex], evidence[evidenceIndex], countPass, detail);
         candidates[candidateIndex] = gated.candidate;
         evidence[evidenceIndex] = gated.evidence;
       }
-      working.boundaries.forEach((boundary, index) => {
-        if (boundary.id === primaryBoundary(working).id) return;
+      profile.boundaries.forEach((boundary, index) => {
+        if (boundary.id === primaryBoundary(profile).id) return;
         const item = set.found[index];
         if (!item?.quad) {
-          evidence.push(boundaryRecord(source, { ...boundary, corners: null, cornerStatus: "unresolved" }, passesRun, working.id, raster));
+          evidence.push(boundaryRecord(source, { ...boundary, corners: null, cornerStatus: "unresolved" }, passesRun, profile.id, raster));
           return;
         }
         const built = buildCandidate({
           source,
           raster,
-          revision: working,
+          revision: profile,
           corners: item.quad,
           userAdjusted: false,
           userConfirmed: false,
@@ -981,6 +1029,11 @@ export async function analyzeBatch(
     }
   }
 
+  const regressions = regressionNotes(
+    priorSame,
+    candidates.filter((candidate) => analyzedIds.has(candidate.profileRevisionId)),
+    working.boundaries.map((boundary) => boundary.id),
+  );
   const next: BatchState = {
     ...batch,
     revisions: batch.revisions.map((item) => (item.id === working.id ? working : item)),
@@ -991,9 +1044,9 @@ export async function analyzeBatch(
     earlyStop,
     stopReport,
     phase: "review",
-    detectionFingerprint: detectionFingerprint(working, batch.sources),
+    detectionFingerprint: "",
     geometryFingerprint: geometryFingerprint(working, batch.anchors),
-    boundaryReport: [report, cohortNote].filter(Boolean).join(" "),
+    boundaryReport: [report, cohortNote, regressions.length ? `Regressions: ${regressions.join(" ")}` : ""].filter(Boolean).join(" "),
     frozen: null,
     exports: [],
     instrumentation: {
@@ -1001,7 +1054,40 @@ export async function analyzeBatch(
       analysisPasses: batch.instrumentation.analysisPasses + passesRun,
     },
   };
+  next.detectionFingerprint = batchDetectionFingerprint(next);
   return { batch: next, passesRun, stopReport, revision: working };
+}
+
+export function regressionNotes(
+  before: Array<{ sourceId: string; boundaryId: string; resolved: boolean }>,
+  after: Array<{ sourceId: string; boundaryId: string; resolved: boolean }>,
+  boundaryIds: string[],
+): string[] {
+  const notes: string[] = [];
+  for (const boundaryId of boundaryIds) {
+    const sources = new Set(before.filter((item) => item.boundaryId === boundaryId).map((item) => item.sourceId));
+    for (const sourceId of sources) {
+      const prior = before.filter((item) => item.sourceId === sourceId && item.boundaryId === boundaryId).at(-1);
+      const next = after.filter((item) => item.sourceId === sourceId && item.boundaryId === boundaryId).at(-1);
+      if (prior?.resolved && next && !next.resolved) notes.push(`${sourceId} ${boundaryId} was resolved and is no longer.`);
+    }
+  }
+  return notes;
+}
+
+export function exceptionGroups(batch: BatchState): Array<{ gate: string; sourceIds: string[]; filenames: string[] }> {
+  const groups = new Map<string, { sourceIds: string[]; filenames: string[] }>();
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    const candidate = latestCandidate(batch, source.id);
+    if (!candidate || candidate.resolved) continue;
+    const gate = candidate.gates.find((item) => !item.pass)?.id ?? "unresolved";
+    const group = groups.get(gate) ?? { sourceIds: [], filenames: [] };
+    group.sourceIds.push(source.id);
+    group.filenames.push(source.filename);
+    groups.set(gate, group);
+  }
+  return [...groups.entries()].map(([gate, group]) => ({ gate, ...group }));
 }
 
 /** Recompute mapping, coverage, and scores from current corners without a new detection. */
@@ -1078,7 +1164,7 @@ export function latestCandidate(batch: BatchState, sourceId: string, boundaryId?
 export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort"): { ok: true; batch: BatchState } | { ok: false; reason: string } {
   const revision = activeRevision(batch);
   if (!revision) return { ok: false, reason: "Nothing is calibrated." };
-  if (batch.detectionFingerprint !== detectionFingerprint(revision, batch.sources)) {
+  if (batch.detectionFingerprint !== batchDetectionFingerprint(batch)) {
     return { ok: false, reason: "Detection settings changed after the last analysis. Run analysis again before freezing." };
   }
   if (batch.geometryFingerprint !== geometryFingerprint(revision, batch.anchors)) {

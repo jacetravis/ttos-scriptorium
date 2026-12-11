@@ -200,14 +200,14 @@ function distinct(quad: Quad, others: Quad[], diagonal: number): boolean {
  * Search the original pixels around an already measured boundary.
  * A scale or nudge is only a place to look. It is kept only when the edges there are measured.
  */
-export function seekAround(raster: Raster, anchor: Quad, sensitivity: number, reach: number, scales?: number[]): RankedQuad[] {
+export function seekAround(raster: Raster, anchor: Quad, sensitivity: number, reach: number, scales?: number[], predictions?: Quad[]): RankedQuad[] {
   if (quadIssues(anchor).length) return [];
   const diagonal = Math.hypot(raster.width, raster.height) || 1;
   const factors = scales?.length ? scales : [0.5, 0.62, 0.74, 0.86, 0.94, 1.12, 1.28];
-  const predictions = factors.map((factor) => scaleAbout(anchor, factor));
+  const guesses = [...(predictions ?? []), ...factors.map((factor) => scaleAbout(anchor, factor))];
   const found: RankedQuad[] = [];
   const accepted: Quad[] = [anchor];
-  for (const prediction of predictions) {
+  for (const prediction of guesses) {
     if (quadIssues(prediction).length) continue;
     const snapped = snapQuadToRidges(raster, prediction, sensitivity, reach) ?? prediction;
     if (quadIssues(snapped).length || !distinct(snapped, accepted, diagonal)) continue;
@@ -221,7 +221,7 @@ export function seekAround(raster: Raster, anchor: Quad, sensitivity: number, re
     const quality = minSupport * 0.45 + support * 0.35 + (1 - Math.min(1, residual / 8)) * 0.2;
     found.push({ quad: snapped, support, minSupport, residual, quality });
     accepted.push(snapped);
-    if (found.length >= 4) break;
+    if (found.length >= 6) break;
   }
   return found;
 }
@@ -231,9 +231,13 @@ export function augmentDetection(
   detection: Detection,
   expectation: BoundaryExpectation | null | undefined,
   scales?: number[],
+  insets?: MarginFractions[],
 ): Detection {
   if (!expectation || (expectation.mode === "exact" && expectation.count <= 1) || !detection.corners) return detection;
-  const extra = seekAround(raster, detection.corners, 28, 10, scales);
+  const predicted = (insets ?? [])
+    .map((inset) => predictInset(detection.corners as Quad, inset))
+    .filter((quad): quad is Quad => !!quad);
+  const extra = seekAround(raster, detection.corners, 28, 10, scales, predicted);
   if (!extra.length) return detection;
   const ranked = detection.ranked.slice();
   for (const choice of extra) {
@@ -245,7 +249,10 @@ export function augmentDetection(
     ...detection,
     ranked,
     alternateQuads: ranked.slice(1, 4).map((item) => item.quad),
-    warnings: [...detection.warnings, `Searched ${extra.length} additional boundar${extra.length === 1 ? "y" : "ies"} around the measured one${scales?.length ? " using the cohort scale" : ""}. Unsupported predictions were discarded.`],
+    warnings: [
+      ...detection.warnings,
+      `Searched ${extra.length} additional boundar${extra.length === 1 ? "y" : "ies"} around the measured one${predicted.length ? " including a rectified inset" : scales?.length ? " using a scale hint" : ""}. Unsupported predictions were discarded.`,
+    ],
   };
 }
 
@@ -292,4 +299,149 @@ export function measuredCohortRows(
     });
   }
   return rows;
+}
+
+/** Fractions of the rectified outer span. Not a raw photographic area. */
+export type MarginFractions = Record<EdgeId, number>;
+
+export type CollectiveObservation = {
+  sourceId: string;
+  slot: string;
+  margins: MarginFractions;
+};
+
+export type Population = {
+  slot: string;
+  margins: MarginFractions;
+  sources: string[];
+  outliers: string[];
+};
+
+function averagedSpan(quad: Quad): { width: number; height: number } {
+  return {
+    width: Math.max(1, (dist(quad[0], quad[1]) + dist(quad[3], quad[2])) / 2),
+    height: Math.max(1, (dist(quad[1], quad[2]) + dist(quad[0], quad[3])) / 2),
+  };
+}
+
+export function marginFractions(outer: Quad, inner: Quad): MarginFractions | null {
+  const relation = relateQuads(outer, inner);
+  if (!relation.margins || (relation.containment !== "contains" && relation.containment !== "inside")) return null;
+  const { width, height } = averagedSpan(outer);
+  const fractions: MarginFractions = {
+    top: relation.margins.top / height,
+    right: relation.margins.right / width,
+    bottom: relation.margins.bottom / height,
+    left: relation.margins.left / width,
+  };
+  if (EDGE_IDS.some((edge) => !Number.isFinite(fractions[edge]) || fractions[edge] < -0.02 || fractions[edge] > 0.9)) return null;
+  return fractions;
+}
+
+/** Map a rectified inset back onto the photograph. This does not create an image. */
+export function predictInset(outer: Quad, margins: MarginFractions): Quad | null {
+  const { width, height } = averagedSpan(outer);
+  const target: Quad = [
+    { x: 0, y: 0 },
+    { x: width, y: 0 },
+    { x: width, y: height },
+    { x: 0, y: height },
+  ];
+  const inset: Quad = [
+    { x: margins.left * width, y: margins.top * height },
+    { x: width * (1 - margins.right), y: margins.top * height },
+    { x: width * (1 - margins.right), y: height * (1 - margins.bottom) },
+    { x: margins.left * width, y: height * (1 - margins.bottom) },
+  ];
+  if (inset[1].x - inset[0].x < 2 || inset[2].y - inset[1].y < 2) return null;
+  const mapped = homography(target, outer);
+  if (!mapped) return null;
+  const quad = inset.map((point) => applyH(mapped, point)) as Quad;
+  return quadIssues(quad).length ? null : quad;
+}
+
+function medianOf(values: number[]): number {
+  if (!values.length) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function insetAmount(margins: MarginFractions): number {
+  return (margins.top + margins.right + margins.bottom + margins.left) / 4;
+}
+
+function medianMargins(rows: CollectiveObservation[]): MarginFractions {
+  const round = (edge: EdgeId) => Number(medianOf(rows.map((row) => row.margins[edge])).toFixed(4));
+  return { top: round("top"), right: round("right"), bottom: round("bottom"), left: round("left") };
+}
+
+function rejectOutliers(rows: CollectiveObservation[]): { kept: CollectiveObservation[]; outliers: CollectiveObservation[] } {
+  if (rows.length < 4) return { kept: rows, outliers: [] };
+  const amounts = rows.map((row) => insetAmount(row.margins));
+  const mid = medianOf(amounts);
+  const mad = medianOf(amounts.map((value) => Math.abs(value - mid))) || 0.001;
+  const kept: CollectiveObservation[] = [];
+  const outliers: CollectiveObservation[] = [];
+  for (const row of rows) {
+    if (Math.abs(insetAmount(row.margins) - mid) > Math.max(0.06, mad * 3)) outliers.push(row);
+    else kept.push(row);
+  }
+  return { kept, outliers };
+}
+
+/**
+ * Median rectified margins per boundary slot.
+ * A gap of 0.08 or more splits a second population instead of averaging them.
+ * Fewer than two kept observations produce no inset.
+ */
+export function collectiveBaseline(observations: CollectiveObservation[]): {
+  populations: Population[];
+  scales: number[];
+  insets: MarginFractions[];
+  note: string;
+} {
+  if (observations.length < 2) {
+    return { populations: [], scales: [], insets: [], note: "Fewer than two supported rectified observations. No collective inset was used." };
+  }
+  const populations: Population[] = [];
+  for (const slot of [...new Set(observations.map((item) => item.slot))]) {
+    const rows = observations.filter((item) => item.slot === slot);
+    if (rows.length < 2) continue;
+    const ordered = rows.slice().sort((a, b) => insetAmount(a.margins) - insetAmount(b.margins));
+    let split = -1;
+    let gap = 0;
+    for (let index = 1; index < ordered.length; index++) {
+      const delta = insetAmount(ordered[index].margins) - insetAmount(ordered[index - 1].margins);
+      if (delta > gap) {
+        gap = delta;
+        split = index;
+      }
+    }
+    const clusters = gap >= 0.08 && split >= 2 && ordered.length - split >= 2 ? [ordered.slice(0, split), ordered.slice(split)] : [ordered];
+    for (const cluster of clusters) {
+      const cleaned = rejectOutliers(cluster);
+      const kept = cleaned.kept.length >= 2 ? cleaned.kept : cluster;
+      const outliers = cleaned.kept.length >= 2 ? cleaned.outliers : [];
+      populations.push({
+        slot,
+        margins: medianMargins(kept),
+        sources: kept.map((item) => item.sourceId),
+        outliers: outliers.map((item) => item.sourceId),
+      });
+    }
+  }
+  const insets = populations.map((item) => item.margins);
+  const scales = insets
+    .map((margins) => Number(Math.min(1 - margins.left - margins.right, 1 - margins.top - margins.bottom).toFixed(4)))
+    .filter((scale) => scale > 0.2 && scale < 0.98);
+  const note = populations.length
+    ? `${populations
+        .map(
+          (item) =>
+            `Slot ${item.slot}: rectified margins ${EDGE_IDS.map((edge) => item.margins[edge].toFixed(3)).join("/")} from ${item.sources.length}${item.outliers.length ? `, excluding ${item.outliers.length} outlier` : ""}.`,
+        )
+        .join(" ")} These are fractions of the rectified boundary, not raw photographic area.`
+    : "Supported observations did not agree on a rectified inset.";
+  return { populations, scales, insets, note };
 }

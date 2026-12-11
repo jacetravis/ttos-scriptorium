@@ -2,15 +2,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PNG } from "pngjs";
+import { decodeStraightPng, encodeStraightPng } from "../src/lib/scriptorium/png-straight.ts";
 import { detectOuterBoundary, detectReporting, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
 import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
-import { augmentDetection, cohortScales, measuredCohortRows, relateQuads } from "../src/lib/scriptorium/cooperate.ts";
+import { augmentDetection, cohortScales, collectiveBaseline, marginFractions, measuredCohortRows, predictInset, relateQuads } from "../src/lib/scriptorium/cooperate.ts";
 import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
 import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
 import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
 import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
-import { carveLayers, carveMask, compositeOver, compositePartition, rgbaEqual, sourceLayerPolygons, tightCrop } from "../src/lib/scriptorium/layers.ts";
+import { carveLayers, carveMask, complementaryCoverage, compositeOver, compositePartition, rgbaEqual, sourceLayerPolygons, tightCrop } from "../src/lib/scriptorium/layers.ts";
 import {
   applyH,
   canonicalizeQuad,
@@ -18,6 +19,7 @@ import {
   estimateRectangleAspect,
   isSelfIntersecting,
   quadToRect,
+  polygonArea,
   screenToSource,
   viewToCanonical,
 } from "../src/lib/scriptorium/geometry.ts";
@@ -42,13 +44,16 @@ import {
   blankBoundary,
   batchDisposition,
   buildCandidate,
+  batchDetectionFingerprint,
   createRevision,
   detectionFingerprint,
   emptyBatch,
+  exceptionGroups,
   geometryFingerprint,
   knownAspect,
   latestCandidate,
   materializeBoundaries,
+  regressionNotes,
   remeasureBatch,
   tryFreeze,
 } from "../src/lib/scriptorium/plan.ts";
@@ -1443,12 +1448,12 @@ test("an optional boundary does not block a valid crop, and a required one does"
   });
   batch.candidates = [built.candidate];
   batch.evidence = [built.evidence];
-  batch.detectionFingerprint = detectionFingerprint(revision, batch.sources);
+  batch.detectionFingerprint = batchDetectionFingerprint(batch);
   batch.geometryFingerprint = geometryFingerprint(revision, batch.anchors);
   const optional = tryFreeze(batch, "strict");
   assert.equal(optional.ok, true, optional.ok ? "" : optional.reason);
   revision.boundaries[1] = { ...revision.boundaries[1], policy: "required" };
-  batch.detectionFingerprint = detectionFingerprint(revision, batch.sources);
+  batch.detectionFingerprint = batchDetectionFingerprint(batch);
   batch.geometryFingerprint = geometryFingerprint(revision, batch.anchors);
   const required = tryFreeze(batch, "strict");
   assert.equal(required.ok, false);
@@ -1508,6 +1513,163 @@ test("a cohort row requires measured edges, not merely two quadrilaterals", () =
   assert.equal(unsupported.length, 0);
   assert.equal(cohortScales(measured.map((row) => ({ ...row, provenance: "inferred" }))).ok, false);
 });
+
+test("rectified margins survive perspective and do not follow raw area", () => {
+  const outer = [
+    { x: 0, y: 0 },
+    { x: 300, y: 8 },
+    { x: 70, y: 240 },
+    { x: 40, y: 230 },
+  ] as Quad;
+  const margins = { top: 0.15, right: 0.1, bottom: 0.2, left: 0.35 };
+  const inner = predictInset(outer, margins);
+  assert.ok(inner);
+  const back = marginFractions(outer, inner);
+  assert.ok(back);
+  for (const edge of ["top", "right", "bottom", "left"] as const) {
+    assert.ok(Math.abs(back[edge] - margins[edge]) < 0.02, `${edge} ${back[edge]}`);
+  }
+  const raw = Math.abs(polygonArea(inner) / polygonArea(outer));
+  const rectified = (1 - margins.left - margins.right) * (1 - margins.top - margins.bottom);
+  assert.ok(Math.abs(raw - rectified) > 0.1, `raw area ratio ${raw} was too close to the rectified area ${rectified}`);
+});
+
+test("two margin populations stay separate and an outlier is excluded", () => {
+  const tight = { top: 0.1, right: 0.1, bottom: 0.1, left: 0.1 };
+  const wide = { top: 0.28, right: 0.28, bottom: 0.28, left: 0.28 };
+  const rows = [
+    ...["a", "b", "c", "d"].map((sourceId) => ({ sourceId, slot: "1", margins: tight })),
+    ...["e", "f", "g", "h"].map((sourceId) => ({ sourceId, slot: "1", margins: wide })),
+  ];
+  const split = collectiveBaseline(rows);
+  assert.equal(split.populations.length, 2);
+  assert.ok(Math.abs(split.populations[0].margins.left - 0.1) < 0.001);
+  assert.ok(Math.abs(split.populations[1].margins.left - 0.28) < 0.001);
+  const outlier = collectiveBaseline([
+    ...["a", "b", "c", "d", "e"].map((sourceId) => ({ sourceId, slot: "1", margins: tight })),
+    { sourceId: "z", slot: "1", margins: { top: 0.4, right: 0.4, bottom: 0.4, left: 0.4 } },
+  ]);
+  assert.equal(outlier.populations.length, 1);
+  assert.ok(Math.abs(outlier.populations[0].margins.left - 0.1) < 0.001);
+  assert.deepEqual(outlier.populations[0].outliers, ["z"]);
+});
+
+test("asymmetric margins are not collapsed to one scale", () => {
+  const outer = [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 200 },
+    { x: 0, y: 200 },
+  ] as Quad;
+  const inner = [
+    { x: 10, y: 20 },
+    { x: 40, y: 20 },
+    { x: 40, y: 160 },
+    { x: 10, y: 160 },
+  ] as Quad;
+  const fractions = marginFractions(outer, inner);
+  assert.ok(fractions);
+  assert.ok(Math.abs(fractions.left - 0.1) < 0.02);
+  assert.ok(Math.abs(fractions.right - 0.6) < 0.02);
+  assert.ok(Math.abs(fractions.left - fractions.right) > 0.3);
+});
+
+test("a resolved record that later fails is named as a regression", () => {
+  const notes = regressionNotes(
+    [{ sourceId: "s1", boundaryId: "b1", resolved: true }],
+    [{ sourceId: "s1", boundaryId: "b1", resolved: false }],
+    ["b1"],
+  );
+  assert.equal(notes.length, 1);
+  assert.equal(regressionNotes([{ sourceId: "s1", boundaryId: "b1", resolved: true }], [{ sourceId: "s1", boundaryId: "b1", resolved: true }], ["b1"]).length, 0);
+});
+
+test("unresolved photographs group by the first failing gate", () => {
+  const batch = emptyBatch();
+  batch.sources.push({
+    id: "s1",
+    filename: "one.png",
+    sha256: "a".repeat(64),
+    byteLength: 1,
+    width: 10,
+    height: 10,
+    exifOrientation: 1,
+    orientationMapping: "exif-1",
+    viewTurns: 0,
+    orientationPipeline: "scriptorium-orient-2",
+    importOrder: 1,
+  });
+  batch.sources.push({ ...batch.sources[0], id: "s2", filename: "two.png", importOrder: 2 });
+  const gate = (id: string, pass: boolean) => ({ id, level: "review" as const, pass, detail: id });
+  const candidate = (sourceId: string, resolved: boolean) =>
+    ({
+      id: sourceId,
+      sourceId,
+      boundaryId: "b1",
+      profileRevisionId: "cal",
+      pass: 1,
+      corners: null,
+      userAdjusted: false,
+      homography: null,
+      inverseHomography: null,
+      aspectProvenance: "known" as const,
+      referenceSize: null,
+      canvas: null,
+      coverage: null,
+      contour: null,
+      cornerRadiusPx: null,
+      score: { version: "scriptorium-evidence-1" as const, components: { edgeSupport: null, sampleSeparation: null, residual: null, coverage: null, consistency: null }, aggregate: null, note: "" },
+      gates: [gate("edge-support", resolved), gate("coverage", true)],
+      resolved,
+      warnings: [],
+    });
+  batch.candidates = [candidate("s1", false), candidate("s2", false)];
+  const rev = createRevision(null, null);
+  rev.boundaries[0].id = "b1";
+  batch.revisions = [rev];
+  batch.activeRevisionId = rev.id;
+  const groups = exceptionGroups(batch);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].gate, "edge-support");
+  assert.equal(groups[0].sourceIds.length, 2);
+});
+
+test("frame minus interior is complementary and two full masks are not", () => {
+  const outer = [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 80 },
+    { x: 0, y: 80 },
+  ];
+  const inner = [
+    { x: 20, y: 15 },
+    { x: 70, y: 15 },
+    { x: 70, y: 60 },
+    { x: 20, y: 60 },
+  ];
+  const partition = complementaryCoverage(outer, [
+    { include: outer, subtract: inner },
+    { include: inner, subtract: null },
+  ]);
+  assert.equal(partition.overlap, 0);
+  assert.equal(partition.uncovered, 0);
+  const stacked = complementaryCoverage(outer, [
+    { include: outer, subtract: null },
+    { include: inner, subtract: null },
+  ]);
+  assert.ok(stacked.overlap > 0);
+});
+
+test("the production PNG path keeps straight alpha exactly", async () => {
+  const raster = {
+    width: 2,
+    height: 2,
+    data: new Uint8ClampedArray([10, 20, 30, 90, 0, 0, 0, 0, 1, 2, 3, 255, 4, 5, 6, 128]),
+  };
+  const back = await decodeStraightPng(await encodeStraightPng(raster));
+  assert.equal(rgbaEqual(raster, back), true);
+});
+
 
 
 test("a cohort baseline ignores inferred rows and does not depend on order", () => {

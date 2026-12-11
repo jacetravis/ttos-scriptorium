@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { thumbnailJpeg, decodeOriginal, rasterToPng, verifyPng } from "./decode.ts";
 import { attachExports, executeFrozenPlan } from "./execute.ts";
-import { applyOrientation, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeometryIsStale, sha256Hex, sourceId, zipStore } from "./io.ts";
+import { applyOrientation, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeometryIsStale, sanitizeZipName, sha256Hex, sourceId, zipStore } from "./io.ts";
 import { viewToCanonical } from "./geometry.ts";
 import { defaultQuad, judgeSnap } from "./detect.ts";
 import { clearBitmapCache } from "./caches.ts";
@@ -13,6 +13,7 @@ import {
   anchorFor,
   anchorKey,
   blankBoundary,
+  batchDetectionFingerprint,
   boundaryById,
   createRevision,
   detectionFingerprint,
@@ -29,7 +30,7 @@ import {
 } from "./plan.ts";
 import { resampleMaster, telemetry } from "./resample.ts";
 import { deleteWorkspaceStorage, sessionDelete, sessionGet, sessionSet } from "./session.ts";
-import type { Anchor, BatchState, BoundaryDef, BoundaryLocks, CalibrationRevision, CountMode, Quad, Raster } from "./types.ts";
+import type { Anchor, BatchState, BoundaryDef, BoundaryLocks, CalibrationRevision, CountMode, LayerDef, Quad, Raster } from "./types.ts";
 import { PROMPT_VERSION, VISION_MODEL } from "./types.ts";
 import { proposeBoundary, visionAvailability } from "./vision.ts";
 import { visionRequestPlan } from "./vision-plan.ts";
@@ -114,7 +115,11 @@ type WorkState = {
   freeze: (decision: "strict" | "best-effort") => void;
   setComplement: () => void;
   useAsReference: () => void;
-  execute: () => Promise<void>;
+  forkProfile: (name: string, sourceId?: string) => void;
+  addLayer: () => void;
+  patchLayer: (id: string, patch: Partial<LayerDef>) => void;
+  removeLayer: (id: string) => void;
+  execute: (options?: { includeOriginals?: boolean }) => Promise<void>;
   showPreview: () => void;
   clearPreview: () => void;
   setVisionConsent: (consent: boolean) => void;
@@ -795,6 +800,66 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       note: "This photograph is now the reference. Its coordinates were not copied onto the others.",
     });
   },
+  forkProfile: (name, sourceId) => {
+    const { draft, batch, activeId } = get();
+    const id = sourceId ?? activeId;
+    if (!draft || !id) return;
+    const previousId = batch.activeRevisionId;
+    const committed = commit(batch, { ...draft, profileName: name.trim() || "Condition" });
+    const nextId = committed.batch.activeRevisionId;
+    if (!nextId) return;
+    const assignments = { ...(batch.assignments ?? {}) };
+    if (previousId) {
+      for (const source of batch.sources) {
+        if (source.id !== id && !assignments[source.id]) assignments[source.id] = previousId;
+      }
+    }
+    assignments[id] = nextId;
+    set({
+      batch: { ...committed.batch, assignments, frozen: null, exports: [], detectionFingerprint: null },
+      draft: committed.draft,
+      activeId: id,
+      stage: "calibrate",
+      note: `${committed.draft.profileName} applies to this photograph. The others stay on their previous profile until you assign them. Corners were not copied.`,
+    });
+  },
+  addLayer: () => {
+    const draft = get().draft;
+    if (!draft) return;
+    if (draft.layers.length >= 12) {
+      set({ error: "Twelve layers is the working limit." });
+      return;
+    }
+    const layer: LayerDef = {
+      id: `layer_${Math.random().toString(36).slice(2, 7)}`,
+      role: `layer-${draft.layers.length + 1}`,
+      boundaryId: draft.boundaries[0]?.id ?? "",
+      subtractBoundaryId: null,
+      tight: false,
+      enabled: true,
+    };
+    set({
+      draft: { ...draft, layers: [...draft.layers, layer] },
+      batch: { ...get().batch, frozen: null, exports: [] },
+      note: "Layer added. It is not called complementary until the masks cover the outer boundary once each.",
+    });
+  },
+  patchLayer: (id, patch) => {
+    const draft = get().draft;
+    if (!draft) return;
+    set({
+      draft: { ...draft, layers: draft.layers.map((layer) => (layer.id === id ? { ...layer, ...patch } : layer)) },
+      batch: { ...get().batch, frozen: null, exports: [] },
+    });
+  },
+  removeLayer: (id) => {
+    const draft = get().draft;
+    if (!draft) return;
+    set({
+      draft: { ...draft, layers: draft.layers.filter((layer) => layer.id !== id) },
+      batch: { ...get().batch, frozen: null, exports: [] },
+    });
+  },
   freeze: (decision) => {
     const result = tryFreeze(get().batch, decision);
     if (!result.ok) {
@@ -805,7 +870,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     set({ batch: result.batch, stage: "export", error: null, note: decision === "strict" ? "Plan frozen. Nothing has been resampled yet." : "Best-effort plan frozen. Invalid geometry was not waived. Nothing has been resampled yet." });
     void persist(get());
   },
-  execute: async () => {
+  execute: async (options) => {
     const gen = workspaceGeneration;
     const plan = get().batch.frozen;
     if (!plan) {
@@ -847,6 +912,24 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         outputs: verified.map(({ pngBytes: _png, raster: _raster, ...rest }) => rest),
       };
       files.push({ name: "manifest.json", data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)) });
+      const quality = {
+        application: "The Scriptorium",
+        planId: plan.id,
+        decision: plan.decision,
+        waivedGates: plan.waivedGates,
+        resampling: "One geometric resampling per included master. Layers are masks of that master.",
+        png: "Straight alpha, filter 0. Not written through canvas premultiplication. A browser may still premultiply when it displays the file.",
+        outputs: verified.map(({ pngBytes: _png, raster: _raster, ...rest }) => rest),
+      };
+      files.push({ name: "quality-report.json", data: new TextEncoder().encode(JSON.stringify(quality, null, 2)) });
+      if (options?.includeOriginals) {
+        for (const item of plan.sources) {
+          const original = originals.get(item.sourceId);
+          const record = get().batch.sources.find((source) => source.id === item.sourceId);
+          if (!original || !record) continue;
+          files.push({ name: `originals/${sanitizeZipName(record.filename)}`, data: new Uint8Array(original.bytes) });
+        }
+      }
       if (gen !== workspaceGeneration) return;
       const zip = zipStore(files);
       downloadBlob(new Blob([Uint8Array.from(zip)], { type: "application/zip" }), `scriptorium-${plan.id}.zip`);
@@ -1208,9 +1291,13 @@ function downloadBlob(blob: Blob, filename: string) {
 }
 
 export function detectionStale(batch: BatchState, draft: CalibrationRevision | null): boolean {
+  if (!batch.detectionFingerprint) return true;
   const rev = draft ?? activeRevision(batch);
-  if (!rev || !batch.detectionFingerprint) return true;
-  return detectionFingerprint(rev, batch.sources) !== batch.detectionFingerprint;
+  if (!rev) return true;
+  const revisions = batch.revisions.some((item) => item.id === rev.id)
+    ? batch.revisions.map((item) => (item.id === rev.id ? rev : item))
+    : [...batch.revisions, rev];
+  return batchDetectionFingerprint({ ...batch, revisions, activeRevisionId: rev.id }) !== batch.detectionFingerprint;
 }
 
 export function geometryStale(batch: BatchState, draft: CalibrationRevision | null): boolean {
