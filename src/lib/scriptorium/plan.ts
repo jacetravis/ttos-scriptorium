@@ -20,7 +20,7 @@ import { aspectIsUsable,
   viewToCanonical,
 } from "./geometry.ts";
 import { applyOrientation, exifForViewTurns } from "./io.ts";
-import { assertEncodableFormat, isIdentityOutput, linearRetention, normalizeOutputPolicy, planOutputs, retargetSource, type OutputPolicy } from "./output-policy.ts";
+import { assertEncodableFormat, isIdentityOutput, linearRetention, normalizeOutputPolicy, planOutputs, retargetSource, thresholdPlanNote, type OutputPolicy } from "./output-policy.ts";
 import type {
   Anchor,
   AspectSetting,
@@ -1499,6 +1499,8 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort",
   if (policy) {
     const encoded = assertEncodableFormat(policy.format);
     if (!encoded.ok) return { ok: false, reason: encoded.reason };
+    const native = new Map(sources.map((source) => [source.sourceId, { width: source.canvas.width, height: source.canvas.height }]));
+    const thresholdNote = thresholdPlanNote(policy);
     if (!isIdentityOutput(policy)) {
       const planned = planOutputs(sources.map((source) => ({ sourceId: source.sourceId, width: source.canvas.width, height: source.canvas.height })), policy);
       if (!planned.ok) return { ok: false, reason: `${planned.reason} ${planned.alternative}` };
@@ -1511,9 +1513,16 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort",
         const notes = [...placed.warnings];
         if (item.padded) notes.push("Shared canvas padding is transparent. It is not photographed content and was not sampled from invented pixels.");
         if (policy.fidelity === "optimized") notes.push(`Output linear retention is ${Math.round(linearRetention(policy.strength) * 100)}%. This is not a quality percentage. Detection was not changed.`);
-        next.push({ ...placed, warnings: notes });
+        if (thresholdNote) notes.push(thresholdNote);
+        next.push({ ...placed, nativeExtent: native.get(source.sourceId) ?? null, warnings: notes });
       }
       sources = next;
+    } else {
+      sources = sources.map((source) => ({
+        ...source,
+        nativeExtent: native.get(source.sourceId) ?? null,
+        warnings: thresholdNote ? [...source.warnings, thresholdNote] : source.warnings,
+      }));
     }
   }
   const plan: FrozenPlan = {

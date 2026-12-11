@@ -1308,7 +1308,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   },
   freeze: (decision,allowOmissions) => {
     if(detectionStale(get().batch,get().draft)||geometryStale(get().batch,get().draft)){set({error:"Run analysis after changing settings."});return;}
-    const result = tryFreeze(get().batch, decision, {allowOmissions});
+    const result = tryFreeze(get().batch, decision, {allowOmissions, outputPolicy: get().outputPolicy});
     if (!result.ok) {
       set({ error: result.reason });
       return;
@@ -1348,7 +1348,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           const revision = revisionForSource(state.batch, source.id);
           return { id: source.id, filename: source.filename, sha256: source.sha256, profileId: revision?.profileId ?? null, profileRevisionId: revision?.id ?? null, profileName: revision?.profileName ?? null };
         });
-        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: !!options?.includeOriginals, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
+        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: state.outputPolicy.package === "deck" ? false : !!options?.includeOriginals, packageMode: state.outputPolicy.package, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
           progress: (done, total) => {
             assertCurrent();
             const fraction = total ? done / total : 0;
@@ -1360,6 +1360,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         });
         assertCurrent();
         const bytes = result.blob.size;
+        const measured = result.deliveryNote ? ` ${result.deliveryNote}` : "";
         const next = attachExports(get().batch, result.outputs);
         telemetry.finalResamples = before + result.resamples;
         next.instrumentation.finalResamples = telemetry.finalResamples;
@@ -1387,8 +1388,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
             busy: null,
             stage: "export",
             error: null,
-            note: `Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. ${bytes} bytes. Original bytes were not changed.`,
-            auto: { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: `Archive verified and saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}. ${bytes} bytes.` },
+            note: `Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. ${bytes} bytes. Original bytes were not changed.${measured}`,
+            auto: { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: `Archive verified and saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}. ${bytes} bytes.${measured}` },
           });
           await persist(get());
           return;
@@ -1397,8 +1398,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         retainedArchive = { blob: result.blob, filename, dispose: async () => {} };
         offered = true;
         const downloadNote = state.mode === "automatic"
-          ? `Archive verified. ${bytes} bytes. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.`
-          : "Archive verified; browser download requested. Original bytes were not changed.";
+          ? `Archive verified. ${bytes} bytes. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.${measured}`
+          : `Archive verified; browser download requested. Original bytes were not changed.${measured}`;
         set({ batch: next, hasStagedArchive: true, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: downloadNote } : get().auto, note: downloadNote });
         await persist(get());
       } catch (err) {

@@ -160,4 +160,31 @@ Checked on this workspace, synthetic images only:
 
 Not verified: physical Android, the original phone photographs, an 8K raster (the 8K cases are planner math, not an allocated 8K image), a browser save-picker round trip on a device, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
 
+## Threshold Edition, UX05
+
+Reviewed checkpoint: `310a77b0dfc959c57d7d033a86216e0129797d04`.
+
+Threshold Edition is an optional output preset beside Original Fidelity and Optimized. It does not run a second detector, and it does not change boundary search, calibration, locks, anchors, or acceptance thresholds. The default remains Original Fidelity, individual dimensions, lossless PNG, and the Scriptorium archive, so the existing verifier still receives a PNG studio zip.
+
+Profiles are declarative and versioned for The Threshold of Solace: Legacy 640 (60–130 KB, current-importer generation), Compact 1600 (120–250 KB), Threshold Standard 2560 (250–500 KB, recommended), Collector 3840 (500 KB–1 MB), and Archival at the measured object size as lossless PNG. Standard, Compact, Collector, and Archival are future-asset profiles. The interface says current TToS versions may reduce imported image resolution, and that this export should be kept for later versions. It does not claim the current importer preserves those larger images. Ordinary faces 640, card backs 480, table backgrounds 1280, JPEG, a 180,000-character data-URL budget, 200 cards, and 160,000,000 unpacked bytes are disclosed as current importer facts. Backs and table backgrounds were not modified. TToS itself was not modified and was not import-tested.
+
+A long-edge ceiling never enlarges a smaller object and never stretches unlike proportions onto one card shape. Selecting Threshold Edition starts on grouped dimensions; Individual and Uniform remain available. The ceiling is applied in the one existing inverse mapping. Encoding happens after that sample. JPEG trials do not resample again. The encoder is in-repo baseline JPEG, 4:4:4, no EXIF orientation tag, because the raster is already canonical. It starts high and steps down only while the preferred byte ceiling is missed and decoded color and contrast still hold. A file may exceed the preferred range rather than crush detail. Being under the range does not pad or upscale. The encoder setting is not a visual-quality percentage. WebP is not offered: the current ordinary importer path is JPEG, and WebP was not verified. Asking for WebP encodes nothing.
+
+Transparent pixels stay lossless PNG. A JPEG background is not invented. A clean deck archive refuses complementary layers instead of lossy-encoding them or listing them as extra cards. Deck import is one image per source, ordered and collision-safe, plus `threshold-edition.json`. It omits originals, duplicate masters, and thumbnails. More than 200 images, or an unpacked image payload over 160,000,000 bytes, blocks that package and points at the Scriptorium archive. Cards are not dropped and the grid is not reduced to squeeze under the limit. Changing the profile rebuilds the frozen plan from existing measurements. Changing only the package, the filename, or include-originals does not. Estimates are labeled estimates. Actual bytes, format, dimensions, checksum, encoder setting, and whether the preferred budget was met are reported after encode.
+
+Checked on this workspace, synthetic images only:
+
+- `npx tsc --noEmit` passed.
+- `npm test` passed: 197 script tests, 59 app tests, 117 Scriptorium / studio / automatic / output-policy / threshold tests. Zero failures.
+- RC01–RC02 tests: 25 passed. Python RC03 tests: 21 passed.
+- Runtime audit: no actionable advisories. `@tanstack/react-start` 1.168.60.
+- `npm run build` succeeded. Database migration skipped because `DATABASE_URL` is not set.
+- Playwright, local preview, synthetic card, Vision left off. Default package stayed the Scriptorium PNG archive:
+  - Fully Automated desktop: one Create export, ZIP only after that click. Independent verifier: strict, `fullyValidated` true, 1 master, 0 originals, reported resamples 1, max corner error 2.121 px, staging `opfs`. Quality report records Original Fidelity, package `studio`, format `png`, `aspectProvenance` estimated.
+  - Fully Automated mobile emulation, 390×844: same shape, Create export inside the viewport. Not a physical phone.
+  - Advanced desktop single-source strict: pass, including ZIP, verifier, reload, and reset. Known aspect, `fullyValidated` true, 1 original, reported resamples 1, max corner error 2.121 px.
+
+Not verified: physical Android, the original phone photographs, a real TToS import of a deck archive, WebP compatibility, a browser save-picker round trip, or the deployed site. JPEG was verified by this studio’s own decoder plus an independent SOF0 size read, not by The Threshold of Solace. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
+
+
 

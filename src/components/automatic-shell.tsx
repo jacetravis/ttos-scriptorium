@@ -5,6 +5,7 @@ import { ProcessingInstrument } from "./processing-instrument.tsx";
 import { proportionsDisclosure } from "@/lib/scriptorium/auto-prepare.ts";
 import { exceptionGroups, latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { detailLabel, linearRetention, planOutputs, preCropEstimate, uncompressedRasterNote, type OutputPolicy } from "@/lib/scriptorium/output-policy.ts";
+import { compatibilityNote, estimateCollectionSize, FUTURE_KEEP_NOTE, THRESHOLD_PROFILES, THRESHOLD_TAGLINE, thresholdProfile, TTOS_CURRENT, type ThresholdProfileId } from "@/lib/scriptorium/threshold.ts";
 import { useScriptorium } from "@/lib/scriptorium/store.ts";
 import "./studio-shell.css";
 
@@ -88,11 +89,11 @@ export function AutomaticShell() {
             <p>{auto.phase === "completed" ? "The archive was created because Create export was used. Corrected images did not exist before that." : "The strict plan is prepared. Corrected images do not exist until you create the export."}</p>
             <article className="ss-card">
               <p>{batch.frozen?.sources.length ?? 0} validated photograph{batch.frozen?.sources.length === 1 ? "" : "s"}.</p>
-              <p>{batch.frozen?.sources.length ?? 0} corrected PNG master{batch.frozen?.sources.length === 1 ? "" : "s"}. No extra layer is added.</p>
+              <p>{masterLine(batch.frozen?.sources.length ?? 0, state.outputPolicy)}</p>
               <p>{proportionsDisclosure(batch)}</p>
               <p>{fidelityLine(state.outputPolicy)} {dimensionLine(state.outputPolicy)}</p>
               <p>{sizeLine(batch, state.outputPolicy)}</p>
-              <p>Lossless PNG, relative to the final sampled raster. JPEG and WebP are not offered.</p>
+              <p>{formatLine(state.outputPolicy)}</p>
               {omittedNames.length ? <p>Omitted: {omittedNames.join(", ")}.</p> : null}
               <p>{auto.passesCompleted} analysis pass{auto.passesCompleted === 1 ? "" : "es"}. {auto.populations} calibration population{auto.populations === 1 ? "" : "s"}.</p>
               {auto.phase === "completed" ? <p>{auto.termination}</p> : null}
@@ -208,8 +209,22 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
         <div className="ss-policy-row" role="group" aria-label="Resolution preference">
           <button type="button" className="ss-secondary" aria-pressed={policy.fidelity === "original"} onClick={() => setPolicy({ fidelity: "original" })}>Original Fidelity</button>
           <button type="button" className="ss-secondary" aria-pressed={policy.fidelity === "optimized"} onClick={() => setPolicy({ fidelity: "optimized" })}>Optimized</button>
+          <button type="button" className="ss-secondary ss-threshold" aria-pressed={policy.fidelity === "threshold"} onClick={() => setPolicy(policy.fidelity === "threshold" ? { fidelity: "threshold" } : { fidelity: "threshold", thresholdProfile: "standard", dimensions: "grouped" })}>
+            <DeckMark />
+            Threshold Edition
+          </button>
         </div>
-        <p>{policy.fidelity === "original" ? "Keeps the measured object’s available detail. An 8K photograph is not an 8K object unless the object fills the frame. Perspective correction resamples the original. It is not a bit-identical copy." : "Optimized changes only the final output size. Detection, locks, and thresholds stay as they are."}</p>
+        <p>{policy.fidelity === "original" ? "Keeps the measured object’s available detail. An 8K photograph is not an 8K object unless the object fills the frame. Perspective correction resamples the original. It is not a bit-identical copy." : policy.fidelity === "optimized" ? "Optimized changes only the final output size. Detection, locks, and thresholds stay as they are." : THRESHOLD_TAGLINE}</p>
+        {policy.fidelity === "threshold" && (
+          <div className="ss-policy-row" role="group" aria-label="Threshold Edition profile">
+            {(Object.keys(THRESHOLD_PROFILES) as ThresholdProfileId[]).map((id) => (
+              <button type="button" className="ss-secondary" key={id} aria-pressed={policy.thresholdProfile === id} onClick={() => setPolicy({ fidelity: "threshold", thresholdProfile: id })}>
+                {THRESHOLD_PROFILES[id].label}
+                {THRESHOLD_PROFILES[id].recommended ? <small className="ss-profile-mark"> Recommended</small> : null}
+              </button>
+            ))}
+          </div>
+        )}
         <div className="ss-policy-row" role="group" aria-label="Dimension policy">
           <button type="button" className="ss-secondary" aria-pressed={policy.dimensions === "individual"} onClick={() => setPolicy({ dimensions: "individual" })}>Individual</button>
           <button type="button" className="ss-secondary" aria-pressed={policy.dimensions === "uniform"} onClick={() => setPolicy({ dimensions: "uniform" })}>Uniform</button>
@@ -223,10 +238,16 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
             <small>{detailLabel(policy.strength)}. Linear retention {Math.round(linearRetention(policy.strength) * 100)}%. Pixel retention {Math.round(linearRetention(policy.strength) ** 2 * 100)}%. These are not a quality percentage.</small>
           </label>
         )}
-        {estimate ? <p>Pre-crop estimate from the photograph {photo?.width}×{photo?.height}: about {estimate.width}×{estimate.height}. {estimate.note}</p> : <p>Import a photograph to see a pre-crop estimate. Final size follows the measured object, not the full frame.</p>}
+        {estimate ? <p>Pre-crop estimate from the photograph {photo?.width}×{photo?.height}: about {estimate.width}×{estimate.height}. {estimate.note}</p> : policy.fidelity === "threshold" ? <ThresholdEstimate batch={batch} policy={policy} /> : <p>Import a photograph to see a pre-crop estimate. Final size follows the measured object, not the full frame.</p>}
         <p>{sizeLine(batch, policy)}</p>
-        <p>Lossless PNG only. An unsupported format is refused and nothing is encoded.</p>
-        <label className="ss-check"><input type="checkbox" checked={policy.includeOriginals} onChange={(event) => setPolicy({ includeOriginals: event.target.checked })} /> Include the original files in the archive</label>
+        <p>{policy.fidelity === "threshold" ? "The Scriptorium archive stays verified PNG. Deck import encodes opaque images as JPEG after that one resample. WebP is not offered. An encoder setting is not a visual-quality percentage." : "Lossless PNG only. An unsupported format is refused and nothing is encoded."}</p>
+        <div className="ss-policy-row" role="group" aria-label="Archive package">
+          <button type="button" className="ss-secondary" aria-pressed={policy.package === "studio"} onClick={() => setPolicy({ package: "studio" })}>Scriptorium archive</button>
+          <button type="button" className="ss-secondary" aria-pressed={policy.package === "deck"} onClick={() => setPolicy({ package: "deck" })}>Deck import</button>
+        </div>
+        <p>{policy.package === "deck" ? "Deck import is one image per source, in import order. Originals, duplicate masters, thumbnails, and complementary layers are left out. If the collection is over 200 images or the unpacked limit, this package is refused and the Scriptorium archive remains the way to keep it." : "The Scriptorium archive keeps the verified masters, the frozen plan, and the quality report."}</p>
+        <label className="ss-check"><input type="checkbox" checked={policy.includeOriginals} onChange={(event) => setPolicy({ includeOriginals: event.target.checked })} /> Include the original files in the Scriptorium archive</label>
+        {policy.package === "deck" ? <p>The deck import does not include original photographs, even if this box is checked. Those files would look like extra cards.</p> : null}
         <label>Archive name<input className="ss-filename" value={policy.filename} onChange={(event) => setPolicy({ filename: event.target.value })} /></label>
         <button type="button" className="ss-secondary" onClick={() => void chooseDestination()}>Choose where to save</button>
         <small>{destination ? `Selected file: ${destination}. It is written only after verification.` : "If no location is chosen, the browser downloads the archive and chooses the folder. This app cannot see that folder."}</small>
@@ -236,6 +257,7 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
 }
 
 function fidelityLine(policy: OutputPolicy): string {
+  if (policy.fidelity === "threshold") return `Threshold Edition, ${thresholdProfile(policy.thresholdProfile).label}.`;
   return policy.fidelity === "original" ? "Original Fidelity." : `${detailLabel(policy.strength, "optimized")} at strength ${policy.strength}.`;
 }
 
@@ -243,6 +265,62 @@ function dimensionLine(policy: OutputPolicy): string {
   if (policy.dimensions === "uniform") return "Uniform dimensions.";
   if (policy.dimensions === "grouped") return "Uniform within each proportion group.";
   return "Individual dimensions.";
+}
+
+function formatLine(policy: OutputPolicy): string {
+  if (policy.fidelity !== "threshold") return "Lossless PNG, relative to the final sampled raster. JPEG and WebP are not offered.";
+  const profile = thresholdProfile(policy.thresholdProfile);
+  if (profile.encoding === "png") return "Archival stays lossless PNG at the measured size. WebP is not offered.";
+  if (policy.package === "deck") return "Deck import uses JPEG for opaque images after the single resample. Transparent images stay PNG. WebP is not offered.";
+  return `Threshold Edition sizes the master first. The Scriptorium archive keeps a verified PNG. ${FUTURE_KEEP_NOTE}`;
+}
+
+function masterLine(count: number, policy: OutputPolicy): string {
+  const noun = count === 1 ? "" : "s";
+  if (policy.package === "deck") return `${count} deck image${noun}. Originals, duplicate masters, and extra layers are not included.`;
+  return `${count} corrected PNG master${noun}. No extra layer is added.`;
+}
+
+function ThresholdEstimate({ batch, policy }: { batch: ReturnType<typeof useScriptorium.getState>["batch"]; policy: OutputPolicy }) {
+  const profile = thresholdProfile(policy.thresholdProfile);
+  const frozen = batch.frozen?.sources ?? [];
+  const natives = batch.sources.flatMap((source) => {
+    const canvas = latestCandidate(batch, source.id)?.canvas;
+    return canvas ? [{ sourceId: source.id, width: canvas.width, height: canvas.height }] : [];
+  });
+  let dims = frozen.map((source) => ({ width: source.canvas.width, height: source.canvas.height }));
+  let plannedNote = "";
+  if (!dims.length && natives.length) {
+    const planned = planOutputs(natives, policy);
+    if (planned.ok) {
+      dims = planned.outputs.map((item) => item.canvas);
+      plannedNote = planned.note;
+    } else plannedNote = `${planned.reason} ${planned.alternative}`;
+  }
+  const budget = profile.budget ? `${Math.round(profile.budget[0] / 1000)}–${Math.round(profile.budget[1] / 1000)} KB` : "no byte target";
+  const estimate = dims.length ? estimateCollectionSize(dims, profile.id) : null;
+  return (
+    <>
+      <p>{profile.summary} Preferred per image: {budget}. Ceiling {profile.longEdge ? `${profile.longEdge} px` : "measured size"}. Current importer: ordinary faces {TTOS_CURRENT.ordinaryCardLongEdge} px, backs {TTOS_CURRENT.cardBackLongEdge} px, table backgrounds {TTOS_CURRENT.tableBackgroundLongEdge} px, JPEG, {TTOS_CURRENT.maxCards} cards, {TTOS_CURRENT.maxUnpackedBytes} unpacked bytes. Backs and table backgrounds were not modified.</p>
+      <p>{compatibilityNote(profile.id)}</p>
+      {estimate ? <p>Estimated collection size about {formatBytes(estimate.bytes)} for {dims.length} image{dims.length === 1 ? "" : "s"}. {estimate.note} {plannedNote} Actual encoded sizes appear after Create export.</p> : <p>Estimated collection size appears after a photograph is imported. It will be labeled as an estimate, not a measured file. {plannedNote}</p>}
+    </>
+  );
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  if (bytes >= 1000) return `${Math.round(bytes / 1000)} KB`;
+  return `${bytes} bytes`;
+}
+
+function DeckMark() {
+  return (
+    <svg className="ss-deck-mark" viewBox="0 0 24 32" width="16" height="22" aria-hidden="true">
+      <rect x="3" y="2" width="18" height="28" rx="2" />
+      <path d="M12 9.5 L16 16 L12 22.5 L8 16 Z" />
+    </svg>
+  );
 }
 
 function sizeLine(batch: ReturnType<typeof useScriptorium.getState>["batch"], policy: OutputPolicy): string {

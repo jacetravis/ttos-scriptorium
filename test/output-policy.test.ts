@@ -288,9 +288,10 @@ test("optimized extraction is one resample, a real PNG, and padding stays transp
   assert.equal(decoded.height, output.height);
   const jpeg = assertEncodableFormat("jpeg");
   const webp = assertEncodableFormat("webp");
-  assert.equal(jpeg.ok, false);
+  assert.equal(jpeg.ok, true);
+  if (jpeg.ok) assert.equal(jpeg.format, "jpeg");
   assert.equal(webp.ok, false);
-  if (!jpeg.ok) assert.match(jpeg.reason, /Nothing was encoded/);
+  if (!webp.ok) assert.match(webp.reason, /WebP/);
   assert.equal(assertEncodableFormat("png").ok, true);
 
   const source: FrozenSource = {

@@ -1,22 +1,27 @@
 import type { FrozenSource, Quad } from "./types.ts";
+import { capToLongEdge, FUTURE_KEEP_NOTE, isThresholdProfile, thresholdProfile, webpSupport, type ThresholdProfileId } from "./threshold.ts";
 
 /** Masters above this edge are refused. They are not silently clamped to 1024, 2048, or 4096. */
 export const OUTPUT_EDGE_LIMIT = 8192;
 
-export type Fidelity = "original" | "optimized";
+export type Fidelity = "original" | "optimized" | "threshold";
 export type DimensionPolicy = "individual" | "uniform" | "grouped";
-export type OutputFormat = "png";
+export type OutputFormat = "png" | "jpeg";
+export type ArchivePackage = "studio" | "deck";
 
 export type OutputPolicy = {
   version: 1;
   fidelity: Fidelity;
   dimensions: DimensionPolicy;
-  /** 0 keeps more detail. 100 prefers smaller files. Ignored for size when fidelity is original. */
+  /** 0 keeps more detail. 100 prefers smaller files. Ignored unless fidelity is optimized. */
   strength: number;
+  /** Deck-import encoding. The Scriptorium archive's verified master stays PNG. */
   format: OutputFormat;
   includeOriginals: boolean;
   padding: "transparent";
   filename: string;
+  thresholdProfile: ThresholdProfileId | null;
+  package: ArchivePackage;
 };
 
 export type PlannedOutput = {
@@ -48,25 +53,31 @@ export function defaultOutputPolicy(): OutputPolicy {
     includeOriginals: false,
     padding: "transparent",
     filename: "scriptorium-collection.zip",
+    thresholdProfile: null,
+    package: "studio",
   };
 }
 
 export function normalizeOutputPolicy(value: Partial<OutputPolicy> | null | undefined): OutputPolicy {
   const base = defaultOutputPolicy();
   if (!value) return base;
-  const fidelity = value.fidelity === "optimized" ? "optimized" : "original";
+  const fidelity = value.fidelity === "optimized" || value.fidelity === "threshold" ? value.fidelity : "original";
   const dimensions = value.dimensions === "uniform" || value.dimensions === "grouped" ? value.dimensions : "individual";
   const strength = Math.min(100, Math.max(0, Math.round(Number(value.strength) || 0)));
   const filename = safeArchiveName(value.filename || base.filename);
+  const profile = fidelity === "threshold" ? (isThresholdProfile(value.thresholdProfile) ? value.thresholdProfile : "standard") : null;
+  const format = fidelity === "threshold" && profile !== "archival" ? "jpeg" : "png";
   return {
     version: 1,
     fidelity,
     dimensions,
     strength,
-    format: "png",
+    format,
     includeOriginals: value.includeOriginals === true,
     padding: "transparent",
     filename,
+    thresholdProfile: profile,
+    package: value.package === "deck" ? "deck" : "studio",
   };
 }
 
@@ -76,14 +87,19 @@ export function pixelPolicyKey(policy: OutputPolicy): string {
     fidelity: policy.fidelity,
     dimensions: policy.dimensions,
     strength: policy.fidelity === "optimized" ? policy.strength : 0,
-    format: policy.format,
+    thresholdProfile: policy.fidelity === "threshold" ? policy.thresholdProfile : null,
     padding: policy.padding,
   });
 }
 
 export function isIdentityOutput(policy: OutputPolicy | null | undefined): boolean {
   if (!policy) return true;
-  return policy.fidelity !== "optimized" && policy.dimensions === "individual" && policy.format === "png";
+  if (policy.fidelity === "optimized") return false;
+  if (policy.fidelity === "threshold") {
+    const ceiling = thresholdProfile(policy.thresholdProfile).longEdge;
+    return ceiling == null && policy.dimensions === "individual";
+  }
+  return policy.dimensions === "individual" && policy.format === "png";
 }
 
 /** Piecewise linear through the published knots. This is linear resolution, not a quality percentage. */
@@ -128,24 +144,49 @@ export function uncompressedRasterNote(outputs: Array<{ canvas: { width: number;
 
 export type NativeMaster = { sourceId: string; width: number; height: number };
 
+function fittedMaster(width: number, height: number, policy: OutputPolicy): { width: number; height: number } {
+  if (policy.fidelity === "optimized") {
+    const retention = linearRetention(policy.strength);
+    return { width: Math.max(1, Math.round(width * retention)), height: Math.max(1, Math.round(height * retention)) };
+  }
+  if (policy.fidelity === "threshold") return capToLongEdge(width, height, thresholdProfile(policy.thresholdProfile).longEdge);
+  return { width, height };
+}
+
+function thresholdNote(policy: OutputPolicy): string {
+  const profile = thresholdProfile(policy.thresholdProfile);
+  if (!profile.longEdge) return "Archival keeps the measured object resolution. Nothing is enlarged, and detail is not reduced to meet a byte target. Detection was not rerun.";
+  return `${profile.label} limits the long edge to ${profile.longEdge} pixels and does not enlarge a smaller object. Proportions stay as measured. Detection was not rerun.`;
+}
+
+/** Written onto a frozen plan. It does not resample. */
+export function thresholdPlanNote(policy: OutputPolicy): string | null {
+  if (policy.fidelity !== "threshold") return null;
+  const profile = thresholdProfile(policy.thresholdProfile);
+  if (!profile.longEdge) return "Archival keeps the measured object resolution as lossless PNG. Nothing is enlarged, and detail is not reduced to meet a byte target. Detection was not rerun.";
+  const compat = profile.compatibility === "current-importer"
+    ? "This follows today's ordinary card-face size. It does not promise the current importer keeps every prepared byte."
+    : FUTURE_KEEP_NOTE;
+  return `${profile.label} version ${profile.version} limits the long edge to ${profile.longEdge} pixels for ${profile.application}. A smaller object is not enlarged. ${compat} Detection was not rerun.`;
+}
+
 export function planOutputs(
   items: NativeMaster[],
   policy: OutputPolicy,
 ): { ok: true; outputs: PlannedOutput[]; note: string } | { ok: false; reason: string; alternative: string } {
-  const retention = policy.fidelity === "optimized" ? linearRetention(policy.strength) : 1;
-  const scaled = items.map((item) => ({
-    ...item,
-    aspect: item.width / Math.max(1, item.height),
-    width: Math.max(1, Math.round(item.width * retention)),
-    height: Math.max(1, Math.round(item.height * retention)),
-  }));
+  const scaled = items.map((item) => {
+    const fitted = fittedMaster(item.width, item.height, policy);
+    return { ...item, aspect: item.width / Math.max(1, item.height), width: fitted.width, height: fitted.height };
+  });
   let outputs: PlannedOutput[];
   let note: string;
   if (policy.dimensions === "individual" || scaled.length < 2) {
     outputs = scaled.map((item) => box(item, item.width, item.height, item.width, item.height, 0, 0, false, "each"));
     note = policy.fidelity === "original"
       ? "Each photograph keeps the pixel size of its measured object. Nothing is enlarged to the uncropped photograph, and nothing is capped at 2048 or 4096."
-      : `Optimized output keeps about ${Math.round(retention * 100)}% of the linear resolution. Proportions are unchanged. Detection was not rerun.`;
+      : policy.fidelity === "threshold"
+        ? thresholdNote(policy)
+        : `Optimized output keeps about ${Math.round(linearRetention(policy.strength) * 100)}% of the linear resolution. Proportions are unchanged. Detection was not rerun.`;
   } else if (policy.dimensions === "grouped") {
     const groups = clusterAspects(scaled);
     outputs = [];
@@ -210,9 +251,11 @@ export function retargetSource(source: FrozenSource, planned: PlannedOutput): Fr
   };
 }
 
-export function assertEncodableFormat(format: string): { ok: true; format: "png" } | { ok: false; reason: string } {
+export function assertEncodableFormat(format: string): { ok: true; format: "png" | "jpeg" } | { ok: false; reason: string } {
   if (format === "png") return { ok: true, format: "png" };
-  return { ok: false, reason: `${format || "That format"} is not available. The verified path is lossless PNG relative to the final sampled raster. Nothing was encoded.` };
+  if (format === "jpeg") return { ok: true, format: "jpeg" };
+  if (format === "webp") return { ok: false, reason: webpSupport().reason };
+  return { ok: false, reason: `${format || "That format"} is not available. Nothing was encoded.` };
 }
 
 export function safeArchiveName(name: string): string {

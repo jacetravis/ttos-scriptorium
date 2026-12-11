@@ -260,6 +260,8 @@ export type FrozenSource = {
   outputPlacement?: { x: number; y: number; width: number; height: number } | null;
   /** Linear scale from the native master to the placed content. Absent means the native master. */
   outputScale?: number;
+  /** Measured canvas before a Threshold or Optimized fit. Absent means the export canvas is that size. */
+  nativeExtent?: { width: number; height: number } | null;
 };
 
 export type FrozenPlan = {
@@ -274,13 +276,15 @@ export type FrozenPlan = {
   /** Approved output settings. Absent means the native individual PNG master. */
   outputPolicy?: {
     version: 1;
-    fidelity: "original" | "optimized";
+    fidelity: "original" | "optimized" | "threshold";
     dimensions: "individual" | "uniform" | "grouped";
     strength: number;
-    format: "png";
+    format: "png" | "jpeg";
     includeOriginals: boolean;
     padding: "transparent";
     filename: string;
+    thresholdProfile?: "legacy" | "compact" | "standard" | "collector" | "archival" | null;
+    package?: "studio" | "deck";
   } | null;
 };
 
