@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { decodeStraightPng, encodeStraightPng } from "../src/lib/scriptorium/png-straight.ts";
 import { detectOuterBoundary, detectReporting, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
@@ -65,7 +67,8 @@ import {
 import { resetTelemetry, telemetry } from "../src/lib/scriptorium/resample.ts";
 import type { Quad, Raster } from "../src/lib/scriptorium/types.ts";
 
-const root = "/workspace/fixtures/scriptorium";
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const root = join(repoRoot, "fixtures/scriptorium");
 const truth = JSON.parse(readFileSync(`${root}/ground_truth.json`, "utf8")) as {
   fixtures: Array<{
     file: string;
@@ -473,8 +476,8 @@ test("duplicate filenames get distinct collision-safe output names", () => {
 });
 
 test("analysis modules do not import the resampler", () => {
-  const plan = readFileSync("/workspace/src/lib/scriptorium/plan.ts", "utf8");
-  const detect = readFileSync("/workspace/src/lib/scriptorium/detect.ts", "utf8");
+  const plan = readFileSync(join(repoRoot, "src/lib/scriptorium/plan.ts"), "utf8");
+  const detect = readFileSync(join(repoRoot, "src/lib/scriptorium/detect.ts"), "utf8");
   assert.equal(/resample/.test(plan), false);
   assert.equal(/resample/.test(detect), false);
   assert.equal(/opacity/.test(detect), false);
@@ -1829,6 +1832,65 @@ test("a review threshold is part of the detection fingerprint", () => {
   const before = detectionFingerprint(revision);
   revision.acceptance = { ...revision.acceptance, minEdgeSupport: 0.9 };
   assert.notEqual(detectionFingerprint(revision), before);
+});
+
+test("a partial remeasure keeps a valid observation for a photograph that was not decoded", () => {
+  const batch = emptyBatch();
+  const revision = createRevision(null, null);
+  const source = {
+    id: "a",
+    filename: "a.png",
+    sha256: "a",
+    byteLength: 1,
+    width: 4,
+    height: 4,
+    exifOrientation: 1,
+    orientationMapping: "",
+    viewTurns: 0 as const,
+    orientationPipeline: "",
+    importOrder: 1,
+  };
+  batch.sources = [source, { ...source, id: "b", filename: "b.png", importOrder: 2 }];
+  batch.revisions = [revision];
+  batch.activeRevisionId = revision.id;
+  const kept = {
+    id: "kept-b",
+    sourceId: "b",
+    boundaryId: revision.boundaries[0].id,
+    profileRevisionId: revision.id,
+    pass: 1,
+    corners: [
+      { x: 0, y: 0 },
+      { x: 3, y: 0 },
+      { x: 3, y: 3 },
+      { x: 0, y: 3 },
+    ],
+    userAdjusted: false,
+    homography: null,
+    inverseHomography: null,
+    aspectProvenance: "known" as const,
+    referenceSize: null,
+    canvas: null,
+    coverage: null,
+    contour: null,
+    cornerRadiusPx: null,
+    score: { version: "scriptorium-evidence-1" as const, components: { edgeSupport: null, sampleSeparation: null, residual: null, coverage: null, consistency: null }, aggregate: null, note: "" },
+    gates: [],
+    resolved: true,
+    warnings: [],
+  };
+  batch.candidates = [kept];
+  const raster = { width: 4, height: 4, data: new Uint8ClampedArray(64) };
+  const next = remeasureBatch(batch, new Map([["a", raster]]));
+  assert.equal(next.candidates.find((candidate) => candidate.sourceId === "b")?.id, "kept-b");
+  const stale = createRevision(null, revision);
+  stale.boundaries[0].sensitivity = 90;
+  batch.revisions = [revision, stale];
+  batch.activeRevisionId = stale.id;
+  const dropped = remeasureBatch(batch, new Map([["a", raster]]));
+  const replacement = dropped.candidates.find((candidate) => candidate.sourceId === "b");
+  assert.equal(replacement?.resolved, false);
+  assert.match(replacement?.warnings[0] ?? "", /not decoded/);
 });
 
 test("the loupe stays wide while a corner travels and leans in once it is held", () => {

@@ -27,7 +27,8 @@ import {
   normalizeRevision,
   primaryBoundary,
   revisionForSource,
-  remeasureBatch,
+  remeasureSource,
+  applyRemeasure,
   suggestAspect,
   tryFreeze,
 } from "./plan.ts";
@@ -1398,13 +1399,42 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   },
 }));
 
+let remeasureSerial = 0;
+
 function remeasureNow(set: (partial: Partial<WorkState>) => void, get: () => WorkState) {
   const { batch, draft } = get();
   if (!draft) return;
+  const gen = workspaceGeneration;
+  const token = ++remeasureSerial;
   const committed = commit(batch, draft);
-  const next = remeasureBatch(committed.batch, rasters());
-  set({ batch: next, draft: committed.draft, error: null });
-  void persist(get());
+  set({ batch: committed.batch, draft: committed.draft, error: null });
+  void (async () => {
+    const measured = new Map<string, { candidates: import("./types.ts").Candidate[]; evidence: import("./types.ts").Evidence[] }>();
+    for (const source of committed.batch.sources) {
+      if (gen !== workspaceGeneration || token !== remeasureSerial) return;
+      try {
+        const raster = await ensureDecoded(source.id);
+        if (!raster) continue;
+        measured.set(source.id, remeasureSource(committed.batch, source, raster));
+      } catch {
+        // Leave this photograph unmeasured. A valid earlier record is kept.
+      } finally {
+        if (source.id !== activePhotoId) {
+          const item = originals.get(source.id);
+          if (item) item.raster = null;
+        }
+      }
+    }
+    if (gen !== workspaceGeneration || token !== remeasureSerial) return;
+    const next = applyRemeasure(committed.batch, measured);
+    const current = get();
+    set({
+      batch: next,
+      draft: current.draft?.id === committed.draft.id ? committed.draft : current.draft,
+      error: null,
+    });
+    void persist(get());
+  })();
 }
 
 function sampleMean(raster: Raster, x: number, y: number, radius: number) {

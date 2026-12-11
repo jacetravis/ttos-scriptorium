@@ -1217,53 +1217,126 @@ export function exceptionGroups(batch: BatchState): Array<{ gate: string; source
   return [...groups.entries()].map(([gate, group]) => ({ gate, ...group }));
 }
 
+/** One photograph. Does not replace the rest of the batch. */
+export function remeasureSource(batch: BatchState, source: SourceRecord, raster: Raster): { candidates: Candidate[]; evidence: Evidence[] } {
+  const revision = revisionForSource(batch, source.id);
+  if (!revision) return { candidates: [], evidence: [] };
+  const candidates: Candidate[] = [];
+  const evidence: Evidence[] = [];
+  const primaryId = primaryBoundary(revision).id;
+  for (const boundary of revision.boundaries) {
+    const anchor = anchorFor(batch.anchors, source.id, boundary.id, primaryId);
+    const previous = latestCandidate(batch, source.id, boundary.id) ?? (boundary.id === primaryId ? latestCandidate(batch, source.id) : null);
+    const corners = anchor?.quad ?? previous?.corners ?? (source.id === revision.sourceReferenceId ? boundary.corners : null);
+    if (!corners && !previous) continue;
+    const prior = batch.evidence.filter((item) => item.sourceId === source.id && item.boundaryId === boundary.id).at(-1);
+    const detection = {
+      corners,
+      lines: prior?.lines ?? null,
+      overlayPoints: prior?.overlayPoints ?? [],
+      contour: previous?.contour ?? null,
+      cornerRadiusPx: previous?.cornerRadiusPx ?? null,
+      support: null,
+      residualPx: null,
+      foregroundFraction: prior?.foregroundFraction ?? 0,
+      alternateQuads: prior?.alternateQuads ?? [],
+      ranked: [],
+      confident: prior?.confident ?? false,
+      explanation: prior?.warnings[0] ?? "",
+      warnings: [],
+    };
+    const built = buildCandidate({
+      source,
+      raster,
+      revision,
+      corners,
+      userAdjusted: !!anchor?.userAdjusted,
+      userConfirmed: !!anchor?.confirmed,
+      pass: previous?.pass ?? batch.passesCompleted,
+      detection,
+      boundary,
+    });
+    const countGate = previous?.gates.find((gate) => gate.id === "boundary-count");
+    const kept = countGate ? withCountGate(built.candidate, built.evidence, countGate.pass, countGate.detail) : built;
+    candidates.push(kept.candidate);
+    evidence.push(kept.evidence);
+  }
+  return { candidates, evidence };
+}
+
+function retainedObservations(batch: BatchState, sourceId: string): Candidate[] {
+  const revision = revisionForSource(batch, sourceId);
+  if (!revision) return [];
+  const usable = new Set(
+    batch.revisions.filter((item) => item.profileId === revision.profileId && (item.id === revision.id || revisionDependency(item) === revisionDependency(revision))).map((item) => item.id),
+  );
+  return batch.candidates.filter((candidate) => {
+    if (candidate.sourceId !== sourceId || !usable.has(candidate.profileRevisionId)) return false;
+    const boundaryId = candidate.boundaryId;
+    const anchor = anchorFor(batch.anchors, sourceId, boundaryId, primaryBoundary(revision).id);
+    if (anchor?.userAdjusted && candidate.corners && anchor.quad.some((point, index) => point.x !== candidate.corners?.[index]?.x || point.y !== candidate.corners?.[index]?.y)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function unresolvedObservation(batch: BatchState, source: SourceRecord): Candidate | null {
+  const revision = revisionForSource(batch, source.id);
+  if (!revision) return null;
+  const boundary = primaryBoundary(revision);
+  return {
+    id: `unresolved_${source.id}_${boundary.id}`,
+    sourceId: source.id,
+    boundaryId: boundary.id,
+    profileRevisionId: revision.id,
+    pass: batch.passesCompleted,
+    corners: null,
+    userAdjusted: false,
+    homography: null,
+    inverseHomography: null,
+    aspectProvenance: "unset",
+    referenceSize: null,
+    canvas: null,
+    coverage: null,
+    contour: null,
+    cornerRadiusPx: null,
+    score: { version: EVIDENCE_VERSION, components: { edgeSupport: null, sampleSeparation: null, residual: null, coverage: null, consistency: null }, aggregate: null, note: "Not remeasured." },
+    gates: [{ id: "remeasure", level: "review", pass: false, detail: `${source.filename} was not decoded, so it was not remeasured. Open it and measure again.` }],
+    resolved: false,
+    warnings: [`${source.filename} was not decoded, so its earlier measurement was not reused.`],
+  };
+}
+
 /** Recompute mapping, coverage, and scores from current corners without a new detection. */
 export function remeasureBatch(batch: BatchState, rasters: Map<string, Raster>): BatchState {
   if (!batch.revisions.length) return batch;
+  const measured = new Map<string, { candidates: Candidate[]; evidence: Evidence[] }>();
+  for (const source of batch.sources) {
+    const raster = rasters.get(source.id);
+    if (!raster) continue;
+    measured.set(source.id, remeasureSource(batch, source, raster));
+  }
+  return applyRemeasure(batch, measured);
+}
+
+export function applyRemeasure(batch: BatchState, measured: Map<string, { candidates: Candidate[]; evidence: Evidence[] }>): BatchState {
   const candidates: Candidate[] = [];
   const added: Evidence[] = [];
   for (const source of batch.sources) {
-    const raster = rasters.get(source.id);
-    const revision = revisionForSource(batch, source.id);
-    if (!raster || !revision) continue;
-    const primaryId = primaryBoundary(revision).id;
-    for (const boundary of revision.boundaries) {
-      const anchor = anchorFor(batch.anchors, source.id, boundary.id, primaryId);
-      const previous = latestCandidate(batch, source.id, boundary.id) ?? (boundary.id === primaryId ? latestCandidate(batch, source.id) : null);
-      const corners = anchor?.quad ?? previous?.corners ?? (source.id === revision.sourceReferenceId ? boundary.corners : null);
-      if (!corners && !previous) continue;
-      const prior = batch.evidence.filter((item) => item.sourceId === source.id && item.boundaryId === boundary.id).at(-1);
-      const detection = {
-        corners,
-        lines: prior?.lines ?? null,
-        overlayPoints: prior?.overlayPoints ?? [],
-        contour: previous?.contour ?? null,
-        cornerRadiusPx: previous?.cornerRadiusPx ?? null,
-        support: null,
-        residualPx: null,
-        foregroundFraction: prior?.foregroundFraction ?? 0,
-        alternateQuads: prior?.alternateQuads ?? [],
-        ranked: [],
-        confident: prior?.confident ?? false,
-        explanation: prior?.warnings[0] ?? "",
-        warnings: [],
-      };
-      const built = buildCandidate({
-        source,
-        raster,
-        revision,
-        corners,
-        userAdjusted: !!anchor?.userAdjusted,
-        userConfirmed: !!anchor?.confirmed,
-        pass: previous?.pass ?? batch.passesCompleted,
-        detection,
-        boundary,
-      });
-      const countGate = previous?.gates.find((gate) => gate.id === "boundary-count");
-      const kept = countGate ? withCountGate(built.candidate, built.evidence, countGate.pass, countGate.detail) : built;
-      candidates.push(kept.candidate);
-      added.push(kept.evidence);
+    const piece = measured.get(source.id);
+    if (piece) {
+      candidates.push(...piece.candidates);
+      added.push(...piece.evidence);
+      continue;
     }
+    const kept = retainedObservations(batch, source.id);
+    if (kept.length) {
+      candidates.push(...kept);
+      continue;
+    }
+    const unresolved = unresolvedObservation(batch, source);
+    if (unresolved) candidates.push(unresolved);
   }
   return {
     ...batch,
