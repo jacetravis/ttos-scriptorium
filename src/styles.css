@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #12110e;
+  --color-surface: #1c1a16;
+  --color-fg: #ebe4d6;
+  --color-muted: #9c9384;
+  --color-brass: #d4a574;
+  --color-line: #3a342c;
+  --font-display: "Fraunces", "Iowan Old Style", Palatino, Georgia, serif;
+  --font-sans: "Figtree", "Avenir Next", "Segoe UI", sans-serif;
+}
+
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    margin: 0;
+    background: var(--color-bg);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-brass);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .font-display {
+    font-family: var(--font-display);
+  }
+  .work-button,
+  .stage,
+  .source {
+    min-height: 2.75rem;
+    border: 1px solid var(--color-line);
+    background: var(--color-surface);
+    color: var(--color-fg);
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+  }
+  .work-button:disabled {
+    opacity: 0.45;
+  }
+  .stage {
+    white-space: nowrap;
+  }
+  .stage-on,
+  .source-on {
+    border-color: var(--color-brass);
+    color: var(--color-brass);
+  }
+  .field {
+    min-height: 2.75rem;
+    width: 100%;
+    border: 1px solid var(--color-line);
+    background: var(--color-bg);
+    color: var(--color-fg);
+    padding: 0.5rem 0.75rem;
+  }
+  input[type="range"] {
+    accent-color: var(--color-brass);
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

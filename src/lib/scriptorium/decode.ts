@@ -1,0 +1,112 @@
+import exifr from "exifr";
+import { applyOrientation } from "./io.ts";
+import type { Raster } from "./types.ts";
+
+const MAX_BYTES = 40 * 1024 * 1024;
+const MAX_PIXELS = 18_000_000;
+
+export async function decodeOriginal(bytes: ArrayBuffer): Promise<{
+  raster: Raster;
+  exifOrientation: number;
+  orientationMapping: string;
+}> {
+  if (bytes.byteLength > MAX_BYTES) throw new Error("That file is over 40 MB.");
+  let orientation = 1;
+  try {
+    const value = await exifr.orientation(bytes);
+    if (typeof value === "number" && value >= 1 && value <= 8) orientation = value;
+  } catch {
+    orientation = 1;
+  }
+  const blob = new Blob([bytes]);
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(blob, { imageOrientation: "none" });
+  } catch {
+    bitmap = await createImageBitmap(blob);
+  }
+  try {
+    if (bitmap.width * bitmap.height > MAX_PIXELS) throw new Error("That image is over 18 megapixels.");
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("Could not read pixels.");
+    ctx.drawImage(bitmap, 0, 0);
+    const image = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    const oriented = applyOrientation(
+      { width: image.width, height: image.height, data: image.data },
+      orientation,
+    );
+    return {
+      raster: oriented.raster,
+      exifOrientation: orientation,
+      orientationMapping: oriented.mapping,
+    };
+  } finally {
+    bitmap.close();
+  }
+}
+
+export async function thumbnailJpeg(raster: Raster, maxSide = 512): Promise<string> {
+  const scale = Math.min(1, maxSide / Math.max(raster.width, raster.height));
+  const width = Math.max(8, Math.round(raster.width * scale));
+  const height = Math.max(8, Math.round(raster.height * scale));
+  const source = document.createElement("canvas");
+  source.width = raster.width;
+  source.height = raster.height;
+  source.getContext("2d")?.putImageData(new ImageData(new Uint8ClampedArray(raster.data), raster.width, raster.height), 0, 0);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not prepare the vision thumbnail.");
+  ctx.drawImage(source, 0, 0, width, height);
+  const url = canvas.toDataURL("image/jpeg", 0.72);
+  return url.slice(url.indexOf(",") + 1);
+}
+
+export async function rasterToPng(raster: Raster): Promise<Uint8Array> {
+  const canvas = document.createElement("canvas");
+  canvas.width = raster.width;
+  canvas.height = raster.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not encode PNG.");
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(raster.data), raster.width, raster.height), 0, 0);
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("PNG encoding failed."))), "image/png");
+  });
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+export async function verifyPng(bytes: Uint8Array, raster: Raster): Promise<string | null> {
+  try {
+    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(bytes)], { type: "image/png" }));
+    if (bitmap.width !== raster.width || bitmap.height !== raster.height) {
+      bitmap.close();
+      return `PNG readback is ${bitmap.width}×${bitmap.height}, expected ${raster.width}×${raster.height}.`;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      bitmap.close();
+      return "Could not read the PNG back.";
+    }
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    const back = ctx.getImageData(0, 0, raster.width, raster.height).data;
+    const spots = [0, Math.floor(back.length / 2), back.length - 4];
+    for (const offset of spots) {
+      for (let c = 0; c < 4; c++) {
+        if (Math.abs(back[offset + c] - raster.data[offset + c]) > 1) {
+          return "PNG readback does not match the single resampled buffer.";
+        }
+      }
+    }
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : "PNG verification failed.";
+  }
+}

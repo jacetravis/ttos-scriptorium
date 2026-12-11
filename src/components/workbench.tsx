@@ -1,0 +1,432 @@
+import { useEffect, useState } from "react";
+import { PreviewPlate, Viewport } from "@/components/viewport.tsx";
+import { primaryBoundary, latestCandidate } from "@/lib/scriptorium/plan.ts";
+import { detectionStale, geometryStale, useScriptorium, type Stage } from "@/lib/scriptorium/store.ts";
+import type { EdgeId } from "@/lib/scriptorium/types.ts";
+
+const stages: Array<{ id: Stage; label: string }> = [
+  { id: "import", label: "Import" },
+  { id: "calibrate", label: "Calibrate" },
+  { id: "analyze", label: "Analyze" },
+  { id: "review", label: "Review" },
+  { id: "finalize", label: "Finalize" },
+  { id: "export", label: "Export" },
+];
+
+export function Workbench() {
+  const stage = useScriptorium((s) => s.stage);
+  const setStage = useScriptorium((s) => s.setStage);
+  const boot = useScriptorium((s) => s.boot);
+  const restored = useScriptorium((s) => s.restored);
+  const busy = useScriptorium((s) => s.busy);
+  const error = useScriptorium((s) => s.error);
+  const note = useScriptorium((s) => s.note);
+  const batch = useScriptorium((s) => s.batch);
+
+  useEffect(() => {
+    if (!restored) void boot();
+  }, [boot, restored]);
+
+  return (
+    <main className="flex h-dvh flex-col bg-bg text-fg">
+      <header className="border-b border-line px-4 py-3">
+        <div className="flex items-baseline justify-between gap-3">
+          <div>
+            <p className="font-display text-2xl leading-none">The Scriptorium</p>
+            <p className="mt-1 text-sm text-muted">Geometric extraction. Originals stay untouched until you execute.</p>
+          </div>
+          <p className="hidden text-sm text-muted sm:block">
+            {batch.instrumentation.finalResamples} final resamples · {batch.instrumentation.analysisPasses} passes
+          </p>
+        </div>
+        <nav className="mt-3 flex gap-2 overflow-x-auto" aria-label="Stages">
+          {stages.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={item.id === stage ? "stage stage-on" : "stage"}
+              onClick={() => setStage(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+      </header>
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        <Viewport />
+        <aside className="max-h-[46dvh] shrink-0 overflow-y-auto border-t border-line lg:max-h-none lg:w-96 lg:shrink lg:border-t-0 lg:border-l">
+          <div className="flex flex-col gap-4 p-4">
+            {busy ? <p className="text-sm text-brass">{busy}</p> : null}
+            {error ? <p className="text-sm text-brass">{error}</p> : null}
+            {note ? <p className="text-sm text-muted">{note}</p> : null}
+            {stage === "import" ? <ImportPanel /> : null}
+            {stage === "calibrate" ? <CalibratePanel /> : null}
+            {stage === "analyze" ? <AnalyzePanel /> : null}
+            {stage === "review" ? <ReviewPanel /> : null}
+            {stage === "finalize" ? <FinalizePanel /> : null}
+            {stage === "export" ? <ExportPanel /> : null}
+          </div>
+        </aside>
+      </div>
+    </main>
+  );
+}
+
+function ImportPanel() {
+  const importFiles = useScriptorium((s) => s.importFiles);
+  const batch = useScriptorium((s) => s.batch);
+  const activeId = useScriptorium((s) => s.activeId);
+  const selectSource = useScriptorium((s) => s.selectSource);
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="font-display text-xl">Originals</h2>
+      <label className="work-button text-center">
+        Import images
+        <input
+          className="sr-only"
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          multiple
+          onChange={(event) => {
+            const files = [...(event.target.files ?? [])];
+            event.target.value = "";
+            if (files.length) void importFiles(files);
+          }}
+        />
+      </label>
+      <label className="work-button text-center">
+        Camera
+        <input
+          className="sr-only"
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={(event) => {
+            const files = [...(event.target.files ?? [])];
+            event.target.value = "";
+            if (files.length) void importFiles(files);
+          }}
+        />
+      </label>
+      <ul className="flex flex-col gap-2">
+        {batch.sources.map((source) => (
+          <li key={source.id}>
+            <button
+              type="button"
+              className={source.id === activeId ? "source source-on" : "source"}
+              onClick={() => selectSource(source.id)}
+            >
+              <span className="block truncate">{source.filename}</span>
+              <span className="text-muted">
+                {source.width}×{source.height} · {source.sha256.slice(0, 8)} · {source.orientationMapping}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      {!batch.sources.length ? (
+        <p className="text-sm text-muted">PNG, JPEG, or WebP. Each file is hashed and kept as the only pixel source.</p>
+      ) : null}
+    </section>
+  );
+}
+
+function CalibratePanel() {
+  const draft = useScriptorium((s) => s.draft);
+  const batch = useScriptorium((s) => s.batch);
+  const activeId = useScriptorium((s) => s.activeId);
+  const opacity = useScriptorium((s) => s.opacity);
+  const tool = useScriptorium((s) => s.tool);
+  const patchBoundary = useScriptorium((s) => s.patchBoundary);
+  const setOpacity = useScriptorium((s) => s.setOpacity);
+  const setTool = useScriptorium((s) => s.setTool);
+  const setKnownRatio = useScriptorium((s) => s.setKnownRatio);
+  const acceptEstimate = useScriptorium((s) => s.acceptEstimate);
+  const setLongEdge = useScriptorium((s) => s.setLongEdge);
+  const rotateLabels = useScriptorium((s) => s.rotateLabels);
+  const placeQuad = useScriptorium((s) => s.placeQuad);
+  const confirmCorners = useScriptorium((s) => s.confirmCorners);
+  const snapToEdges = useScriptorium((s) => s.snapToEdges);
+  const askVision = useScriptorium((s) => s.askVision);
+  const removeSample = useScriptorium((s) => s.removeSample);
+  const visionConfigured = useScriptorium((s) => s.visionConfigured);
+  const [width, setWidth] = useState("2");
+  const [height, setHeight] = useState("3");
+  if (!draft) return <p className="text-sm text-muted">Import an image first.</p>;
+  const boundary = primaryBoundary(draft);
+  const candidate = activeId ? latestCandidate(batch, activeId) : null;
+  return (
+    <section className="flex flex-col gap-4">
+      <h2 className="font-display text-xl">{boundary.label}</h2>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="work-button" onClick={placeQuad}>Place quad</button>
+        <button type="button" className="work-button" onClick={snapToEdges}>Snap to edges</button>
+        <button type="button" className="work-button" onClick={confirmCorners}>Confirm</button>
+        <button type="button" className="work-button" onClick={rotateLabels}>Rotate label</button>
+      </div>
+      <button type="button" className="work-button" onClick={() => void askVision()}>
+        {visionConfigured === false ? "Vision unavailable" : "Ask Grok for a proposal"}
+      </button>
+      <p className="text-sm text-muted">
+        Drag the four anchors. The loupe reads the original. Grok may suggest a shape; only a fit to measured edges is kept.
+      </p>
+      <Slider label="Edge sensitivity" min={0} max={100} value={boundary.sensitivity} onChange={(value) => patchBoundary({ sensitivity: value })} />
+      <Slider label="Color tolerance" min={0} max={100} value={boundary.colorTolerance} onChange={(value) => patchBoundary({ colorTolerance: value })} />
+      <Slider label="Overlay opacity" min={0.15} max={1} step={0.05} value={opacity} onChange={setOpacity} />
+      <p className="text-sm text-muted">Opacity changes the drawing only. It is not an analysis input.</p>
+      <div className="flex gap-2">
+        <button type="button" className={tool === "inside" ? "work-button stage-on" : "work-button"} onClick={() => setTool("inside")}>Inside sample</button>
+        <button type="button" className={tool === "outside" ? "work-button stage-on" : "work-button"} onClick={() => setTool("outside")}>Outside sample</button>
+      </div>
+      <Swatches title="Inside" samples={boundary.insideSamples} onRemove={(id) => removeSample("inside", id)} />
+      <Swatches title="Outside" samples={boundary.outsideSamples} onRemove={(id) => removeSample("outside", id)} />
+      <fieldset className="flex flex-col gap-2">
+        <legend className="text-sm text-muted">Known aspect ratio</legend>
+        <div className="flex gap-2">
+          <input className="field" inputMode="decimal" aria-label="Ratio width" value={width} onChange={(event) => setWidth(event.target.value)} />
+          <input className="field" inputMode="decimal" aria-label="Ratio height" value={height} onChange={(event) => setHeight(event.target.value)} />
+          <button
+            type="button"
+            className="work-button"
+            onClick={() => setKnownRatio(Number(width), Number(height))}
+          >
+            Use ratio
+          </button>
+        </div>
+        <button type="button" className="work-button" onClick={acceptEstimate}>Accept estimate</button>
+        <p className="text-sm text-muted">{draft.aspect.note}</p>
+      </fieldset>
+      <Slider
+        label={draft.aspect.longEdgePx > 0 ? "Output long edge" : "Output long edge (0 matches the photo)"}
+        min={0}
+        max={2400}
+        step={10}
+        value={draft.aspect.longEdgePx}
+        onChange={setLongEdge}
+      />
+      <Slider label="Global offset" min={-80} max={80} value={boundary.offsetGlobal} onChange={(value) => patchBoundary({ offsetGlobal: value })} />
+      <div className="grid grid-cols-2 gap-2">
+        {(["top", "right", "bottom", "left"] as EdgeId[]).map((edge) => (
+          <Slider
+            key={edge}
+            label={`${edge} offset`}
+            min={-80}
+            max={80}
+            value={boundary.offsetPerEdge[edge]}
+            onChange={(value) => patchBoundary({ offsetPerEdge: { ...boundary.offsetPerEdge, [edge]: value } })}
+          />
+        ))}
+      </div>
+      <label className="flex flex-col gap-1 text-sm">
+        Offset unit
+        <select
+          className="field"
+          value={boundary.offsetUnit}
+          onChange={(event) => patchBoundary({ offsetUnit: event.target.value as "px" | "relative" })}
+        >
+          <option value="px">Pixels in the rectified plane</option>
+          <option value="relative">Fraction of that side</option>
+        </select>
+      </label>
+      <label className="flex flex-col gap-1 text-sm">
+        Contour
+        <select
+          className="field"
+          value={boundary.contourPolicy}
+          onChange={(event) => patchBoundary({ contourPolicy: event.target.value as typeof boundary.contourPolicy })}
+        >
+          <option value="rectangular">Rectangular crop</option>
+          <option value="preserve-contour">Keep measured contour transparent outside</option>
+          <option value="inset">Inset inside the rounded corner</option>
+        </select>
+      </label>
+      {candidate ? (
+        <p className="text-sm text-muted">
+          Coverage {candidate.coverage == null ? "not computed" : `${(candidate.coverage * 100).toFixed(1)}%`}. Evidence{" "}
+          {candidate.score.aggregate == null ? "none" : candidate.score.aggregate.toFixed(2)} (not a probability).
+        </p>
+      ) : null}
+      {candidate?.warnings[0] ? <p className="text-sm text-muted">{candidate.warnings[0]}</p> : null}
+    </section>
+  );
+}
+
+function AnalyzePanel() {
+  const batch = useScriptorium((s) => s.batch);
+  const draft = useScriptorium((s) => s.draft);
+  const setPasses = useScriptorium((s) => s.setPasses);
+  const runAnalysis = useScriptorium((s) => s.runAnalysis);
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="font-display text-xl">Analysis</h2>
+      <p className="text-sm text-muted">
+        Each pass remeasures the originals and writes only ledger numbers. A later pass replaces corners only when edge support improves.
+      </p>
+      <Slider label="Passes" min={1} max={10} value={batch.passesRequested} onChange={(value) => setPasses(value, batch.earlyStop)} />
+      <label className="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          checked={batch.earlyStop}
+          onChange={(event) => setPasses(batch.passesRequested, event.target.checked)}
+        />
+        Stop when support changes by under 0.01 and corners move under 0.5 px
+      </label>
+      {detectionStale(batch, draft) ? <p className="text-sm text-brass">Detection settings changed. Run analysis before freezing.</p> : null}
+      <button type="button" className="work-button stage-on" onClick={() => void runAnalysis()}>Run analysis</button>
+      {batch.stopReport ? <p className="text-sm text-muted">{batch.stopReport}</p> : null}
+    </section>
+  );
+}
+
+function ReviewPanel() {
+  const batch = useScriptorium((s) => s.batch);
+  const selectSource = useScriptorium((s) => s.selectSource);
+  const exclude = useScriptorium((s) => s.exclude);
+  const activeId = useScriptorium((s) => s.activeId);
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="font-display text-xl">Review</h2>
+      {batch.sources.map((source) => {
+        const candidate = latestCandidate(batch, source.id);
+        const excluded = batch.exclusions.includes(source.id);
+        return (
+          <article key={source.id} className={source.id === activeId ? "source source-on" : "source"}>
+            <button type="button" className="text-left" onClick={() => selectSource(source.id)}>
+              <span className="block">{source.filename}</span>
+              <span className="text-muted">{candidate?.resolved ? "Resolved" : "Unresolved"}{excluded ? " · excluded" : ""}</span>
+            </button>
+            <ul className="mt-2 flex flex-col gap-1">
+              {candidate?.gates.map((gate) => (
+                <li key={gate.id} className="text-sm">
+                  <span className={gate.pass ? "text-fg" : "text-brass"}>{gate.pass ? "Pass" : "Hold"}</span> {gate.id}: {gate.detail}
+                </li>
+              ))}
+            </ul>
+            <button type="button" className="work-button mt-2" onClick={() => exclude(source.id, !excluded)}>
+              {excluded ? "Include" : "Exclude"}
+            </button>
+          </article>
+        );
+      })}
+    </section>
+  );
+}
+
+function FinalizePanel() {
+  const batch = useScriptorium((s) => s.batch);
+  const draft = useScriptorium((s) => s.draft);
+  const freeze = useScriptorium((s) => s.freeze);
+  const [effort, setEffort] = useState(false);
+  const blocked = detectionStale(batch, draft) || geometryStale(batch, draft);
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="font-display text-xl">Finalize</h2>
+      <p className="text-sm text-muted">
+        Freezing records the plan. It does not resample. Best effort can waive review holds, never invalid or self-intersecting geometry.
+      </p>
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={effort} onChange={(event) => setEffort(event.target.checked)} />
+        Best-effort release
+      </label>
+      {blocked ? <p className="text-sm text-brass">Measurements are stale. Run analysis again.</p> : null}
+      <button type="button" className="work-button stage-on" disabled={blocked} onClick={() => freeze(effort ? "best-effort" : "strict")}>
+        Freeze plan
+      </button>
+    </section>
+  );
+}
+
+function ExportPanel() {
+  const batch = useScriptorium((s) => s.batch);
+  const execute = useScriptorium((s) => s.execute);
+  const showPreview = useScriptorium((s) => s.showPreview);
+  const clearPreview = useScriptorium((s) => s.clearPreview);
+  const plan = batch.frozen;
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="font-display text-xl">Export</h2>
+      {plan ? (
+        <p className="text-sm text-muted">
+          Plan {plan.id} · {plan.decision} · {plan.sources.length} master{plan.sources.length === 1 ? "" : "s"}.
+          {plan.waivedGates.length ? ` Waived: ${plan.waivedGates.join(", ")}.` : ""}
+        </p>
+      ) : (
+        <p className="text-sm text-muted">No frozen plan yet.</p>
+      )}
+      <button type="button" className="work-button" onClick={showPreview}>Ephemeral preview</button>
+      <button type="button" className="work-button" onClick={clearPreview}>Discard preview</button>
+      <PreviewPlate />
+      <button type="button" className="work-button stage-on" disabled={!plan} onClick={() => void execute()}>
+        Execute and download
+      </button>
+      {batch.exports.length ? (
+        <ul className="text-sm text-muted">
+          {batch.exports.map((item) => (
+            <li key={item.filename}>
+              {item.filename} · {item.width}×{item.height} · {item.status}
+              {item.uncertain ? " · not fully validated" : ""}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <p className="text-sm text-muted">
+        Host: in-browser edge fit (no OpenCV). Grok vision is optional and checked against the original. Output is one inverse sample per master, then a lossless PNG.
+      </p>
+    </section>
+  );
+}
+
+function Slider({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <label className="flex flex-col gap-1 text-sm">
+      <span className="flex justify-between text-muted">
+        {label}
+        <span className="text-fg">{Number.isInteger(step) ? value : value.toFixed(2)}</span>
+      </span>
+      <input type="range" min={min} max={max} step={step} value={value} onChange={(event) => onChange(Number(event.target.value))} />
+    </label>
+  );
+}
+
+function Swatches({
+  title,
+  samples,
+  onRemove,
+}: {
+  title: string;
+  samples: Array<{ id: string; r: number; g: number; b: number }>;
+  onRemove: (id: string) => void;
+}) {
+  return (
+    <div>
+      <p className="text-sm text-muted">{title}</p>
+      <div className="mt-1 flex flex-wrap gap-2">
+        {samples.map((sample) => (
+          <button
+            key={sample.id}
+            type="button"
+            className="h-11 w-11 border border-line"
+            style={{ background: `rgb(${sample.r} ${sample.g} ${sample.b})` }}
+            aria-label={`Remove ${title.toLowerCase()} sample`}
+            onClick={() => onRemove(sample.id)}
+          />
+        ))}
+        {!samples.length ? <span className="text-sm text-muted">None</span> : null}
+      </div>
+    </div>
+  );
+}

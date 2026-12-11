@@ -1,0 +1,232 @@
+/** Geometric Ledger records. Image pixels never live in these objects. */
+
+export type Point = { x: number; y: number };
+export type Quad = [Point, Point, Point, Point];
+
+/** ax + by + c = 0, with a² + b² = 1. */
+export type LineEq = { a: number; b: number; c: number };
+
+export type Raster = {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+};
+
+export type EdgeId = "top" | "right" | "bottom" | "left";
+export const EDGE_IDS: EdgeId[] = ["top", "right", "bottom", "left"];
+
+export type Provenance = "direct" | "inferred" | "manual" | "uncertain";
+
+export type Sample = {
+  id: string;
+  x: number;
+  y: number;
+  r: number;
+  g: number;
+  b: number;
+  patch: number;
+};
+
+export type ContourPolicy = "rectangular" | "preserve-contour" | "inset";
+
+export type BoundaryDef = {
+  id: string;
+  label: string;
+  planeGroup: string;
+  policy: "required" | "optional" | "conditional";
+  roles: Array<"reference" | "supporting" | "output-critical" | "canvas" | "crop" | "mask">;
+  sensitivity: number;
+  colorTolerance: number;
+  insideSamples: Sample[];
+  outsideSamples: Sample[];
+  offsetGlobal: number;
+  offsetPerEdge: Record<EdgeId, number>;
+  offsetUnit: "px" | "relative";
+  contourPolicy: ContourPolicy;
+  enabled: boolean;
+};
+
+export type AspectMode = "unset" | "known" | "estimated";
+
+export type AspectSetting = {
+  mode: AspectMode;
+  /** Width ÷ height. Null until the user sets or accepts an estimate. */
+  widthOverHeight: number | null;
+  /** 0 means “match the longer photographed edge” once a quad exists. */
+  longEdgePx: number;
+  note: string;
+};
+
+export type CalibrationRevision = {
+  id: string;
+  version: number;
+  parentId: string | null;
+  sourceReferenceId: string | null;
+  boundaries: BoundaryDef[];
+  aspect: AspectSetting;
+  /** Extra quarter-turns applied after the uppermost-edge rule. */
+  orientationTurns: 0 | 1 | 2 | 3;
+  createdAt: string;
+};
+
+export type GateResult = {
+  id: string;
+  level: "mandatory" | "review";
+  pass: boolean;
+  detail: string;
+};
+
+export type EvidenceScore = {
+  version: "scriptorium-evidence-1";
+  components: {
+    edgeSupport: number | null;
+    sampleSeparation: number | null;
+    residual: number | null;
+    coverage: number | null;
+    consistency: number | null;
+  };
+  /** Mean of the components that were actually measured. Not a probability. */
+  aggregate: number | null;
+  note: string;
+};
+
+export type Evidence = {
+  id: string;
+  sourceId: string;
+  boundaryId: string;
+  pass: number;
+  profileRevisionId: string;
+  corners: Quad | null;
+  lines: LineEq[] | null;
+  edgeProvenance: Record<EdgeId, Provenance>;
+  support: Record<EdgeId, number>;
+  residualPx: Record<EdgeId, number>;
+  sampleSeparation: number | null;
+  overlayPoints: Point[];
+  contour: Point[] | null;
+  cornerRadiusPx: number | null;
+  foregroundFraction: number;
+  warnings: string[];
+  score: EvidenceScore;
+};
+
+export type CanvasSpec = {
+  width: number;
+  height: number;
+  /** Rectified x of canvas pixel 0. */
+  x0: number;
+  /** Rectified y of canvas pixel 0. */
+  y0: number;
+};
+
+export type Candidate = {
+  id: string;
+  sourceId: string;
+  boundaryId: string;
+  profileRevisionId: string;
+  pass: number;
+  corners: Quad | null;
+  userAdjusted: boolean;
+  homography: number[] | null;
+  inverseHomography: number[] | null;
+  aspectProvenance: AspectMode;
+  referenceSize: { width: number; height: number } | null;
+  canvas: CanvasSpec | null;
+  coverage: number | null;
+  contour: Point[] | null;
+  cornerRadiusPx: number | null;
+  score: EvidenceScore;
+  gates: GateResult[];
+  resolved: boolean;
+  warnings: string[];
+};
+
+export type SourceRecord = {
+  id: string;
+  filename: string;
+  sha256: string;
+  byteLength: number;
+  width: number;
+  height: number;
+  exifOrientation: number;
+  orientationMapping: string;
+  importOrder: number;
+};
+
+export type Anchor = {
+  quad: Quad;
+  confirmed: boolean;
+  /** True when the user placed or moved it. Detection must not replace it. */
+  userAdjusted: boolean;
+};
+
+export type FrozenSource = {
+  sourceId: string;
+  sha256: string;
+  candidateId: string;
+  corners: Quad;
+  homography: number[];
+  inverseHomography: number[];
+  canvas: CanvasSpec;
+  contourPolicy: ContourPolicy;
+  contour: Point[] | null;
+  warnings: string[];
+  uncertain: boolean;
+};
+
+export type FrozenPlan = {
+  id: string;
+  decision: "strict" | "best-effort";
+  createdAt: string;
+  profileRevisionId: string;
+  detectionFingerprint: string;
+  sources: FrozenSource[];
+  waivedGates: string[];
+};
+
+export type ExportResult = {
+  planId: string;
+  sourceId: string;
+  role: string;
+  filename: string;
+  width: number;
+  height: number;
+  sha256: string;
+  status: "verified" | "failed";
+  uncertain: boolean;
+  warnings: string[];
+};
+
+export type BatchState = {
+  sources: SourceRecord[];
+  revisions: CalibrationRevision[];
+  activeRevisionId: string | null;
+  referenceSourceId: string | null;
+  anchors: Record<string, Anchor>;
+  evidence: Evidence[];
+  candidates: Candidate[];
+  passesRequested: number;
+  passesCompleted: number;
+  earlyStop: boolean;
+  stopReport: string | null;
+  phase: "import" | "calibrate" | "review" | "frozen" | "exported";
+  detectionFingerprint: string | null;
+  geometryFingerprint: string | null;
+  frozen: FrozenPlan | null;
+  exports: ExportResult[];
+  exclusions: string[];
+  instrumentation: {
+    analysisPasses: number;
+    remeasures: number;
+    finalResamples: number;
+    previewResamples: number;
+    outputFilesWritten: number;
+    aiCalls: number;
+  };
+};
+
+export const EVIDENCE_VERSION = "scriptorium-evidence-1" as const;
+export const EVIDENCE_THRESHOLD = 0.45;
+export const COVERAGE_PASS = 0.995;
+export const PROMPT_VERSION = "scriptorium-boundary-v1";
+export const VISION_MODEL = "grok-4.5";
