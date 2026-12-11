@@ -26,8 +26,7 @@ Corrections after the installers:
 
 ## Not verified, and not a v1.0 release
 
-- GitHub Actions on `377b005` failed in `npm test` because those checks read gitignored `.grok` files. That was corrected in `748a804`. [Run 48720493958](https://github.com/jacetravis/ttos-scriptorium/actions/runs/48720493958) then passed `npm test` and failed `npm run check:auth` with exit 2: no dev server is listening, so the probe is indeterminate, not a sign-in mismatch. The comparison is covered by `scripts/check-auth-invariant.test.mjs` inside `npm test`. The live probe stays a local check.
-- `node scripts/rc3-security.mjs` fails locally. Runtime audit: 1 critical, 2 low, 0 high. The critical advisory is `better-auth`, pinned to `~1.6.30`. The reported fix is 1.7.30, outside that range. It was not force-upgraded. This blocks public release.
+- [GitHub Actions run 48720701622](https://github.com/jacetravis/ttos-scriptorium/actions/runs/48720701622) on `646afcd` passed typecheck, `npm test`, the RC01/RC02 suites, the RC03 Python tests, and `npm run build`. It failed `node scripts/rc3-security.mjs`. That matches the local audit: one critical `better-auth` advisory, pinned to `~1.6.30`, with the reported fix at 1.7.30 outside the range. It was not force-upgraded. This blocks public release.
 - No browser smoke, no production preview click-through, no physical phone, no downloaded archive from the app, no independent verifier run on an app-produced ZIP.
 - No 50, 78, or 100 photograph application run. The codec numbers above are not that.
 - Not deployed. `https://ttos-scriptorium.grok.me/` was not updated by this session.
