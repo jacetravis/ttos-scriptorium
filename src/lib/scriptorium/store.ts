@@ -389,8 +389,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           orientationPipeline: ORIENTATION_PIPELINE,
         });
       }
-      set({
-        batch: normalizeBatch({
+      const nextBatch = normalizeBatch({
           ...saved.batch,
           sources: present,
           anchors,
@@ -399,9 +398,17 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           frozen: dropped ? null : saved.batch.frozen,
           exports: dropped ? [] : saved.batch.exports,
           detectionFingerprint: dropped ? null : saved.batch.detectionFingerprint,
-        }),
-        draft: saved.draft ? normalizeRevision(saved.draft) : null,
-        activeId: present.some((source) => source.id === saved.activeId) ? saved.activeId : (present[0]?.id ?? null),
+        });
+      const nextDraft = saved.draft ? normalizeRevision(saved.draft) : null;
+      const nextActive = present.some((source) => source.id === saved.activeId) ? saved.activeId : (present[0]?.id ?? null);
+      const nextBoundary = nextDraft ? primaryBoundary(nextDraft).id : null;
+      const restoredCandidate = nextActive && nextBoundary ? latestCandidate(nextBatch, nextActive, nextBoundary) : null;
+      set({
+        batch: nextBatch,
+        draft: nextDraft,
+        activeId: nextActive,
+        activeBoundaryId: nextBoundary,
+        liveQuad: restoredCandidate?.corners ?? null,
         stage: present.length ? saved.stage : "import",
         restored: true,
         note: dropped
@@ -435,11 +442,11 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const draft=switching?{...structuredClone(assigned),layers:batch.composition??assigned.layers}:state.draft;
     const activeBoundaryId=switching?primaryBoundary(assigned).id:state.activeBoundaryId;
     if(switching){batch={...batch,activeRevisionId:assigned.id};set({draft,batch,activeBoundaryId});void persist(get());}
-    const boundaryId = activeBoundaryId ?? draft?.boundaries[0]?.id;
+    const boundaryId = activeBoundaryId ?? (draft ? primaryBoundary(draft).id : undefined);
     const primaryId = draft ? primaryBoundary(draft).id : boundaryId;
     const anchor = draft && boundaryId && primaryId ? anchorFor(batch.anchors, id, boundaryId, primaryId) : undefined;
     const candidate = boundaryId ? latestCandidate(batch, id, boundaryId) : latestCandidate(batch, id);
-    set({ activeId: id, liveQuad: anchor?.quad ?? candidate?.corners ?? null });
+    set({ activeId: id, activeBoundaryId: boundaryId ?? null, liveQuad: anchor?.quad ?? candidate?.corners ?? null });
     // Active-image subscription below owns lazy decode and viewport notification.
   },
   importFiles: async (files) => {
@@ -609,19 +616,23 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     remeasureNow(set, get);
   },
   acceptEstimate: () => {
-    const { draft, activeId, batch } = get();
+    const { draft, activeId } = get();
     if (!draft || !activeId) return;
-    const original = originals.get(activeId);
-    const boundary = boundaryById(draft, get().activeBoundaryId);
-    const corners = anchorFor(batch.anchors, activeId, boundary.id, primaryBoundary(draft).id)?.quad ?? latestCandidate(batch, activeId)?.corners ?? null;
-    if (!draft || !original?.raster || !corners) {
-      set({ error: "Estimate needs a quadrilateral on the current image." });
-      return;
-    }
-    const aspect = suggestAspect(original.raster, corners);
-    aspect.longEdgePx = draft.aspect.longEdgePx;
-    set({ draft: { ...draft, aspect }, error: null, note: "Using the proportion estimated from this photo. Remeasuring every photo on this calibration." });
-    remeasureNow(set, get);
+    void (async () => {
+      const raster = originals.get(activeId)?.raster ?? (await ensureDecoded(activeId));
+      const state = get();
+      if (!state.draft || state.activeId !== activeId) return;
+      const boundary = boundaryById(state.draft, state.activeBoundaryId);
+      const corners = anchorFor(state.batch.anchors, activeId, boundary.id, primaryBoundary(state.draft).id)?.quad ?? latestCandidate(state.batch, activeId, boundary.id)?.corners ?? null;
+      if (!raster || !corners) {
+        set({ error: "Estimate needs a quadrilateral on the current image." });
+        return;
+      }
+      const aspect = suggestAspect(raster, corners);
+      aspect.longEdgePx = state.draft.aspect.longEdgePx;
+      set({ draft: { ...state.draft, aspect }, error: null, note: "Using the proportion estimated from this photo. Remeasuring every photo on this calibration." });
+      remeasureNow(set, get);
+    })();
   },
   setLongEdge: (px) => {
     const draft = get().draft;
@@ -824,10 +835,12 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     );
     if (!analyzed) return;
     if (gen !== workspaceGeneration) return;
-    const corners = state.activeId ? latestCandidate(analyzed.batch, state.activeId)?.corners ?? null : null;
+    const boundaryId = state.activeBoundaryId ?? (analyzed.revision ? primaryBoundary(analyzed.revision).id : committed.draft.boundaries[0]?.id ?? null);
+    const corners = state.activeId && boundaryId ? latestCandidate(analyzed.batch, state.activeId, boundaryId)?.corners ?? null : null;
     set({
       batch: analyzed.batch,
       draft: analyzed.revision ?? committed.draft,
+      activeBoundaryId: boundaryId,
       liveQuad: corners,
       stage: "review",
       busy: null,

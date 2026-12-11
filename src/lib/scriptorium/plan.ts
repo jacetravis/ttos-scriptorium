@@ -1231,8 +1231,8 @@ export function regressionNotes(
   return notes;
 }
 
-export function exceptionGroups(batch: BatchState): Array<{ gate: string; sourceIds: string[]; filenames: string[] }> {
-  const groups = new Map<string, { sourceIds: string[]; filenames: string[] }>();
+export function exceptionGroups(batch: BatchState): Array<{ gate: string; sourceIds: string[]; filenames: string[]; details: string[] }> {
+  const groups = new Map<string, { sourceIds: string[]; filenames: string[]; details: string[] }>();
   for (const source of batch.sources) {
     if (batch.exclusions.includes(source.id)) continue;
     const rev=revisionForSource(batch,source.id);
@@ -1246,7 +1246,14 @@ export function exceptionGroups(batch: BatchState): Array<{ gate: string; source
       failing.every((item) => item.id === "aspect-set" || item.id === "mapping-valid" || item.id === "coverage");
     if (rev ? !issues.length : !!candidate?.resolved) continue;
     const gate = shapeOnly ? "card-shape" : candidate?.gates.find((item) => !item.pass)?.id ?? issues[0]?.kind ?? "unresolved";
-    const group = groups.get(gate) ?? { sourceIds: [], filenames: [] };
+    const group = groups.get(gate) ?? { sourceIds: [], filenames: [], details: [] };
+    const statements = [...failing.map((item) => item.detail), ...issues.map((item) => item.detail)]
+      .map((text) => text.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    for (const text of statements) {
+      if (group.details.length >= 3 || group.details.includes(text)) continue;
+      group.details.push(text);
+    }
     group.sourceIds.push(source.id);
     group.filenames.push(source.filename);
     groups.set(gate, group);
@@ -1386,6 +1393,38 @@ export function applyRemeasure(batch: BatchState, measured: Map<string, { candid
     instrumentation: { ...batch.instrumentation, remeasures: batch.instrumentation.remeasures + 1 },
   } satisfies BatchState;
   refreshRelationGates(next); return next;
+}
+
+export function evidenceForCandidate(batch: BatchState, candidate: Candidate): Evidence | null {
+  const matches = batch.evidence.filter(
+    (item) => item.sourceId === candidate.sourceId && item.boundaryId === candidate.boundaryId && item.profileRevisionId === candidate.profileRevisionId,
+  );
+  return matches.filter((item) => item.pass === candidate.pass).at(-1) ?? matches.at(-1) ?? null;
+}
+
+/** Presentation only. A corner set without an edge measurement stays a guide. */
+export function observationKind(candidate: Candidate | null, evidence: Evidence | null, manual: boolean): "none" | "guide" | "uncertain" | "manual" | "measured" {
+  const corners = candidate?.corners ?? evidence?.corners ?? null;
+  if (!corners && !manual) return "none";
+  const support = candidate?.score.components.edgeSupport ?? evidence?.score.components.edgeSupport ?? null;
+  if (support == null) return corners || manual ? "guide" : "none";
+  if (manual || candidate?.userAdjusted) return "manual";
+  const failed = candidate?.gates.some((gate) => (gate.id === "geometry-valid" || gate.id === "edge-support") && !gate.pass);
+  if (failed || (evidence != null && !evidence.confident && support < 0.45)) return "uncertain";
+  return "measured";
+}
+
+export type PhotoStatus = "excluded" | "stale" | "unanalyzed" | "ready" | "attention";
+
+export function photoStatus(batch: BatchState, sourceId: string, stale: boolean): PhotoStatus {
+  if (batch.exclusions.includes(sourceId)) return "excluded";
+  if (stale) return "stale";
+  const revision = revisionForSource(batch, sourceId);
+  const candidate = revision ? latestCandidate(batch, sourceId, primaryBoundary(revision).id) : latestCandidate(batch, sourceId);
+  if (!candidate?.corners) return "unanalyzed";
+  if (!revision) return candidate.resolved ? "ready" : "attention";
+  const issues = inspectRelease(revision, (id) => latestCandidate(batch, sourceId, id), outputLayers(batch, revision), cropBoundary(revision).id, sourceId, batch.evidence, "strict").issues;
+  return issues.length ? "attention" : "ready";
 }
 
 export function latestCandidate(batch: BatchState, sourceId: string, boundaryId?: string): Candidate | null {

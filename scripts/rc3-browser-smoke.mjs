@@ -49,6 +49,9 @@ try{
   // Do not manually fabricate coordinates or lower thresholds. Strict output must be demonstrably correct.
   await button('Continue to analysis').click();await page.getByRole('button',{name:multi?/Balanced/:/Quick/}).click();await button('Analyze collection').click();
   await page.getByRole('heading',{name:'Review the results',exact:true}).waitFor({timeout:180000});await idle();record('Requested numerical analysis passes completed');
+  const observation=await page.locator('.ss-viewport-status').innerText();
+  if(/Positioning guide/.test(observation))throw new Error(`A measured analysis was labeled as an unmeasured guide: ${observation}`);
+  record('Viewport status uses the same observation as collection readiness');
   await stage('Export');if(multi){await button('Add frame and interior masks').click();await idle();if(await button('Update analysis').isVisible()){await button('Update analysis').click();await page.getByRole('heading',{name:'Review the results',exact:true}).waitFor({timeout:180000});await idle();await stage('Export');}}
   await button('Approve extraction').click();
   // Saving moves to the download section. Refusal must fail this scenario, not auto-select best effort.

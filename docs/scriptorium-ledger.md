@@ -72,3 +72,26 @@ Checked on this workspace, not on a physical phone and not on the nine original 
 - Rendered layout was inspected at 320×568, 360×640, 390×844, 412×915, 768×1024, 1440×900, and 844×390. No horizontal overflow on the empty collection. After import at 390×844 the photograph well was 349 CSS pixels tall.
 
 Not verified: physical Android, the original camera batch, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` changes only when the platform deploys the commit.
+
+## Measurement consistency, UX02
+
+Reviewed checkpoint: `db554e4ef4507c7e31407088a0762aab7e7c32ce`.
+
+The phone session that reported 7 of 9 ready, with quadrilaterals near the physical edges, was also labeling every photograph “Positioning guide · not measured.” That was a presentation mismatch, not a second measurement. Collection readiness already used the latest candidate. The viewport required a selected boundary id that a restored session did not keep, and it required an evidence row from the same pass. A measured candidate with edge support was therefore drawn and then described as a guide. Missing support is still a guide. A failed edge or weak unconfident measurement is “Measured · needs attention,” not a verified boundary. A hand adjustment of a measured outline is drawn in parchment with a dash-dot stroke. Evidence numbers stay behind the Evidence control, and a missing per-edge value is “not measured,” never 0.00.
+
+Review on a phone now gives the photograph the remaining height when findings are collapsed. Findings open by themselves while any photograph is unresolved or the analysis is stale, and they can be closed without leaving Review. Full-screen inspection keeps Pan and Fit inside the safe area. The filmstrip marks ready, attention, unanalyzed, excluded, and stale separately from the brass selection. All, Ready, and Needs attention filter previous and next, and the selected photograph scrolls into view.
+
+An unresolved group now quotes the failing condition. If the hold is only unset proportions, the offered recovery estimates those proportions from the current quadrilateral and remeasures. Otherwise it runs collection analysis again, including the existing unlocked recovery trials. Neither action lowers a threshold or moves a locked corner. Inspecting one photograph remains available and is not required for the others.
+
+The nine original photographs were not in this workspace. No archive was produced from them, and their extracted images were not inspected. A synthetic single-source strict archive was produced through the studio UI and accepted by the independent verifier. That does not remeasure the phone collection.
+
+Checked on this workspace:
+
+- `npx tsc --noEmit` passed.
+- Scriptorium and studio-flow tests passed, including the new observation regression: a measured candidate resolved from the profile boundary is not a guide; null edge support stays a guide; a failed edge with support 0 is uncertain; a pass mismatch still finds the evidence; ready, attention, excluded, and stale stay distinct.
+- Python RC03 tests: 21 passed.
+- Runtime audit: no actionable advisories.
+- `npm run build` succeeded.
+- Desktop browser smoke, synthetic fixture, passed, including the new viewport wording check, strict freeze, downloaded ZIP, independent verification, reload, and workspace reset. Not a physical phone.
+
+Not verified: physical Android after this correction, the original nine-photograph archive, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.

@@ -54,12 +54,16 @@ import {
   detectionFingerprint,
   emptyBatch,
   exceptionGroups,
+  evidenceForCandidate,
   geometryFingerprint,
   knownAspect,
   latestCandidate,
   lineageParent,
   materializeBoundaries,
   normalizeBatch,
+  observationKind,
+  photoStatus,
+  primaryBoundary,
   regressionNotes,
   remeasureBatch,
   revisionForSource,
@@ -1892,6 +1896,109 @@ test("a partial remeasure keeps a valid observation for a photograph that was no
   const replacement = dropped.candidates.find((candidate) => candidate.sourceId === "b");
   assert.equal(replacement?.resolved, false);
   assert.match(replacement?.warnings[0] ?? "", /not decoded/);
+});
+
+test("a measured candidate is not labeled as an unmeasured guide", () => {
+  const batch = emptyBatch();
+  const revision = createRevision("ready", null);
+  revision.aspect = { mode: "known", widthOverHeight: 0.7, longEdgePx: 0, note: "known" };
+  const boundaryId = primaryBoundary(revision).id;
+  const source = {
+    id: "ready",
+    filename: "ready.png",
+    sha256: "c".repeat(64),
+    byteLength: 4,
+    width: 20,
+    height: 30,
+    exifOrientation: 1,
+    orientationMapping: "exif-1",
+    viewTurns: 0 as const,
+    orientationPipeline: "scriptorium-orient-2",
+    importOrder: 1,
+  };
+  const quad = [
+    { x: 2, y: 2 },
+    { x: 16, y: 2 },
+    { x: 16, y: 26 },
+    { x: 2, y: 26 },
+  ];
+  const score = {
+    version: "scriptorium-evidence-1" as const,
+    components: { edgeSupport: 0.91, sampleSeparation: 0.4, residual: 0.8, coverage: 1, consistency: 1 },
+    aggregate: 0.8,
+    note: "",
+  };
+  const passGate = (id: string, level: "mandatory" | "review" = "mandatory") => ({ id, level, pass: true, detail: `${id} holds` });
+  const measured = {
+    id: "measured",
+    sourceId: source.id,
+    boundaryId,
+    profileRevisionId: revision.id,
+    pass: 3,
+    corners: quad,
+    userAdjusted: false,
+    homography: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    inverseHomography: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    aspectProvenance: "known" as const,
+    referenceSize: { width: 70, height: 100 },
+    canvas: { width: 70, height: 100, x0: 0, y0: 0 },
+    coverage: 1,
+    contour: null,
+    cornerRadiusPx: null,
+    score,
+    gates: [passGate("geometry-valid"), passGate("mapping-valid"), passGate("aspect-set"), passGate("coverage", "review"), passGate("evidence", "review"), passGate("edge-support", "review")],
+    resolved: true,
+    warnings: [],
+  };
+  const evidence = {
+    id: "ev",
+    sourceId: source.id,
+    boundaryId,
+    pass: 1,
+    profileRevisionId: revision.id,
+    corners: quad,
+    support: { top: 0.9, right: 0.92, bottom: 0.91, left: 0.9 },
+    score,
+    confident: true,
+  };
+  batch.sources = [
+    source,
+    { ...source, id: "aside", filename: "aside.png", importOrder: 2 },
+    { ...source, id: "open", filename: "open.png", importOrder: 3 },
+  ];
+  batch.revisions = [revision];
+  batch.activeRevisionId = revision.id;
+  batch.exclusions = ["aside"];
+  batch.candidates = [
+    measured,
+    { ...measured, id: "open-c", sourceId: "open", corners: quad, score: { ...score, components: { ...score.components, edgeSupport: null } }, gates: [{ id: "geometry-valid", level: "mandatory", pass: false, detail: "No quadrilateral was measured on this photograph." }] },
+  ];
+  batch.evidence = [evidence as never];
+  const activeBoundaryId = null;
+  const resolvedBoundary = activeBoundaryId ?? primaryBoundary(revision).id;
+  const candidate = latestCandidate(batch, source.id, resolvedBoundary);
+  assert.ok(candidate);
+  const shown = evidenceForCandidate(batch, candidate!);
+  assert.equal(shown?.pass, 1);
+  assert.equal(observationKind(candidate, shown, false), "measured");
+  assert.equal(observationKind({ ...candidate!, score: { ...score, components: { ...score.components, edgeSupport: null } } }, null, false), "guide");
+  assert.equal(
+    observationKind(
+      { ...candidate!, score: { ...score, components: { ...score.components, edgeSupport: 0 } }, gates: [{ id: "edge-support", level: "review", pass: false, detail: "bottom support 0.00" }] },
+      null,
+      false,
+    ),
+    "uncertain",
+  );
+  assert.equal(observationKind(candidate, shown, true), "manual");
+  assert.equal(photoStatus(batch, source.id, false), "ready");
+  assert.equal(photoStatus(batch, "aside", false), "excluded");
+  assert.equal(photoStatus(batch, source.id, true), "stale");
+  assert.equal(photoStatus(batch, "open", false), "attention");
+  const groups = exceptionGroups(batch);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].sourceIds.length, 1);
+  assert.ok(groups[0].details.some((detail) => detail.includes("quadrilateral")));
 });
 
 test("the loupe stays wide while a corner travels and leans in once it is held", () => {

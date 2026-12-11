@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { applyH, canonicalToView, fitView, screenToSource, sourceToScreen, viewDimensions, viewToCanonical, type View } from "@/lib/scriptorium/geometry.ts";
 import { getOriginal, getPreviewRaster, useScriptorium } from "@/lib/scriptorium/store.ts";
-import { anchorFor, latestCandidate, primaryBoundary } from "@/lib/scriptorium/plan.ts";
+import { anchorFor, evidenceForCandidate, latestCandidate, observationKind, primaryBoundary } from "@/lib/scriptorium/plan.ts";
 import { registerBitmapClear } from "@/lib/scriptorium/caches.ts";
 import type { BoundaryDef, EdgeId, Point, Quad } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
@@ -63,6 +63,7 @@ export function Viewport() {
   const tool = useScriptorium((s) => s.tool);
   const liveQuad = useScriptorium((s) => s.liveQuad);
   const batch = useScriptorium((s) => s.batch);
+  const draft = useScriptorium((s) => s.draft);
   const boundaries = useScriptorium((s) => s.draft?.boundaries ?? NO_BOUNDARIES);
   const activeBoundaryId = useScriptorium((s) => s.activeBoundaryId);
   const expectation = useScriptorium((s) => s.draft?.expectation ?? null);
@@ -188,24 +189,30 @@ export function Viewport() {
     for (const boundary of boundaries) {
       const draft = useScriptorium.getState().draft;
       const primaryId = draft ? primaryBoundary(draft).id : boundary.id;
+      const observedCandidate = activeId ? latestCandidate(batch, activeId, boundary.id) : null;
       const observed =
         (activeId && draft ? anchorFor(batch.anchors, activeId, boundary.id, primaryId)?.quad : undefined) ??
-        (activeId ? latestCandidate(batch, activeId, boundary.id)?.corners : null);
+        observedCandidate?.corners ??
+        null;
       if (!observed || !boundary.enabled || boundary.visible === false) continue;
+      const anchorAdjusted = !!(activeId && draft && anchorFor(batch.anchors, activeId, boundary.id, primaryId)?.userAdjusted);
+      const observedKind = observationKind(observedCandidate, observedCandidate ? evidenceForCandidate(batch, observedCandidate) : null, anchorAdjusted || !!observedCandidate?.userAdjusted);
       const same = quad && observed.every((point, index) => Math.abs(point.x - quad[index].x) < 0.5 && Math.abs(point.y - quad[index].y) < 0.5);
       if (same) continue;
-      ctx.setLineDash(boundary.cornerStatus === "extra" || boundary.cornerStatus === "uncertain" || boundary.cornerStatus === "inferred" ? [4, 4] : []);
-      strokeQuadScreen(ctx, observed, toScreen, boundary.overlayColor || brass, 1.75);
+      ctx.setLineDash(observedKind === "guide" ? [2, 6] : observedKind === "uncertain" ? [6, 4] : observedKind === "manual" ? [12, 4, 2, 4] : []);
+      strokeQuadScreen(ctx, observed, toScreen, observedKind === "guide" ? muted : observedKind === "manual" ? paper : observedKind === "uncertain" ? "#e3aa81" : boundary.overlayColor || brass, 1.75);
       ctx.setLineDash([]);
     }
     ctx.globalAlpha = opacity;
     if (quad) {
       const weak = new Set<EdgeId>(
-        evidence?.score.components.edgeSupport != null
-          ? EDGE_IDS.filter((edge) => (evidence.support[edge] ?? 1) < (useScriptorium.getState().draft?.acceptance?.minEdgeSupport ?? 0.34))
-          : EDGE_IDS,
+        measured && shownEvidence
+          ? EDGE_IDS.filter((edge) => (shownEvidence.support[edge] ?? 1) < (useScriptorium.getState().draft?.acceptance?.minEdgeSupport ?? 0.34))
+          : [],
       );
       const screen = quad.map((point) => toScreen(point));
+      const stroke = kind === "manual" ? paper : kind === "guide" ? muted : kind === "uncertain" ? "#e3aa81" : brass;
+      const dash = kind === "guide" ? [2, 6] : kind === "uncertain" ? [6, 4] : kind === "manual" ? [12, 4, 2, 4] : [];
       ctx.beginPath();
       screen.forEach((point, index) => (index === 0 ? ctx.moveTo(point.x, point.y) : ctx.lineTo(point.x, point.y)));
       ctx.closePath();
@@ -219,11 +226,11 @@ export function Viewport() {
       ctx.strokeStyle = "rgba(18, 17, 14, 0.9)";
       ctx.stroke();
       ctx.lineWidth = 2.25;
-      ctx.strokeStyle = brass;
+      ctx.strokeStyle = stroke;
       for (let index = 0; index < 4; index++) {
         const a = screen[index];
         const b = screen[(index + 1) % 4];
-        ctx.setLineDash(weak.has(EDGE_IDS[index]) ? [7, 5] : []);
+        ctx.setLineDash(weak.has(EDGE_IDS[index]) ? [7, 5] : dash);
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
@@ -239,7 +246,7 @@ export function Viewport() {
         const a = screen[index];
         const b = screen[(index + 1) % 4];
         if (Math.hypot(a.x - b.x, a.y - b.y) < 42) continue;
-        const support = evidence?.score.components.edgeSupport == null ? undefined : evidence.support[EDGE_IDS[index]];
+        const support = !measured || shownEvidence?.score.components.edgeSupport == null ? undefined : shownEvidence.support[EDGE_IDS[index]];
         const weakEdge = weak.has(EDGE_IDS[index]);
         const text = support == null ? EDGE_IDS[index] : `${EDGE_IDS[index]} ${support.toFixed(2)}`;
         drawEdgeTag(ctx, text, tagPoint(a, b, screen), weakEdge ? brass : paper, brass);
@@ -310,10 +317,13 @@ export function Viewport() {
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   }
 
-  const selectedCandidate = activeId && activeBoundaryId ? latestCandidate(batch,activeId,activeBoundaryId) : null;
-  const shownEvidence = selectedCandidate ? batch.evidence.filter(e=>e.sourceId===selectedCandidate.sourceId&&e.boundaryId===selectedCandidate.boundaryId&&e.profileRevisionId===selectedCandidate.profileRevisionId&&e.pass===selectedCandidate.pass).at(-1)??null : null;
-  const measured = shownEvidence?.score.components.edgeSupport != null;
-  const title = !liveQuad ? "No outline measured" : measured ? "Boundary evidence available" : "Positioning guide · not measured";
+  const boundaryId = activeBoundaryId ?? (draft ? primaryBoundary(draft).id : null);
+  const selectedCandidate = activeId && boundaryId ? latestCandidate(batch, activeId, boundaryId) : null;
+  const shownEvidence = selectedCandidate ? evidenceForCandidate(batch, selectedCandidate) : null;
+  const manual = !!(activeId && draft && boundaryId && anchorFor(batch.anchors, activeId, boundaryId, primaryBoundary(draft).id)?.userAdjusted);
+  const kind = observationKind(selectedCandidate, shownEvidence, manual || !!selectedCandidate?.userAdjusted);
+  const measured = kind === "measured" || kind === "uncertain" || kind === "manual";
+  const title = kind === "none" ? "No outline measured" : kind === "guide" ? "Positioning guide · not measured" : kind === "manual" ? "Adjusted by hand" : kind === "uncertain" ? "Measured · needs attention" : "Measured boundary";
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
@@ -416,7 +426,7 @@ export function Viewport() {
         </p>
       )}
       </div>
-      {activeId ? <div className="ss-viewport-status"><span>{title}</span><button type="button" className="ss-secondary" aria-pressed={showDiagnostics} onClick={()=>setShowDiagnostics(v=>!v)}>Evidence</button>{showDiagnostics&&<div className="flex flex-wrap gap-1">{EDGE_IDS.map(edge=><span key={edge} className="edge-chip">{edge} {measured?shownEvidence!.support[edge].toFixed(2):"not measured"}</span>)}</div>}</div>:null}
+      {activeId ? <div className="ss-viewport-status"><span>{title}</span><button type="button" className="ss-secondary" aria-pressed={showDiagnostics} onClick={()=>setShowDiagnostics(v=>!v)}>Evidence</button>{showDiagnostics&&<div className="flex flex-wrap gap-1">{EDGE_IDS.map(edge=>{const value=measured?shownEvidence?.support?.[edge]:null;return <span key={edge} className="edge-chip">{edge} {value==null||!Number.isFinite(value)?"not measured":value.toFixed(2)}</span>;})}</div>}</div>:null}
       {activeId ? (
       <div className="ss-viewport-toolbar">
         <button type="button" className="work-button" onClick={() => setTool(tool === "pan" ? "corners" : "pan")}>
