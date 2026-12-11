@@ -5,8 +5,36 @@ import { latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { registerBitmapClear } from "@/lib/scriptorium/caches.ts";
 import type { BoundaryDef, EdgeId, Point, Quad } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
+import { findingModel, readMeter } from "@/lib/scriptorium/present.ts";
 
 const NO_BOUNDARIES: BoundaryDef[] = [];
+
+export function WorkMeter({ busy }: { busy: string }) {
+  const meter = readMeter(busy);
+  const ratio = meter.done != null && meter.total ? Math.max(0, Math.min(1, meter.done / meter.total)) : null;
+  return (
+    <div className="meter px-3 py-2" role="status" aria-live="polite">
+      <div className="flex items-baseline justify-between gap-3">
+        <p className="font-display text-base leading-none">{meter.label}</p>
+        {ratio != null ? (
+          <p className="text-xs text-muted">
+            {meter.done} of {meter.total}
+          </p>
+        ) : null}
+      </div>
+      <div
+        className="meter-track mt-2"
+        role="progressbar"
+        aria-label={meter.label}
+        aria-valuemin={0}
+        aria-valuemax={meter.total ?? undefined}
+        aria-valuenow={meter.done ?? undefined}
+      >
+        <div className={ratio == null ? "meter-fill meter-fill-indet" : "meter-fill"} style={ratio == null ? undefined : { width: `${ratio * 100}%` }} />
+      </div>
+    </div>
+  );
+}
 
 function cssVar(name: string, fallback: string): string {
   const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -26,6 +54,9 @@ export function Viewport() {
   const liveQuad = useScriptorium((s) => s.liveQuad);
   const batch = useScriptorium((s) => s.batch);
   const boundaries = useScriptorium((s) => s.draft?.boundaries ?? NO_BOUNDARIES);
+  const activeBoundaryId = useScriptorium((s) => s.activeBoundaryId);
+  const expectation = useScriptorium((s) => s.draft?.expectation ?? null);
+  const busy = useScriptorium((s) => s.busy);
   const moveCorner = useScriptorium((s) => s.moveCorner);
   const addSample = useScriptorium((s) => s.addSample);
   const setTool = useScriptorium((s) => s.setTool);
@@ -90,6 +121,21 @@ export function Viewport() {
     const paper = cssVar("--color-fg", "#ebe4d6");
     const muted = cssVar("--color-muted", "#9c9384");
     const toScreen = (point: Point) => sourceToScreen(canonicalToView(point, original.raster.width, original.raster.height, viewTurns), view);
+    if (quad) {
+      ctx.save();
+      ctx.fillStyle = "#12110e";
+      ctx.globalAlpha = 0.4 * opacity;
+      ctx.beginPath();
+      ctx.rect(0, 0, width, height);
+      quad.forEach((point, index) => {
+        const s = toScreen(point);
+        if (index === 0) ctx.moveTo(s.x, s.y);
+        else ctx.lineTo(s.x, s.y);
+      });
+      ctx.closePath();
+      ctx.fill("evenodd");
+      ctx.restore();
+    }
     ctx.save();
     ctx.globalAlpha = opacity * 0.45;
     if (evidence) {
@@ -118,12 +164,25 @@ export function Viewport() {
           ? EDGE_IDS.filter((edge) => (evidence.support[edge] ?? 1) < 0.34)
           : [],
       );
-      ctx.lineWidth = 1.75;
+      const screen = quad.map((point) => toScreen(point));
+      ctx.beginPath();
+      screen.forEach((point, index) => (index === 0 ? ctx.moveTo(point.x, point.y) : ctx.lineTo(point.x, point.y)));
+      ctx.closePath();
+      ctx.fillStyle = brass;
+      ctx.globalAlpha = 0.12 * opacity;
+      ctx.fill();
+      ctx.globalAlpha = opacity;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = "rgba(18, 17, 14, 0.9)";
+      ctx.stroke();
+      ctx.lineWidth = 2.25;
       ctx.strokeStyle = brass;
       for (let index = 0; index < 4; index++) {
-        const a = toScreen(quad[index]);
-        const b = toScreen(quad[(index + 1) % 4]);
-        ctx.setLineDash(weak.has(EDGE_IDS[index]) ? [6, 4] : []);
+        const a = screen[index];
+        const b = screen[(index + 1) % 4];
+        ctx.setLineDash(weak.has(EDGE_IDS[index]) ? [7, 5] : []);
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
@@ -135,10 +194,19 @@ export function Viewport() {
         const crop = cropQuad(candidate.inverseHomography, candidate.canvas);
         if (crop) strokeQuadScreen(ctx, crop, toScreen, paper, 1);
       }
+      for (let index = 0; index < 4; index++) {
+        const a = screen[index];
+        const b = screen[(index + 1) % 4];
+        if (Math.hypot(a.x - b.x, a.y - b.y) < 42) continue;
+        const support = evidence?.support[EDGE_IDS[index]];
+        const weakEdge = weak.has(EDGE_IDS[index]);
+        const text = support == null ? EDGE_IDS[index] : `${EDGE_IDS[index]} ${support.toFixed(2)}`;
+        drawEdgeTag(ctx, text, tagPoint(a, b, screen), weakEdge ? brass : paper, brass);
+      }
       quad.forEach((point, index) => {
         const s = toScreen(point);
         ctx.beginPath();
-        ctx.arc(s.x, s.y, index === useScriptorium.getState().selectedCorner ? 8 : 6, 0, Math.PI * 2);
+        ctx.arc(s.x, s.y, index === useScriptorium.getState().selectedCorner ? 9 : 7, 0, Math.PI * 2);
         ctx.fillStyle = paper;
         ctx.fill();
         ctx.lineWidth = 2;
@@ -156,6 +224,18 @@ export function Viewport() {
     const rect = canvasRef.current!.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   }
+
+  const shownEvidence = activeId ? (batch.evidence.filter((item) => item.sourceId === activeId).at(-1) ?? null) : null;
+  const finding = activeId
+    ? findingModel({
+        boundaries,
+        activeBoundaryId,
+        expectation,
+        confirmed: batch.anchors[activeId]?.confirmed ?? false,
+        evidence: shownEvidence,
+        hasQuad: Boolean(liveQuad ?? shownEvidence?.corners),
+      })
+    : null;
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 items-center bg-bg">
@@ -250,6 +330,26 @@ export function Viewport() {
           Import a photograph. Corners, samples, and scores stay numerical until you execute.
         </p>
       )}
+      {activeId && busy ? (
+        <div className="pointer-events-none absolute inset-x-3 top-3 z-10">
+          <WorkMeter busy={busy} />
+        </div>
+      ) : null}
+      {finding ? (
+        <div className="finding-plate pointer-events-none absolute inset-x-3 bottom-16 z-10 max-h-[40%] overflow-hidden px-3 py-2">
+          <p className="font-display text-lg leading-none">{finding.title}</p>
+          {finding.edges.length ? (
+            <div className="mt-2 flex flex-wrap gap-1">
+              {finding.edges.map((edge) => (
+                <span key={edge.id} className={edge.weak ? "edge-chip edge-chip-weak" : "edge-chip"}>
+                  {edge.label}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          <p className="mt-1 text-xs leading-snug text-muted">{finding.note}</p>
+        </div>
+      ) : null}
       {activeId ? (
       <div className="absolute right-3 bottom-3 flex gap-2">
         <button type="button" className="work-button" onClick={() => setTool(tool === "pan" ? "corners" : "pan")}>
@@ -359,6 +459,37 @@ function cropQuad(inverse: number[], canvas: { width: number; height: number; x0
   ].map((point) => applyH(inverse, point));
   if (corners.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))) return null;
   return corners as Quad;
+}
+
+function tagPoint(a: Point, b: Point, corners: Point[]): Point {
+  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const normal = { x: -dy / len, y: dx / len };
+  const cx = corners.reduce((sum, point) => sum + point.x, 0) / corners.length;
+  const cy = corners.reduce((sum, point) => sum + point.y, 0) / corners.length;
+  const sign = (mid.x - cx) * normal.x + (mid.y - cy) * normal.y >= 0 ? 1 : -1;
+  return { x: mid.x + normal.x * sign * 16, y: mid.y + normal.y * sign * 16 };
+}
+
+function drawEdgeTag(ctx: CanvasRenderingContext2D, text: string, point: Point, color: string, border: string) {
+  ctx.save();
+  ctx.font = "600 11px Figtree, sans-serif";
+  const width = ctx.measureText(text).width + 12;
+  const height = 18;
+  const x = point.x - width / 2;
+  const y = point.y - height / 2;
+  ctx.fillStyle = "rgba(18, 17, 14, 0.88)";
+  ctx.fillRect(x, y, width, height);
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, width - 1, height - 1);
+  ctx.fillStyle = color;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, point.x, point.y + 0.5);
+  ctx.restore();
 }
 
 function drawLoupe(ctx: CanvasRenderingContext2D, bitmap: CanvasImageSource, point: Point, width: number) {

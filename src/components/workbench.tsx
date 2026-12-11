@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { PreviewPlate, Viewport } from "@/components/viewport.tsx";
+import { PreviewPlate, Viewport, WorkMeter } from "@/components/viewport.tsx";
 import { primaryBoundary, latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { detectionStale, geometryStale, useScriptorium, type Stage } from "@/lib/scriptorium/store.ts";
 import type { EdgeId } from "@/lib/scriptorium/types.ts";
@@ -23,6 +23,7 @@ export function Workbench() {
   const error = useScriptorium((s) => s.error);
   const note = useScriptorium((s) => s.note);
   const batch = useScriptorium((s) => s.batch);
+  const activeId = useScriptorium((s) => s.activeId);
   const resetPrompt = useScriptorium((s) => s.resetPrompt);
   const requestReset = useScriptorium((s) => s.requestReset);
   const cancelReset = useScriptorium((s) => s.cancelReset);
@@ -61,6 +62,11 @@ export function Workbench() {
             </button>
           ))}
         </nav>
+        {busy && !activeId ? (
+          <div className="mt-3">
+            <WorkMeter busy={busy} />
+          </div>
+        ) : null}
         {resetPrompt ? (
           <div className="mt-3 flex flex-col gap-2 border border-line p-3">
             <p className="text-sm">
@@ -81,7 +87,6 @@ export function Workbench() {
         <Viewport />
         <aside className="max-h-[46dvh] shrink-0 overflow-y-auto border-t border-line lg:max-h-none lg:w-96 lg:shrink lg:border-t-0 lg:border-l">
           <div className="flex flex-col gap-4 p-4">
-            {busy ? <p className="text-sm text-brass">{busy}</p> : null}
             {error ? <p className="text-sm text-brass">{error}</p> : null}
             {note ? <p className="text-sm text-muted">{note}</p> : null}
             {stage === "import" ? <ImportPanel /> : null}

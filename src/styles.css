@@ -70,6 +70,44 @@
     accent-color: var(--color-brass);
     width: 100%;
   }
+  .meter,
+  .finding-plate {
+    border: 1px solid var(--color-line);
+    background: color-mix(in srgb, var(--color-bg) 86%, transparent);
+    backdrop-filter: blur(10px);
+  }
+  .meter-track {
+    height: 3px;
+    overflow: hidden;
+    background: var(--color-line);
+  }
+  .meter-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #8c6239, var(--color-brass) 58%, #f3e6d0);
+  }
+  .meter-fill-indet {
+    width: 36%;
+    animation: meter-slide 1.6s ease-in-out infinite;
+  }
+  .edge-chip {
+    border: 1px solid var(--color-line);
+    padding: 0.05rem 0.4rem;
+    font-size: 0.72rem;
+    letter-spacing: 0.01em;
+  }
+  .edge-chip-weak {
+    border-color: var(--color-brass);
+    color: var(--color-brass);
+  }
+}
+
+@keyframes meter-slide {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(320%);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

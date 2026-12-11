@@ -5,7 +5,7 @@ import { PNG } from "pngjs";
 import { detectOuterBoundary, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
 import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
 import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
-import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
+import { findingModel, readMeter } from "../src/lib/scriptorium/present.ts";
 import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
 import {
@@ -1012,6 +1012,50 @@ test("snap rejection keeps the previous quadrilateral", () => {
   if (!judged.accepted) assert.equal(quadMeanError(judged.quad, quad).median, 0);
   else assert.ok(quadMeanError(judged.quad, quad).median < 14);
   assert.ok(judged.reasons.length > 0);
+});
+
+test("progress meter splits a counted busy line and leaves the rest whole", () => {
+  const counted = readMeter("Trying detection settings 8 of 24");
+  assert.equal(counted.label, "Trying detection settings");
+  assert.equal(counted.done, 8);
+  assert.equal(counted.total, 24);
+  const open = readMeter("Measuring boundaries");
+  assert.equal(open.label, "Measuring boundaries");
+  assert.equal(open.done, null);
+});
+
+test("the preview finding names weak edges and does not call a score a probability", () => {
+  const boundary = blankBoundary();
+  boundary.corners = [
+    { x: 0, y: 0 },
+    { x: 10, y: 0 },
+    { x: 10, y: 20 },
+    { x: 0, y: 20 },
+  ];
+  boundary.cornerStatus = "uncertain";
+  const finding = findingModel({
+    boundaries: [boundary],
+    activeBoundaryId: boundary.id,
+    expectation: { mode: "exact", count: 1 },
+    confirmed: false,
+    hasQuad: true,
+    evidence: {
+      support: { top: 0.91, right: 0.12, bottom: 0.8, left: 0.7 },
+      alternateQuads: [],
+      warnings: [],
+      score: {
+        version: "scriptorium-evidence-1",
+        components: { edgeSupport: 0.63, sampleSeparation: null, residual: null, coverage: null, consistency: null },
+        aggregate: 0.63,
+        note: "",
+      },
+    },
+  });
+  assert.equal(finding.title, "Boundary 1 · Uncertain");
+  assert.equal(finding.edges.find((edge) => edge.id === "right")?.weak, true);
+  assert.match(finding.note, /Not confirmed/);
+  assert.match(finding.note, /not a probability/);
+  assert.match(finding.note, /exactly 1/);
 });
 
 
