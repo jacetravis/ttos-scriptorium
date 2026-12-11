@@ -302,3 +302,9 @@
 .ss-viewport-toolbar { padding: 6px 8px calc(10px + env(safe-area-inset-bottom, 0px)); }
 .ss-inspect .ss-viewport-toolbar { padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px)); }
 .ss-viewport-toolbar .work-button { min-height: 44px; min-width: 64px; }
+
+@media (max-width: 899px) {
+  .ss-footer { flex-direction: column-reverse; padding-bottom: calc(14px + max(36px, env(safe-area-inset-bottom, 0px))); }
+  .ss-export .ss-workspace { grid-template-rows: minmax(120px, 0.45fr) minmax(0, 1.8fr); }
+  .ss-export .ss-primary { width: 100%; }
+}

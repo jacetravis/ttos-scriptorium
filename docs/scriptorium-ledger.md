@@ -101,3 +101,9 @@ Not verified: physical Android after this correction, the original nine-photogra
 The solid outline with the corner handles is the selected measurement. The dotted lines on the cloth were other rectangles the search considered and rejected, plus raw ridge samples. They were painted only while Evidence was on, with no label, so they read as a second boundary. They are still stored. They are no longer drawn. Edge numbers, when shown, are labeled as belonging to the solid outline.
 
 Not a new extraction. Not a physical retest. Not deployed until the platform ships this commit.
+
+## Export action was under the system bar
+
+Ready is not an archive. Export is two steps: approve the plan, then create the export. Both actions lived only in the footer. On the phone the footer text was visible and the button sat under the Android navigation. Approve extraction and Create export are now the first control in that stage, and the footer puts the action above the status line with clearance for the system bar.
+
+Not a physical retest. Not deployed until the platform ships this commit.
