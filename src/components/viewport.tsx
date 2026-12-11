@@ -5,7 +5,7 @@ import { latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { registerBitmapClear } from "@/lib/scriptorium/caches.ts";
 import type { BoundaryDef, EdgeId, Point, Quad } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
-import { findingModel, readMeter } from "@/lib/scriptorium/present.ts";
+import { findingModel, loupeGeometry, readMeter, stepLoupe } from "@/lib/scriptorium/present.ts";
 
 const NO_BOUNDARIES: BoundaryDef[] = [];
 
@@ -47,6 +47,18 @@ export function Viewport() {
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const drag = useRef<{ kind: "pan" | "corner"; index: number; lx: number; ly: number } | null>(null);
   const userNavigated = useRef(false);
+  const loupe = useRef({
+    zoom: 0,
+    opacity: 0,
+    holding: false,
+    lastMoveAt: 0,
+    lastX: 0,
+    lastY: 0,
+    raf: 0,
+    lastFrame: 0,
+    index: -1,
+  });
+  const drawRef = useRef<() => void>(() => {});
   const activeId = useScriptorium((s) => s.activeId);
   const viewTurns = useScriptorium((s) => s.batch.sources.find((source) => source.id === s.activeId)?.viewTurns ?? 0);
   const opacity = useScriptorium((s) => s.opacity);
@@ -63,6 +75,10 @@ export function Viewport() {
 
   useEffect(() => {
     registerBitmapClear(() => bitmaps.clear());
+    const motion = loupe.current;
+    return () => {
+      if (motion.raf) cancelAnimationFrame(motion.raf);
+    };
   }, []);
 
   useEffect(() => {
@@ -116,7 +132,7 @@ export function Viewport() {
     ctx.imageSmoothingEnabled = view.scale < 1.2;
     drawPhotograph(ctx, bitmap, view, viewTurns, original.raster.width, original.raster.height);
     const evidence = batch.evidence.filter((item) => item.sourceId === activeId).at(-1);
-    const quad = liveQuad ?? evidence?.corners ?? null;
+    const quad = useScriptorium.getState().liveQuad ?? evidence?.corners ?? null;
     const brass = cssVar("--color-brass", "#d4a574");
     const paper = cssVar("--color-fg", "#ebe4d6");
     const muted = cssVar("--color-muted", "#9c9384");
@@ -215,9 +231,53 @@ export function Viewport() {
       });
     }
     ctx.restore();
-    if (drag.current?.kind === "corner" && quad) {
-      drawLoupe(ctx, bitmap, quad[drag.current.index], width);
+    const motion = loupe.current;
+    if (motion.opacity > 0.01 && quad && motion.index >= 0 && motion.index < quad.length) {
+      drawLoupe(ctx, bitmap, quad[motion.index], width, height, view.scale, original.raster.width, original.raster.height, motion.zoom, motion.opacity);
     }
+  }
+
+  drawRef.current = draw;
+
+  function armLoupe(point: Point, index: number) {
+    const motion = loupe.current;
+    motion.holding = true;
+    motion.index = index;
+    motion.lastMoveAt = performance.now();
+    motion.lastX = point.x;
+    motion.lastY = point.y;
+    pumpLoupe();
+  }
+
+  function noteLoupeMove(point: Point) {
+    const motion = loupe.current;
+    if (Math.hypot(point.x - motion.lastX, point.y - motion.lastY) <= 10) return;
+    motion.lastMoveAt = performance.now();
+    motion.lastX = point.x;
+    motion.lastY = point.y;
+  }
+
+  function pumpLoupe() {
+    const motion = loupe.current;
+    if (motion.raf) return;
+    motion.lastFrame = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(40, now - motion.lastFrame);
+      motion.lastFrame = now;
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const next = stepLoupe(motion, {
+        holding: motion.holding,
+        stillFor: now - motion.lastMoveAt,
+        dt,
+        reduceMotion: reduce,
+      });
+      motion.zoom = next.zoom;
+      motion.opacity = next.opacity;
+      drawRef.current();
+      if (next.done) motion.raf = 0;
+      else motion.raf = requestAnimationFrame(step);
+    };
+    motion.raf = requestAnimationFrame(step);
   }
 
   function localPoint(event: { clientX: number; clientY: number }): Point {
@@ -268,6 +328,7 @@ export function Viewport() {
             });
             if (hit >= 0) {
               drag.current = { kind: "corner", index: hit, lx: point.x, ly: point.y };
+              armLoupe(point, hit);
               return;
             }
           }
@@ -301,6 +362,7 @@ export function Viewport() {
             return;
           }
           const source = pointerCanonical(point, viewRef.current);
+          noteLoupeMove(point);
           moveCorner(current.index, source, false);
           drag.current = { ...current, lx: point.x, ly: point.y };
         }}
@@ -313,6 +375,8 @@ export function Viewport() {
           if (current?.kind === "corner") {
             const source = pointerCanonical(localPoint(event), viewRef.current);
             moveCorner(current.index, source, true);
+            loupe.current.holding = false;
+            pumpLoupe();
           }
           drag.current = null;
           draw();
@@ -492,27 +556,94 @@ function drawEdgeTag(ctx: CanvasRenderingContext2D, text: string, point: Point, 
   ctx.restore();
 }
 
-function drawLoupe(ctx: CanvasRenderingContext2D, bitmap: CanvasImageSource, point: Point, width: number) {
-  const size = 112;
-  const x = width - size - 16;
-  const y = 16;
+function drawLoupe(
+  ctx: CanvasRenderingContext2D,
+  bitmap: CanvasImageSource,
+  point: Point,
+  width: number,
+  height: number,
+  viewScale: number,
+  bitmapWidth: number,
+  bitmapHeight: number,
+  zoom: number,
+  opacity: number,
+) {
+  const { size: ideal, sourceSpan } = loupeGeometry(zoom, viewScale, Math.min(bitmapWidth, bitmapHeight));
+  const margin = 14;
+  const size = Math.min(ideal, Math.max(96, Math.min(width, height) - margin * 2));
+  const x = Math.max(margin, width - size - margin);
+  const y = margin;
+  const half = sourceSpan / 2;
   ctx.save();
+  ctx.globalAlpha = opacity;
   ctx.beginPath();
   ctx.arc(x + size / 2, y + size / 2, size / 2, 0, Math.PI * 2);
+  ctx.fillStyle = "#12110e";
+  ctx.fill();
   ctx.clip();
-  ctx.drawImage(bitmap, point.x - 18, point.y - 18, 36, 36, x, y, size, size);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  const blit = clipBlit(point.x - half, point.y - half, sourceSpan, sourceSpan, x, y, size, size, bitmapWidth, bitmapHeight);
+  if (blit) ctx.drawImage(bitmap, blit.sx, blit.sy, blit.sw, blit.sh, blit.dx, blit.dy, blit.dw, blit.dh);
   ctx.restore();
+  ctx.save();
+  ctx.globalAlpha = opacity;
   ctx.beginPath();
   ctx.arc(x + size / 2, y + size / 2, size / 2, 0, Math.PI * 2);
-  ctx.strokeStyle = cssVar("--color-brass", "#d4a574");
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(18, 17, 14, 0.85)";
+  ctx.lineWidth = 3;
   ctx.stroke();
   ctx.beginPath();
-  ctx.moveTo(x + size / 2 - 10, y + size / 2);
-  ctx.lineTo(x + size / 2 + 10, y + size / 2);
-  ctx.moveTo(x + size / 2, y + size / 2 - 10);
-  ctx.lineTo(x + size / 2, y + size / 2 + 10);
+  ctx.arc(x + size / 2, y + size / 2, size / 2 - 1.5, 0, Math.PI * 2);
+  ctx.strokeStyle = cssVar("--color-brass", "#d4a574");
+  ctx.lineWidth = 1.5;
   ctx.stroke();
+  const arm = 8 + zoom * 4;
+  ctx.beginPath();
+  ctx.moveTo(x + size / 2 - arm, y + size / 2);
+  ctx.lineTo(x + size / 2 + arm, y + size / 2);
+  ctx.moveTo(x + size / 2, y + size / 2 - arm);
+  ctx.lineTo(x + size / 2, y + size / 2 + arm);
+  ctx.strokeStyle = cssVar("--color-fg", "#ebe4d6");
+  ctx.lineWidth = 1.25;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function clipBlit(
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+  bitmapWidth: number,
+  bitmapHeight: number,
+) {
+  if (sw <= 0 || sh <= 0) return null;
+  let x0 = sx;
+  let y0 = sy;
+  let x1 = sx + sw;
+  let y1 = sy + sh;
+  const left = Math.max(0, x0);
+  const top = Math.max(0, y0);
+  const right = Math.min(bitmapWidth, x1);
+  const bottom = Math.min(bitmapHeight, y1);
+  if (right <= left || bottom <= top) return null;
+  const scaleX = dw / sw;
+  const scaleY = dh / sh;
+  return {
+    sx: left,
+    sy: top,
+    sw: right - left,
+    sh: bottom - top,
+    dx: dx + (left - x0) * scaleX,
+    dy: dy + (top - y0) * scaleY,
+    dw: (right - left) * scaleX,
+    dh: (bottom - top) * scaleY,
+  };
 }
 
 export function PreviewPlate() {

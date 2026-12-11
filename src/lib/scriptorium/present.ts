@@ -80,3 +80,34 @@ export function findingModel(input: {
   }
   return { title, edges, note: notes.join(" ") };
 }
+
+export function damp(current: number, target: number, tauMs: number, dt: number): number {
+  if (dt <= 0) return current;
+  return current + (target - current) * (1 - Math.exp(-dt / tauMs));
+}
+
+/** 0 while the corner is traveling, 1 once it has been held still. */
+export function stepLoupe(
+  state: { zoom: number; opacity: number },
+  input: { holding: boolean; stillFor: number; dt: number; reduceMotion: boolean },
+): { zoom: number; opacity: number; done: boolean } {
+  const target = input.holding && input.stillFor >= 200 ? 1 : 0;
+  const opacityTarget = input.holding ? 1 : 0;
+  if (input.reduceMotion) {
+    return { zoom: target, opacity: opacityTarget, done: !input.holding };
+  }
+  const zoom = damp(state.zoom, target, target > state.zoom ? 420 : 140, input.dt);
+  const opacity = damp(state.opacity, opacityTarget, input.holding ? 110 : 200, input.dt);
+  const done = !input.holding && opacity < 0.02 && zoom < 0.02;
+  return { zoom: done ? 0 : zoom, opacity: done ? 0 : opacity, done };
+}
+
+/** Circle grows from 112 to 224 as refinement completes. The source window shrinks, so the view zooms in. */
+export function loupeGeometry(zoom: number, viewScale: number, shortSide: number): { size: number; sourceSpan: number } {
+  const t = Math.min(1, Math.max(0, zoom));
+  const size = 112 * (1 + t);
+  const screenSpan = 168 + (56 - 168) * t;
+  const cap = Math.max(32, shortSide * (0.24 + (0.07 - 0.24) * t));
+  const sourceSpan = Math.max(32, Math.min(cap, screenSpan / Math.max(viewScale, 1e-4)));
+  return { size, sourceSpan };
+}

@@ -5,7 +5,7 @@ import { PNG } from "pngjs";
 import { detectOuterBoundary, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
 import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
 import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
-import { findingModel, readMeter } from "../src/lib/scriptorium/present.ts";
+import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
 import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
 import {
@@ -1057,5 +1057,17 @@ test("the preview finding names weak edges and does not call a score a probabili
   assert.match(finding.note, /not a probability/);
   assert.match(finding.note, /exactly 1/);
 });
+
+test("the loupe stays wide while a corner travels and leans in once it is held", () => {
+  const moving = stepLoupe({ zoom: 0.8, opacity: 1 }, { holding: true, stillFor: 0, dt: 200, reduceMotion: false });
+  assert.ok(moving.zoom < 0.8);
+  const held = stepLoupe({ zoom: 0, opacity: 1 }, { holding: true, stillFor: 400, dt: 420, reduceMotion: false });
+  assert.ok(held.zoom > 0.5);
+  const wide = loupeGeometry(0, 0.06, 4000);
+  const tight = loupeGeometry(1, 0.06, 4000);
+  assert.equal(tight.size, wide.size * 2);
+  assert.ok(tight.sourceSpan < wide.sourceSpan);
+});
+
 
 
