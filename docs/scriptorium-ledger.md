@@ -54,3 +54,21 @@ Another photograph's profile corners are no longer drawn on a photo that has no 
 Detection for the production path searches a raster no longer than 1200 pixels on the long side, then snaps and remeasures on the original. The search distance scales with that reduction. If the first fit is weak, up to four unlocked sensitivity, tolerance, or radius trials run. Locked settings are not varied. A later pass may offer the fractional position of a supported photograph as a search proposal. It is kept only when the target photograph's own edges measure at least 0.34 mean support. Absolute corners are not copied.
 
 Checked here: the clear, rounded, and low-contrast fixtures still pass; a synthetic white-bordered card on textured cloth at 720×960 and at 1400×1860 is found without a known aspect ratio; worker and same-thread results on the smaller card stay within 1.5 px; `node --experimental-strip-types --test` on the Scriptorium, RC1, and RC2 files passed 101 tests. The original phone JPEGs were not in this workspace, so those files were not remeasured. This is not deployed.
+
+## Studio reconstruction, UX01
+
+The presentation layer is now a five-stage studio: Collect, Calibrate, Analyze, Review, Export. Each stage has one primary action in the footer. The photograph sits in a recessed well, with status, evidence, and Pan/Fit outside the pixels. A missing outline says it was not measured. Evidence dots and edge numbers stay off unless Evidence is on. A filmstrip changes photographs without using the canvas. Full-screen inspection hides the stage rail and keeps close, previous, and next. Arrow keys move the focused corner. Advanced detection, locks, samples, offsets, layers, and best-effort release remain behind disclosure. Best effort is never selected for the user. A shared hold is labeled as a reported gate, not a proven physical cause. Diagnostics export a redacted JSON report and show the build SHA or `unknown`.
+
+The extraction engine was not reinstalled. Detection still searches a raster no longer than 1200 pixels and remeasures the original.
+
+Checked on this workspace, not on a physical phone and not on the nine original photographs:
+
+- `npx tsc --noEmit` passed.
+- `npm test` passed, including the eight studio-flow tests.
+- Python RC03 tests: 21 passed.
+- Runtime audit: no actionable advisories.
+- `npm run build` succeeded.
+- Browser smoke on the local preview passed for desktop single-source, mobile-emulated single-source, and desktop two-source partition. Each downloaded a ZIP that the independent verifier accepted. The fixtures were synthetic.
+- Rendered layout was inspected at 320×568, 360×640, 390×844, 412×915, 768×1024, 1440×900, and 844×390. No horizontal overflow on the empty collection. After import at 390×844 the photograph well was 349 CSS pixels tall.
+
+Not verified: physical Android, the original camera batch, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` changes only when the platform deploys the commit.

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { applyH, canonicalToView, fitView, screenToSource, sourceToScreen, viewDimensions, viewToCanonical, type View } from "@/lib/scriptorium/geometry.ts";
 import { getOriginal, getPreviewRaster, useScriptorium } from "@/lib/scriptorium/store.ts";
 import { anchorFor, latestCandidate, primaryBoundary } from "@/lib/scriptorium/plan.ts";
@@ -55,6 +55,7 @@ export function Viewport() {
     index: -1,
   });
   const drawRef = useRef<() => void>(() => {});
+  const [showDiagnostics,setShowDiagnostics]=useState(false);
   const activeId = useScriptorium((s) => s.activeId);
   const decodedEpoch = useScriptorium((s) => s.decodedEpoch);
   const viewTurns = useScriptorium((s) => s.batch.sources.find((source) => source.id === s.activeId)?.viewTurns ?? 0);
@@ -80,6 +81,8 @@ export function Viewport() {
 
   useEffect(() => {
     userNavigated.current = false;
+    drag.current = null;
+    loupe.current.holding = false;
     const wrap = canvasRef.current?.parentElement;
     if (!wrap) return;
     const fit = () => {
@@ -95,6 +98,25 @@ export function Viewport() {
     return () => observer.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, viewTurns, decodedEpoch]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return;
+      const state = useScriptorium.getState();
+      if (document.activeElement !== canvasRef.current) return;
+      if (state.busy || !state.liveQuad || state.selectedCorner < 0) return;
+      const step = event.shiftKey ? 10 : 1;
+      const move: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
+      const delta = move[event.key];
+      if (!delta) return;
+      event.preventDefault();
+      const point = state.liveQuad[state.selectedCorner];
+      state.moveCorner(state.selectedCorner, { x: point.x + delta[0], y: point.y + delta[1] }, true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     draw();
@@ -129,7 +151,7 @@ export function Viewport() {
     const bitmap = bitmapFor(activeId!, photo);
     ctx.imageSmoothingEnabled = view.scale < 1.2;
     drawPhotograph(ctx, bitmap, view, viewTurns, photo.width, photo.height);
-    const evidence = batch.evidence.filter((item) => item.sourceId === activeId).at(-1);
+    const evidence = shownEvidence;
     const quad = useScriptorium.getState().liveQuad;
     const brass = cssVar("--color-brass", "#d4a574");
     const paper = cssVar("--color-fg", "#ebe4d6");
@@ -152,7 +174,7 @@ export function Viewport() {
     }
     ctx.save();
     ctx.globalAlpha = opacity * 0.45;
-    if (evidence) {
+    if (showDiagnostics && evidence) {
       ctx.fillStyle = muted;
       for (const point of evidence.overlayPoints) {
         const s = toScreen(point);
@@ -179,9 +201,9 @@ export function Viewport() {
     ctx.globalAlpha = opacity;
     if (quad) {
       const weak = new Set<EdgeId>(
-        evidence
-          ? EDGE_IDS.filter((edge) => (evidence.support[edge] ?? 1) < 0.34)
-          : [],
+        evidence?.score.components.edgeSupport != null
+          ? EDGE_IDS.filter((edge) => (evidence.support[edge] ?? 1) < (useScriptorium.getState().draft?.acceptance?.minEdgeSupport ?? 0.34))
+          : EDGE_IDS,
       );
       const screen = quad.map((point) => toScreen(point));
       ctx.beginPath();
@@ -213,11 +235,11 @@ export function Viewport() {
         const crop = cropQuad(candidate.inverseHomography, candidate.canvas);
         if (crop) strokeQuadScreen(ctx, crop, toScreen, paper, 1);
       }
-      for (let index = 0; index < 4; index++) {
+      for (let index = 0; showDiagnostics && index < 4; index++) {
         const a = screen[index];
         const b = screen[(index + 1) % 4];
         if (Math.hypot(a.x - b.x, a.y - b.y) < 42) continue;
-        const support = evidence?.support[EDGE_IDS[index]];
+        const support = evidence?.score.components.edgeSupport == null ? undefined : evidence.support[EDGE_IDS[index]];
         const weakEdge = weak.has(EDGE_IDS[index]);
         const text = support == null ? EDGE_IDS[index] : `${EDGE_IDS[index]} ${support.toFixed(2)}`;
         drawEdgeTag(ctx, text, tagPoint(a, b, screen), weakEdge ? brass : paper, brass);
@@ -288,17 +310,10 @@ export function Viewport() {
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   }
 
-  const shownEvidence = activeId ? (batch.evidence.filter((item) => item.sourceId === activeId).at(-1) ?? null) : null;
-  const finding = activeId
-    ? findingModel({
-        boundaries,
-        activeBoundaryId,
-        expectation,
-        confirmed: batch.anchors[activeId]?.confirmed ?? false,
-        evidence: shownEvidence,
-        hasQuad: Boolean(liveQuad ?? shownEvidence?.corners),
-      })
-    : null;
+  const selectedCandidate = activeId && activeBoundaryId ? latestCandidate(batch,activeId,activeBoundaryId) : null;
+  const shownEvidence = selectedCandidate ? batch.evidence.filter(e=>e.sourceId===selectedCandidate.sourceId&&e.boundaryId===selectedCandidate.boundaryId&&e.profileRevisionId===selectedCandidate.profileRevisionId&&e.pass===selectedCandidate.pass).at(-1)??null : null;
+  const measured = shownEvidence?.score.components.edgeSupport != null;
+  const title = !liveQuad ? "No outline measured" : measured ? "Boundary evidence available" : "Positioning guide · not measured";
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
@@ -307,10 +322,12 @@ export function Viewport() {
       <canvas
         ref={canvasRef}
         className="absolute inset-0 h-full w-full touch-none"
+        tabIndex={0}
         aria-label="Photograph with boundary anchors"
+        aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight"
         onPointerDown={(event) => {
           const canvas = canvasRef.current;
-          if (!canvas || !activeId) return;
+          if (!canvas || !activeId || useScriptorium.getState().busy) return;
           try {
             canvas.setPointerCapture(event.pointerId);
           } catch {
@@ -398,27 +415,10 @@ export function Viewport() {
           Import a photograph. Corners, samples, and scores stay numerical until you execute.
         </p>
       )}
-      {activeId && (busy || finding) ? (
-        <div className="pointer-events-none absolute inset-x-3 top-3 z-10 flex flex-col gap-2">
-          {busy ? <WorkMeter busy={busy} /> : null}
-          {finding ? (
-            <div className="finding-plate w-fit max-w-full px-2 py-1.5">
-              <p className="font-display text-sm leading-none">{finding.title}</p>
-              {finding.edges.length ? (
-                <div className="mt-1.5 flex flex-wrap gap-1">
-                  {finding.edges.map((edge) => (
-                    <span key={edge.id} className={edge.weak ? "edge-chip edge-chip-weak" : "edge-chip"}>
-                      {edge.label}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      </div>
+      {activeId ? <div className="ss-viewport-status"><span>{title}</span><button type="button" className="ss-secondary" aria-pressed={showDiagnostics} onClick={()=>setShowDiagnostics(v=>!v)}>Evidence</button>{showDiagnostics&&<div className="flex flex-wrap gap-1">{EDGE_IDS.map(edge=><span key={edge} className="edge-chip">{edge} {measured?shownEvidence!.support[edge].toFixed(2):"not measured"}</span>)}</div>}</div>:null}
       {activeId ? (
-      <div className="absolute right-3 bottom-3 flex gap-2">
+      <div className="ss-viewport-toolbar">
         <button type="button" className="work-button" onClick={() => setTool(tool === "pan" ? "corners" : "pan")}>
           {tool === "pan" ? "Corners" : "Pan"}
         </button>
@@ -439,7 +439,6 @@ export function Viewport() {
         </button>
       </div>
       ) : null}
-      </div>
     </div>
   );
 

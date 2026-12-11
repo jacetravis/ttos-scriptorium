@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { PreviewPlate, Viewport, WorkMeter } from "@/components/viewport.tsx";
+import { useState } from "react";
+import { StudioShell } from "./studio-shell.tsx";
+import { PreviewPlate } from "@/components/viewport.tsx";
 import { complementaryCoverage } from "@/lib/scriptorium/layers.ts";
 import { aspectIsUsable } from "@/lib/scriptorium/geometry.ts";
 import { primaryBoundary, latestCandidate, batchDisposition, exceptionGroups, latestProfileRevisions, anchorFor } from "@/lib/scriptorium/plan.ts";
@@ -7,222 +8,17 @@ import { detectionStale, geometryStale, useScriptorium } from "@/lib/scriptorium
 import type { EdgeId } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
 
-const destinations = [
-  { id: "import", label: "Photos" },
-  { id: "fit", label: "Fit" },
-  { id: "review", label: "Check" },
-  { id: "save", label: "Save" },
-] as const;
-
 const GATE_NAME: Record<string, string> = {
   "geometry-valid": "Boundary",
   "mapping-valid": "Straightening",
-  "aspect-set": "Card shape",
+  "aspect-set": "Object proportions",
   coverage: "Coverage",
   evidence: "Evidence",
   "edge-support": "Edges",
 };
 
 export function Workbench() {
-  const stage = useScriptorium((s) => s.stage);
-  const setStage = useScriptorium((s) => s.setStage);
-  const boot = useScriptorium((s) => s.boot);
-  const restored = useScriptorium((s) => s.restored);
-  const busy = useScriptorium((s) => s.busy);
-  const error = useScriptorium((s) => s.error);
-  const note = useScriptorium((s) => s.note);
-  const activeId = useScriptorium((s) => s.activeId);
-  const batch = useScriptorium((s) => s.batch);
-  const draft = useScriptorium((s) => s.draft);
-  const resetPrompt = useScriptorium((s) => s.resetPrompt);
-  const requestReset = useScriptorium((s) => s.requestReset);
-  const cancelReset = useScriptorium((s) => s.cancelReset);
-  const resetWorkspace = useScriptorium((s) => s.resetWorkspace);
-  const shapeMissing = Boolean(draft && batch.sources.length && !aspectIsUsable(draft.aspect) && batchHasQuad(batch, draft));
-  const echoedHold = Boolean(error && /aspect ratio|reference rectangle/i.test(error));
-
-  useEffect(() => {
-    if (!restored) void boot();
-  }, [boot, restored]);
-
-  const current = stage === "import" ? "import" : stage === "review" ? "review" : stage === "finalize" || stage === "export" ? "save" : "fit";
-
-  function open(id: (typeof destinations)[number]["id"]) {
-    if (id === "import") setStage("import");
-    else if (id === "fit") setStage("calibrate");
-    else if (id === "review") setStage("review");
-    else setStage(batch.frozen ? "export" : "finalize");
-  }
-
-  return (
-    <main className="flex h-dvh flex-col bg-bg text-fg">
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <Viewport />
-        <aside className={`shrink-0 overflow-y-auto border-t border-line lg:max-h-none lg:w-96 lg:shrink lg:border-t-0 lg:border-l ${shapeMissing ? "max-h-[42dvh]" : "max-h-[32dvh]"}`}>
-          <div className="flex flex-col gap-3 p-3">
-            <NextStep />
-            {error && !echoedHold ? <p className="text-sm text-brass">{error}</p> : null}
-            {note && !shapeMissing ? <p className="line-clamp-2 text-sm text-muted">{note}</p> : null}
-            {stage === "import" ? <ImportPanel /> : null}
-            {stage === "calibrate" || stage === "analyze" ? <CalibratePanel /> : null}
-            {stage === "review" ? <ReviewPanel /> : null}
-            {stage === "finalize" || stage === "export" ? <SavePanel /> : null}
-          </div>
-        </aside>
-      </div>
-      {busy && !activeId ? (
-        <div className="shrink-0 border-t border-line px-3 py-2">
-          <WorkMeter busy={busy} />
-        </div>
-      ) : null}
-      {resetPrompt ? (
-        <div className="flex shrink-0 flex-col gap-2 border-t border-line px-3 py-3">
-          <p className="text-sm">
-            Clear all uploaded images, calibration settings, analysis and results from this Scriptorium workspace? This cannot be undone. Files on your device and previously downloaded exports will not be deleted.
-          </p>
-          <div className="flex gap-2">
-            <button type="button" className="work-button" onClick={() => void resetWorkspace()}>
-              Clear workspace
-            </button>
-            <button type="button" className="work-button" onClick={() => cancelReset()}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      ) : null}
-      <nav className="grid shrink-0 grid-cols-5 gap-1 border-t border-line px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]" aria-label="Steps">
-        {destinations.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className={item.id === current ? "stage stage-tab stage-on" : "stage stage-tab"}
-            onClick={() => open(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
-        <button type="button" className="stage stage-tab" onClick={() => requestReset()}>
-          Reset
-        </button>
-      </nav>
-    </main>
-  );
-}
-
-function batchHasQuad(
-  batch: ReturnType<typeof useScriptorium.getState>["batch"],
-  draft: NonNullable<ReturnType<typeof useScriptorium.getState>["draft"]>,
-) {
-  const boundary = primaryBoundary(draft);
-  return batch.sources.some((source) => {
-    if (batch.exclusions.includes(source.id)) return false;
-    return Boolean(
-      anchorFor(batch.anchors, source.id, boundary.id, boundary.id)?.quad ??
-        latestCandidate(batch, source.id)?.corners ??
-        boundary.corners,
-    );
-  });
-}
-
-function NextStep() {
-  const batch = useScriptorium((s) => s.batch);
-  const draft = useScriptorium((s) => s.draft);
-  const setStage = useScriptorium((s) => s.setStage);
-  const setKnownRatio = useScriptorium((s) => s.setKnownRatio);
-  const acceptEstimate = useScriptorium((s) => s.acceptEstimate);
-  const setLongEdge = useScriptorium((s) => s.setLongEdge);
-  const runAnalysis = useScriptorium((s) => s.runAnalysis);
-  const autoCalibrate = useScriptorium((s) => s.autoCalibrate);
-  const [width, setWidth] = useState("70");
-  const [height, setHeight] = useState("120");
-  if (!draft || !batch.sources.length) return null;
-  const aspectReady = aspectIsUsable(draft.aspect);
-  const hasQuad = batchHasQuad(batch, draft);
-  const stale = detectionStale(batch, draft) || geometryStale(batch, draft);
-  const summary = batchDisposition(batch);
-
-  if (!hasQuad) {
-    return (
-      <section className="flex flex-col gap-2">
-        <h2 className="font-display text-xl">Find the card</h2>
-        <p className="text-sm text-muted">Nothing is outlined yet. This only looks for edges. It does not crop the photo.</p>
-        <button type="button" className="work-button stage-on" onClick={() => { setStage("calibrate"); void autoCalibrate("selected"); }}>
-          Find edges
-        </button>
-      </section>
-    );
-  }
-
-  if (!aspectReady) {
-    return (
-      <section className="flex flex-col gap-2">
-        <h2 className="font-display text-xl">Choose the card shape</h2>
-        <p className="text-sm text-muted">
-          The corners are already on the card. They cannot be straightened until you choose the real proportion. One choice covers every photo on this calibration.
-        </p>
-        <div className="grid grid-cols-3 gap-2">
-          <button type="button" className="work-button text-center" onClick={() => setKnownRatio(70, 120)}>70×120 mm</button>
-          <button type="button" className="work-button text-center" onClick={() => setKnownRatio(2.75, 4.75)}>2.75×4.75 in</button>
-          <button type="button" className="work-button text-center" onClick={acceptEstimate}>This photo</button>
-        </div>
-        <div className="flex gap-2">
-          <input className="field" inputMode="decimal" aria-label="Ratio width" value={width} onChange={(event) => setWidth(event.target.value)} />
-          <input className="field" inputMode="decimal" aria-label="Ratio height" value={height} onChange={(event) => setHeight(event.target.value)} />
-          <button type="button" className="work-button stage-on shrink-0" onClick={() => setKnownRatio(Number(width), Number(height))}>
-            Use ratio
-          </button>
-        </div>
-      </section>
-    );
-  }
-
-  return (
-    <section className="flex flex-col gap-2">
-      <details>
-        <summary className="cursor-pointer text-sm text-muted">
-          Card shape {draft.aspect.widthOverHeight?.toFixed(3)} · {draft.aspect.mode === "known" ? "the size you entered" : "estimated from a photo"}
-        </summary>
-        <div className="mt-2 flex flex-col gap-2">
-          <p className="text-sm text-muted">{draft.aspect.note}</p>
-          <div className="grid grid-cols-3 gap-2">
-            <button type="button" className="work-button text-center" onClick={() => setKnownRatio(70, 120)}>70×120 mm</button>
-            <button type="button" className="work-button text-center" onClick={() => setKnownRatio(2.75, 4.75)}>2.75×4.75 in</button>
-            <button type="button" className="work-button text-center" onClick={acceptEstimate}>This photo</button>
-          </div>
-          <div className="flex gap-2">
-            <input className="field" inputMode="decimal" aria-label="Ratio width" value={width} onChange={(event) => setWidth(event.target.value)} />
-            <input className="field" inputMode="decimal" aria-label="Ratio height" value={height} onChange={(event) => setHeight(event.target.value)} />
-            <button type="button" className="work-button shrink-0" onClick={() => setKnownRatio(Number(width), Number(height))}>Use ratio</button>
-          </div>
-          <Slider
-            label={draft.aspect.longEdgePx > 0 ? "Output long edge" : "Output long edge, 0 matches the photo"}
-            min={0}
-            max={2400}
-            step={10}
-            value={draft.aspect.longEdgePx}
-            onChange={setLongEdge}
-          />
-        </div>
-      </details>
-      {stale ? (
-        <button type="button" className="work-button stage-on" onClick={() => void runAnalysis()}>
-          Measure edges
-        </button>
-      ) : summary.included > summary.resolved ? (
-        <button type="button" className="work-button stage-on" onClick={() => setStage("review")}>
-          {summary.resolved} of {summary.included} ready · review the rest
-        </button>
-      ) : !batch.frozen ? (
-        <button type="button" className="work-button stage-on" onClick={() => setStage("finalize")}>
-          Ready · save the plan
-        </button>
-      ) : (
-        <button type="button" className="work-button stage-on" onClick={() => setStage("export")}>
-          Plan saved · download
-        </button>
-      )}
-    </section>
-  );
+  return <StudioShell slots={{collect:<ImportPanel/>,calibrate:<CalibratePanel/>,analyze:<AnalyzePanel/>,review:<ReviewPanel/>,prepare:<FinalizePanel/>,download:<ExportPanel/>}}/>;
 }
 
 function ImportPanel() {
@@ -311,7 +107,6 @@ function CalibratePanel() {
   const visionConfigured = useScriptorium((s) => s.visionConfigured);
   const visionConsent = useScriptorium((s) => s.visionConsent);
   const setVisionConsent = useScriptorium((s) => s.setVisionConsent);
-  const setExpectation = useScriptorium((s) => s.setExpectation);
   const autoCalibrate = useScriptorium((s) => s.autoCalibrate);
   const addBoundary = useScriptorium((s) => s.addBoundary);
   const removeBoundary = useScriptorium((s) => s.removeBoundary);
@@ -324,7 +119,6 @@ function CalibratePanel() {
   const toggleLock = useScriptorium((s) => s.toggleLock);
   const activeBoundaryId = useScriptorium((s) => s.activeBoundaryId);
   const redetectForce = useScriptorium((s) => s.redetect);
-  const [countText, setCountText] = useState(String(useScriptorium.getState().draft?.expectation.count ?? 1));
   if (!draft) return <p className="text-sm text-muted">Import an image first.</p>;
   const boundary = draft.boundaries.find((item) => item.id === activeBoundaryId) ?? primaryBoundary(draft);
   const candidate = activeId ? latestCandidate(batch, activeId) : null;
@@ -332,42 +126,10 @@ function CalibratePanel() {
   const source = batch.sources.find((item) => item.id === activeId);
   return (
     <section className="flex flex-col gap-4">
-      <h2 className="font-display text-xl">Fit</h2>
+      <h2 className="font-display text-xl">Boundary tools</h2>
       <p className="text-sm text-muted">
-        {batch.boundaryReport ?? "How many edges to look for. Drag a corner if the outline is off. Card shape is the step above."}
+        {batch.boundaryReport ?? "Drag a corner if the outline is off. Object proportions are configured in the main calibration panel."}
       </p>
-      <details className="flex flex-col gap-3">
-        <summary className="cursor-pointer text-sm text-muted">Measurement passes</summary>
-        <div className="mt-3">
-          <AnalyzePanel />
-        </div>
-      </details>
-      <label className="flex flex-col gap-1 text-sm">
-        Expected boundaries
-        <select
-          className="field"
-          value={draft.expectation.mode}
-          onChange={(event) => setExpectation(event.target.value as typeof draft.expectation.mode, Number(countText))}
-        >
-          <option value="exact">Exact count</option>
-          <option value="minimum">At least</option>
-          <option value="discover">Discover</option>
-        </select>
-      </label>
-      <label className="flex flex-col gap-1 text-sm">
-        Count (1–8, not clamped)
-        <input
-          className="field"
-          inputMode="numeric"
-          aria-label="Expected boundary count"
-          value={countText}
-          onChange={(event) => {
-            setCountText(event.target.value);
-            const count = Number(event.target.value);
-            if (Number.isInteger(count)) setExpectation(draft.expectation.mode, count);
-          }}
-        />
-      </label>
       <button type="button" className="work-button stage-on" onClick={() => void autoCalibrate("selected")}>
         Auto calibrate selected
       </button>
@@ -537,7 +299,9 @@ function CalibratePanel() {
           {candidate.score.aggregate == null ? "none" : candidate.score.aggregate.toFixed(2)} (not a probability).
         </p>
       ) : null}
-      {evidence ? (
+      {evidence?.score.components.edgeSupport == null ? (
+        <p className="text-sm text-muted">Edges were not measured on this photograph.</p>
+      ) : (
         <ul className="flex flex-col gap-1 text-sm text-muted">
           {EDGE_IDS.map((edge) => (
             <li key={edge}>
@@ -548,7 +312,7 @@ function CalibratePanel() {
             </li>
           ))}
         </ul>
-      ) : null}
+      )}
       {candidate?.warnings.map((warning) => (
         <p key={warning} className="text-sm text-muted">{warning}</p>
       ))}
@@ -589,22 +353,13 @@ function AnalyzePanel() {
 function gatePhrase(gate: { id: string; pass: boolean; detail: string }, shapeReady: boolean) {
   const name = GATE_NAME[gate.id] ?? gate.id;
   if (gate.pass) return `${name} is fine.`;
-  if (!shapeReady && (gate.id === "mapping-valid" || gate.id === "coverage")) return `${name} is waiting on the card shape.`;
-  if (gate.id === "aspect-set") return "Choose the card shape above. A size you know is better than a guess from the photo.";
+  if (!shapeReady && (gate.id === "mapping-valid" || gate.id === "coverage")) return `${name} is waiting on the object proportions.`;
+  if (gate.id === "aspect-set") return "Choose the object proportions above. A size you know is better than a guess from the photo.";
   if (gate.id === "geometry-valid") return gate.detail.includes("not measured") || gate.detail.includes("No quadrilateral")
     ? "No boundary was found on this photograph."
-    : "The outline crosses itself or is not a usable four-sided card. Move the corners.";
+    : "The outline crosses itself or is not a usable four-sided object. Move the corners.";
   if (gate.id === "edge-support") return gate.detail.replace(/^Explicit confirmation waives this review hold only\. /, "");
   return gate.detail;
-}
-
-function SavePanel() {
-  return (
-    <div className="flex flex-col gap-6">
-      <FinalizePanel />
-      <ExportPanel />
-    </div>
-  );
 }
 
 function ReviewPanel() {
@@ -624,7 +379,7 @@ function ReviewPanel() {
   const profiles = latestProfileRevisions(batch);
   return (
     <section className="flex flex-col gap-3">
-      <h2 className="font-display text-xl">Check</h2>
+      <h2 className="font-display text-xl">Photographs and profiles</h2>
       <p className="text-sm text-muted">
         {summary.resolved} of {summary.included} ready
         {summary.excluded ? ` · ${summary.excluded} set aside` : ""}
@@ -642,7 +397,7 @@ function ReviewPanel() {
       {groups.map((group) => (
         <article key={group.gate} className="source">
           <p className="text-sm">
-            {group.gate === "card-shape" ? "Card shape is still unset" : group.gate}: {group.filenames.join(", ")}
+            {group.gate === "card-shape" ? "Object proportions is still unset" : group.gate}: {group.filenames.join(", ")}
           </p>
           <button
             type="button"
@@ -652,7 +407,7 @@ function ReviewPanel() {
               setStage("calibrate");
             }}
           >
-            {group.gate === "card-shape" ? "Set the card shape once" : "Calibrate this photo"}
+            {group.gate === "card-shape" ? "Set the object proportions once" : "Calibrate this photo"}
           </button>
           <button type="button" className="work-button mt-2" onClick={() => forkProfile(group.gate, group.sourceIds[0], group.sourceIds)}>
             New profile for this group
@@ -719,6 +474,8 @@ function FinalizePanel() {
   const batch = useScriptorium((s) => s.batch);
   const draft = useScriptorium((s) => s.draft);
   const freeze = useScriptorium((s) => s.freeze);
+  const setOutputGeometry = useScriptorium((s) => s.setOutputGeometry);
+  const setCropBoundary = useScriptorium((s) => s.setCropBoundary);
   const setComplement = useScriptorium((s) => s.setComplement);
   const addLayer = useScriptorium((s) => s.addLayer);
   const patchLayer = useScriptorium((s) => s.patchLayer);
@@ -737,11 +494,15 @@ function FinalizePanel() {
   const coverage = outer?.corners && parts.length ? complementaryCoverage(outer.corners, parts) : null;
   const complementary = !!coverage && coverage.overlap === 0 && coverage.uncovered === 0 && coverage.covered > 0;
   return (
-    <section className="flex flex-col gap-3">
-      <h2 className="font-display text-xl">Save</h2>
+    <form id="ss-prepare-form" className="flex flex-col gap-3" onSubmit={e=>{e.preventDefault();if(!blocked&&!useScriptorium.getState().busy&&!useScriptorium.getState().hasStagedArchive)freeze(effort?"best-effort":"strict",effort&&omit);}}>
+      <h2 className="font-display text-xl">Regions and layers</h2>
       <p className="text-sm text-muted">
         Saving records the plan. It does not change the photographs. A best-effort save can skip soft warnings, never a broken outline.
       </p>
+      {draft&&<details className="ss-disclosure"><summary>Perspective, canvas and crop</summary>
+        {(["perspectiveBoundaryId","canvasBoundaryId"] as const).map(role=><label key={role} className="block text-sm">{role==="perspectiveBoundaryId"?"Perspective reference":"Master canvas"}<select className="field" value={draft.outputGeometry?.[role]??draft.boundaries.find(b=>b.enabled&&b.roles.includes("crop"))?.id??primaryBoundary(draft).id} onChange={e=>setOutputGeometry(role,e.target.value)}>{draft.boundaries.filter(b=>b.enabled).map(b=><option key={b.id} value={b.id}>{b.label}</option>)}</select></label>)}
+        <label className="block text-sm">Crop boundary<select className="field" value={draft.boundaries.find(b=>b.enabled&&b.roles.includes("crop"))?.id??primaryBoundary(draft).id} onChange={e=>setCropBoundary(e.target.value)}>{draft.boundaries.filter(b=>b.enabled).map(b=><option key={b.id} value={b.id}>{b.label}</option>)}</select></label><p className="text-sm">Changes may require reanalysis. Unsupported geometry will be refused by the engine.</p>
+      </details>}
       <button type="button" className="work-button" onClick={setComplement}>
         Add frame and interior masks
       </button>
@@ -802,10 +563,7 @@ function FinalizePanel() {
       </label>
       {effort ? <label className="text-sm"><input type="checkbox" checked={omit} onChange={e=>setOmit(e.target.checked)}/> Authorize omission of unavailable independent layers (recorded in report; never omit a declared partition member).</label> : null}
       {blocked ? <p className="text-sm text-brass">Measurements are stale. Run analysis again.</p> : null}
-      <button type="button" className="work-button stage-on" disabled={blocked} onClick={() => freeze(effort ? "best-effort" : "strict",effort&&omit)}>
-        Save plan
-      </button>
-    </section>
+    </form>
   );
 }
 
@@ -821,8 +579,8 @@ function ExportPanel() {
   const plan = batch.frozen;
   const [originalsToo, setOriginalsToo] = useState(false);
   return (
-    <section className="flex flex-col gap-3">
-      <h2 className="font-display text-xl">Download</h2>
+    <form id="ss-download-form" className="flex flex-col gap-3" onSubmit={e=>{e.preventDefault();const state=useScriptorium.getState();if(plan&&!state.busy&&!state.hasStagedArchive&&!detectionStale(state.batch,state.draft)&&!geometryStale(state.batch,state.draft))void execute({includeOriginals:originalsToo});}}>
+      <h2 className="font-display text-xl">Archive details</h2>
       {plan ? (
         <p className="text-sm text-muted">
           Plan {plan.id} · {plan.decision} · {plan.sources.length} master{plan.sources.length === 1 ? "" : "s"}.
@@ -838,11 +596,6 @@ function ExportPanel() {
         <input type="checkbox" checked={originalsToo} onChange={(event) => setOriginalsToo(event.target.checked)} />
         Include the original files in the archive
       </label>
-      {exportBusy ? <button type="button" className="work-button" onClick={cancelExecution}>Cancel export</button> : null}
-      {hasStagedArchive ? <button type="button" className="work-button" onClick={() => void releaseArchive()}>Release staging file after download</button> : null}
-      <button type="button" className="work-button stage-on" disabled={!plan || exportBusy || hasStagedArchive} onClick={() => void execute({ includeOriginals: originalsToo })}>
-        Download
-      </button>
       {batch.exports.length ? (
         <ul className="text-sm text-muted">
           {batch.exports.map((item) => (
@@ -856,7 +609,7 @@ function ExportPanel() {
       <p className="text-sm text-muted">
         Host: in-browser edge fit (no OpenCV). Grok vision is optional and checked against the original. Output is one inverse sample per master, then a straight-alpha PNG. A browser may premultiply that file when displaying it.
       </p>
-    </section>
+    </form>
   );
 }
 
