@@ -95,3 +95,9 @@ Checked on this workspace:
 - Desktop browser smoke, synthetic fixture, passed, including the new viewport wording check, strict freeze, downloaded ZIP, independent verification, reload, and workspace reset. Not a physical phone.
 
 Not verified: physical Android after this correction, the original nine-photograph archive, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
+
+## Rejected search marks, after the phone screenshot
+
+The solid outline with the corner handles is the selected measurement. The dotted lines on the cloth were other rectangles the search considered and rejected, plus raw ridge samples. They were painted only while Evidence was on, with no label, so they read as a second boundary. They are still stored. They are no longer drawn. Edge numbers, when shown, are labeled as belonging to the solid outline.
+
+Not a new extraction. Not a physical retest. Not deployed until the platform ships this commit.

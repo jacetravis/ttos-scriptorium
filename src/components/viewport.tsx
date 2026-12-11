@@ -175,17 +175,8 @@ export function Viewport() {
     }
     ctx.save();
     ctx.globalAlpha = opacity * 0.45;
-    if (showDiagnostics && evidence) {
-      ctx.fillStyle = muted;
-      for (const point of evidence.overlayPoints) {
-        const s = toScreen(point);
-        ctx.fillRect(s.x - 1, s.y - 1, 2, 2);
-      }
-      ctx.globalAlpha = opacity * 0.45;
-      ctx.setLineDash([3, 5]);
-      for (const alternate of evidence.alternateQuads ?? []) strokeQuadScreen(ctx, alternate, toScreen, muted, 1);
-      ctx.setLineDash([]);
-    }
+    // Rejected search rectangles and raw ridge samples stay in the record.
+    // Painting them reads as a second boundary. The outline on screen is the selected measurement.
     for (const boundary of boundaries) {
       const draft = useScriptorium.getState().draft;
       const primaryId = draft ? primaryBoundary(draft).id : boundary.id;
@@ -426,7 +417,7 @@ export function Viewport() {
         </p>
       )}
       </div>
-      {activeId ? <div className="ss-viewport-status"><span>{title}</span><button type="button" className="ss-secondary" aria-pressed={showDiagnostics} onClick={()=>setShowDiagnostics(v=>!v)}>Evidence</button>{showDiagnostics&&<div className="flex flex-wrap gap-1">{EDGE_IDS.map(edge=>{const value=measured?shownEvidence?.support?.[edge]:null;return <span key={edge} className="edge-chip">{edge} {value==null||!Number.isFinite(value)?"not measured":value.toFixed(2)}</span>;})}</div>}</div>:null}
+      {activeId ? <div className="ss-viewport-status"><span>{title}</span><button type="button" className="ss-secondary" aria-pressed={showDiagnostics} onClick={()=>setShowDiagnostics(v=>!v)}>Evidence</button>{showDiagnostics&&<div className="flex flex-wrap gap-1">{EDGE_IDS.map(edge=>{const value=measured?shownEvidence?.support?.[edge]:null;return <span key={edge} className="edge-chip">{edge} {value==null||!Number.isFinite(value)?"not measured":value.toFixed(2)}</span>;})}<span>Scores belong to the solid outline.</span></div>}</div>:null}
       {activeId ? (
       <div className="ss-viewport-toolbar">
         <button type="button" className="work-button" onClick={() => setTool(tool === "pan" ? "corners" : "pan")}>
