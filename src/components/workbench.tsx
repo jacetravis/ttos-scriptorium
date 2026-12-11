@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { PreviewPlate, Viewport, WorkMeter } from "@/components/viewport.tsx";
-import { primaryBoundary, latestCandidate } from "@/lib/scriptorium/plan.ts";
+import { primaryBoundary, latestCandidate, batchDisposition } from "@/lib/scriptorium/plan.ts";
 import { detectionStale, geometryStale, useScriptorium, type Stage } from "@/lib/scriptorium/store.ts";
 import type { EdgeId } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
@@ -446,9 +446,13 @@ function ReviewPanel() {
   const selectSource = useScriptorium((s) => s.selectSource);
   const exclude = useScriptorium((s) => s.exclude);
   const activeId = useScriptorium((s) => s.activeId);
+  const summary = batchDisposition(batch);
   return (
     <section className="flex flex-col gap-3">
       <h2 className="font-display text-xl">Review</h2>
+      <p className="text-sm text-muted">
+        {summary.included} included · {summary.resolved} resolved · {summary.review} in review · {summary.invalid} invalid · {summary.excluded} excluded
+      </p>
       {batch.sources.map((source) => {
         const candidate = latestCandidate(batch, source.id);
         const excluded = batch.exclusions.includes(source.id);
@@ -479,6 +483,7 @@ function FinalizePanel() {
   const batch = useScriptorium((s) => s.batch);
   const draft = useScriptorium((s) => s.draft);
   const freeze = useScriptorium((s) => s.freeze);
+  const setComplement = useScriptorium((s) => s.setComplement);
   const [effort, setEffort] = useState(false);
   const blocked = detectionStale(batch, draft) || geometryStale(batch, draft);
   return (
@@ -487,6 +492,9 @@ function FinalizePanel() {
       <p className="text-sm text-muted">
         Freezing records the plan. It does not resample. Best effort can waive review holds, never invalid or self-intersecting geometry.
       </p>
+      <button type="button" className="work-button" onClick={setComplement}>
+        Add frame and interior masks
+      </button>
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={effort} onChange={(event) => setEffort(event.target.checked)} />
         Best-effort release

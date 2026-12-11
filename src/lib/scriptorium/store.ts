@@ -10,6 +10,8 @@ import { parseBoundaryCount } from "./boundaries.ts";
 import {
   activeRevision,
   analyzeBatch,
+  anchorFor,
+  anchorKey,
   blankBoundary,
   boundaryById,
   createRevision,
@@ -20,6 +22,7 @@ import {
   latestCandidate,
   normalizeBatch,
   normalizeRevision,
+  primaryBoundary,
   remeasureBatch,
   suggestAspect,
   tryFreeze,
@@ -109,6 +112,7 @@ type WorkState = {
   exclude: (id: string, excluded: boolean) => void;
   askVision: () => Promise<void>;
   freeze: (decision: "strict" | "best-effort") => void;
+  setComplement: () => void;
   execute: () => Promise<void>;
   showPreview: () => void;
   clearPreview: () => void;
@@ -268,6 +272,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           dropped = true;
           droppedIds.add(source.id);
           delete anchors[source.id];
+          for (const key of Object.keys(anchors)) if (key.startsWith(`${source.id}::`)) delete anchors[key];
         }
         present.push({
           ...source,
@@ -325,8 +330,12 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   setOpacity: (opacity) => set({ opacity }),
   setTool: (tool) => set({ tool }),
   selectSource: (id) => {
-    const candidate = latestCandidate(get().batch, id);
-    set({ activeId: id, liveQuad: candidate?.corners ? structuredClone(candidate.corners) : get().batch.anchors[id]?.quad ?? null });
+    const { batch, draft, activeBoundaryId } = get();
+    const boundaryId = activeBoundaryId ?? draft?.boundaries[0]?.id;
+    const primaryId = draft ? primaryBoundary(draft).id : boundaryId;
+    const anchor = draft && boundaryId && primaryId ? anchorFor(batch.anchors, id, boundaryId, primaryId) : undefined;
+    const candidate = boundaryId ? latestCandidate(batch, id, boundaryId) : latestCandidate(batch, id);
+    set({ activeId: id, liveQuad: anchor?.quad ?? candidate?.corners ?? null });
   },
   importFiles: async (files) => {
     const gen = workspaceGeneration;
@@ -477,8 +486,10 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   },
   acceptEstimate: () => {
     const { draft, activeId, batch } = get();
-    const original = activeId ? originals.get(activeId) : undefined;
-    const corners = activeId ? (batch.anchors[activeId]?.quad ?? latestCandidate(batch, activeId)?.corners) : null;
+    if (!draft || !activeId) return;
+    const original = originals.get(activeId);
+    const boundary = boundaryById(draft, get().activeBoundaryId);
+    const corners = anchorFor(batch.anchors, activeId, boundary.id, primaryBoundary(draft).id)?.quad ?? latestCandidate(batch, activeId)?.corners ?? null;
     if (!draft || !original || !corners) {
       set({ error: "Estimate needs a quadrilateral on the current image." });
       return;
@@ -519,8 +530,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const state = get();
     const gen = workspaceGeneration;
     if (!state.activeId || !state.draft) return;
-    const anchor = state.batch.anchors[state.activeId];
     const boundary = boundaryById(state.draft, state.activeBoundaryId);
+    const primaryId = primaryBoundary(state.draft).id;
+    const anchor = anchorFor(state.batch.anchors, state.activeId, boundary.id, primaryId);
     if ((anchor?.userAdjusted || boundary.locks.anchors) && !force) {
       set({
         error: "These anchors were adjusted by hand. They were not replaced. Choose Replace manual anchors to detect again.",
@@ -528,7 +540,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       return;
     }
     const anchors = { ...state.batch.anchors };
-    delete anchors[state.activeId];
+    delete anchors[anchorKey(state.activeId, boundary.id)];
+    if (boundary.id === primaryId) delete anchors[state.activeId];
     const committed = commit({ ...state.batch, anchors, frozen: null, exports: [], detectionFingerprint: null }, state.draft);
     set({ batch: committed.batch, draft: committed.draft, busy: "Detecting the boundary again", error: null });
     const proposals = new Map<string, Quad | null>();
@@ -572,8 +585,12 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     if (!activeId || !original || !draft) return;
     const quad = defaultQuad(original.raster.width, original.raster.height, draft.orientationTurns);
     const boundary = boundaryById(draft, get().activeBoundaryId);
-    const anchors = { ...get().batch.anchors, [activeId]: { quad, confirmed: false, userAdjusted: true } satisfies Anchor };
-    const nextBoundary = { ...boundary, locks: { ...boundary.locks, anchors: true }, corners: quad, cornerStatus: "manual" as const };
+    const anchors = { ...get().batch.anchors, [anchorKey(activeId, boundary.id)]: { quad, confirmed: false, userAdjusted: true } satisfies Anchor };
+    const referenceId = draft.sourceReferenceId ?? get().batch.referenceSourceId;
+    const onReference = activeId === referenceId;
+    const nextBoundary = onReference
+      ? { ...boundary, locks: { ...boundary.locks, anchors: true }, corners: quad, cornerStatus: "manual" as const }
+      : boundary;
     set({
       draft: { ...draft, boundaries: draft.boundaries.map((item) => (item.id === boundary.id ? nextBoundary : item)) },
       batch: { ...get().batch, anchors, frozen: null },
@@ -583,44 +600,53 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     });
   },
   confirmCorners: () => {
-    const { activeId, batch, liveQuad } = get();
-    if (!activeId || !liveQuad) return;
+    const { activeId, batch, liveQuad, draft } = get();
+    if (!activeId || !liveQuad || !draft) return;
+    const boundary = boundaryById(draft, get().activeBoundaryId);
     const anchors = {
       ...batch.anchors,
-      [activeId]: { quad: liveQuad, confirmed: true, userAdjusted: true },
+      [anchorKey(activeId, boundary.id)]: { quad: liveQuad, confirmed: true, userAdjusted: true },
     };
-    set({ batch: { ...batch, anchors }, note: "Corners explicitly confirmed. Invalid geometry still cannot be waived." });
+    set({ batch: { ...batch, anchors }, note: "Corners explicitly confirmed for this image and this boundary. Invalid geometry still cannot be waived." });
     remeasureNow(set, get);
   },
   moveCorner: (index, point, commitMove) => {
     const { activeId, batch, liveQuad, draft } = get();
-    const base = liveQuad ?? (activeId ? latestCandidate(batch, activeId)?.corners : null);
-    if (!activeId || !base) return;
+    if (!activeId || !draft) return;
+    const boundary = boundaryById(draft, get().activeBoundaryId);
+    const base = liveQuad ?? latestCandidate(batch, activeId, boundary.id)?.corners ?? null;
+    if (!base) return;
     const quad = base.map((corner, i) => (i === index ? { x: point.x, y: point.y } : { ...corner })) as Quad;
     set({ liveQuad: quad, selectedCorner: index });
-    if (!commitMove || !draft) return;
-    const boundary = boundaryById(draft, get().activeBoundaryId);
-    const nextBoundary = { ...boundary, locks: { ...boundary.locks, anchors: true }, corners: quad, cornerStatus: "manual" as const };
-    const anchors = { ...batch.anchors, [activeId]: { quad, confirmed: false, userAdjusted: true } };
+    if (!commitMove) return;
+    const referenceId = draft.sourceReferenceId ?? batch.referenceSourceId;
+    const onReference = activeId === referenceId;
+    const nextBoundary = onReference
+      ? { ...boundary, locks: { ...boundary.locks, anchors: true }, corners: quad, cornerStatus: "manual" as const }
+      : boundary;
+    const anchors = { ...batch.anchors, [anchorKey(activeId, boundary.id)]: { quad, confirmed: false, userAdjusted: true } };
     set({
       draft: { ...draft, boundaries: draft.boundaries.map((item) => (item.id === boundary.id ? nextBoundary : item)) },
       batch: { ...get().batch, anchors, frozen: null },
-      note: "Anchor moved. That is a manual adjustment, not a confirmation.",
+      note: onReference
+        ? "Anchor moved on the reference. Other images were not given these coordinates."
+        : "Anchor moved on this image only. The reference boundary was not changed.",
     });
     remeasureNow(set, get);
   },
   snapToEdges: () => {
     const { activeId, draft, liveQuad, batch } = get();
     const original = activeId ? originals.get(activeId) : undefined;
-    const quad = liveQuad ?? (activeId ? latestCandidate(batch, activeId)?.corners : null);
-    if (!activeId || !original || !draft || !quad) return;
+    if (!activeId || !original || !draft) return;
     const boundary = boundaryById(draft, get().activeBoundaryId);
+    const quad = liveQuad ?? latestCandidate(batch, activeId, boundary.id)?.corners ?? null;
+    if (!quad) return;
     const judged = judgeSnap(original.raster, quad, boundary.sensitivity, boundary.searchRadius || 8);
     if (!judged.accepted) {
       set({ error: judged.reasons.join(" "), note: "Previous anchor coordinates were kept." });
       return;
     }
-    const anchors = { ...batch.anchors, [activeId]: { quad: judged.quad, confirmed: false, userAdjusted: true } };
+    const anchors = { ...batch.anchors, [anchorKey(activeId, boundary.id)]: { quad: judged.quad, confirmed: false, userAdjusted: true } };
     set({
       liveQuad: judged.quad,
       batch: { ...batch, anchors, frozen: null },
@@ -705,7 +731,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ error: plan.reason });
       return;
     }
-    if (get().batch.anchors[activeId]?.userAdjusted || boundaryById(draft, get().activeBoundaryId).locks.anchors) {
+    const visionBoundary = boundaryById(draft, get().activeBoundaryId);
+    if (anchorFor(get().batch.anchors, activeId, visionBoundary.id, primaryBoundary(draft).id)?.userAdjusted || visionBoundary.locks.anchors) {
       set({ error: "Manual anchors are locked. The proposal was not applied." });
       return;
     }
@@ -719,8 +746,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ busy: null, batch: counted, error: located.detail ?? "No geometric proposal was returned." });
       return;
     }
-    const boundary = boundaryById(draft, get().activeBoundaryId);
-    const judged = judgeSnap(original.raster, located.quad, boundary.sensitivity, boundary.searchRadius || 8);
+    const judged = judgeSnap(original.raster, located.quad, visionBoundary.sensitivity, visionBoundary.searchRadius || 8);
     if (!judged.accepted) {
       set({
         busy: null,
@@ -729,13 +755,33 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       });
       return;
     }
-    const anchors = { ...counted.anchors, [activeId]: { quad: judged.quad, confirmed: false, userAdjusted: false } };
+    const anchors = { ...counted.anchors, [anchorKey(activeId, visionBoundary.id)]: { quad: judged.quad, confirmed: false, userAdjusted: false } };
     set({
       liveQuad: judged.quad,
       busy: null,
       batch: { ...counted, anchors },
       note: "Proposal snapped to edges in the original. Raw model coordinates were not stored as truth, and this is not a confirmation.",
     });
+  },
+  setComplement: () => {
+    const { draft, batch } = get();
+    if (!draft) return;
+    const measured = draft.boundaries.filter((boundary) => boundary.corners);
+    if (measured.length < 2) {
+      set({ error: "A complement needs two boundaries with corners. Nothing was added." });
+      return;
+    }
+    const ordered = measured.slice().sort((a, b) => Math.abs((b.corners![2].x - b.corners![0].x) * (b.corners![2].y - b.corners![0].y)) - Math.abs((a.corners![2].x - a.corners![0].x) * (a.corners![2].y - a.corners![0].y)));
+    const layers = [
+      { id: "layer-frame", role: "frame", boundaryId: ordered[0].id, enabled: true },
+      { id: "layer-interior", role: "interior", boundaryId: ordered[ordered.length - 1].id, enabled: true },
+    ];
+    set({
+      draft: { ...draft, layers },
+      batch: { ...batch, frozen: null, exports: [] },
+      note: "Frame and interior are masks on one master. Freeze, then execute. The photograph was not resampled.",
+    });
+    remeasureNow(set, get);
   },
   freeze: (decision) => {
     const result = tryFreeze(get().batch, decision);
@@ -853,11 +899,14 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     });
   },
   selectBoundary: (id) => {
-    const draft = get().draft;
+    const { draft, batch, activeId } = get();
     if (!draft) return;
     const boundary = draft.boundaries.find((item) => item.id === id);
     if (!boundary) return;
-    set({ activeBoundaryId: id, liveQuad: boundary.corners ? structuredClone(boundary.corners) : get().liveQuad });
+    const primaryId = primaryBoundary(draft).id;
+    const anchor = activeId ? anchorFor(batch.anchors, activeId, id, primaryId) : undefined;
+    const candidate = activeId ? latestCandidate(batch, activeId, id) : null;
+    set({ activeBoundaryId: id, liveQuad: anchor?.quad ?? candidate?.corners ?? null, selectedCorner: -1 });
   },
   addBoundary: () => {
     const draft = get().draft;
@@ -956,7 +1005,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
             );
         if (gen !== workspaceGeneration || result.cancelled) return;
         const next = applyUnlocked(item, result);
-        const locked = next.locks.anchors || !!batch.anchors[referenceId]?.userAdjusted;
+        const locked = next.locks.anchors || !!anchorFor(batch.anchors, referenceId, item.id, current.boundaries[0]?.id ?? item.id)?.userAdjusted;
         if (!locked && result.detection.corners) {
           next.corners = result.detection.corners;
           next.cornerStatus = result.detection.confident ? "direct" : "uncertain";
@@ -996,7 +1045,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     );
     if (gen !== workspaceGeneration || result.cancelled) return;
     const nextBoundary = applyUnlocked(boundary, result);
-    const lockedAnchors = nextBoundary.locks.anchors || !!batch.anchors[referenceId]?.userAdjusted;
+    const lockedAnchors = nextBoundary.locks.anchors || !!anchorFor(batch.anchors, referenceId, boundary.id, primaryBoundary(draft).id)?.userAdjusted;
     if (!lockedAnchors && result.detection.corners) {
       nextBoundary.corners = result.detection.corners;
       nextBoundary.cornerStatus = result.detection.confident ? "direct" : "uncertain";
@@ -1004,7 +1053,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const nextDraft = { ...draft, boundaries: draft.boundaries.map((item) => (item.id === boundary.id ? nextBoundary : item)) };
     const anchors = { ...batch.anchors };
     if (!lockedAnchors && result.detection.corners) {
-      anchors[referenceId] = { quad: result.detection.corners, confirmed: false, userAdjusted: false };
+      anchors[anchorKey(referenceId, boundary.id)] = { quad: result.detection.corners, confirmed: false, userAdjusted: false };
     }
     const committed = commit({ ...batch, anchors, frozen: null, exports: [], detectionFingerprint: null }, nextDraft);
     let analyzed: Awaited<ReturnType<typeof analyzeBatch>> | null = null;

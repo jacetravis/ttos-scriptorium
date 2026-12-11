@@ -79,6 +79,14 @@ export type BoundaryDef = {
   overlayColor: string;
 };
 
+export type LayerDef = {
+  id: string;
+  role: string;
+  /** Boundary included in this mask. Listed outer to inner across the stack. */
+  boundaryId: string;
+  enabled: boolean;
+};
+
 export type AspectMode = "unset" | "known" | "estimated";
 
 export type AspectSetting = {
@@ -101,6 +109,10 @@ export type CalibrationRevision = {
   aspect: AspectSetting;
   /** Extra quarter-turns applied after the uppermost-edge rule. */
   orientationTurns: 0 | 1 | 2 | 3;
+  /** Review tolerance for one corner in a shared plane. Not a physical measurement. */
+  angularToleranceDeg: number;
+  /** Empty means the corrected master only. Masks do not change analysis. */
+  layers: LayerDef[];
   createdAt: string;
 };
 
@@ -216,6 +228,8 @@ export type FrozenSource = {
   contour: Point[] | null;
   warnings: string[];
   uncertain: boolean;
+  /** Canvas-space masks. Derived from the same master. Empty keeps a single file. */
+  layers?: Array<{ role: string; polygon: Point[] }>;
 };
 
 export type FrozenPlan = {

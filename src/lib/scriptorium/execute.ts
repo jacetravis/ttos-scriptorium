@@ -1,4 +1,5 @@
 import { outputFilename, sha256Hex } from "./io.ts";
+import { carveLayers } from "./layers.ts";
 import { quadIssues } from "./geometry.ts";
 import { resampleMaster, telemetry } from "./resample.ts";
 import type { BatchState, ExportResult, FrozenPlan, Raster } from "./types.ts";
@@ -60,6 +61,29 @@ export async function executeFrozenPlan(
       pngBytes,
       raster,
     });
+    const regions = (item.layers ?? []).filter((layer) => layer.polygon.length >= 3);
+    if (regions.length) {
+      const carved = carveLayers(raster, regions.map((layer) => layer.polygon));
+      for (let index = 0; index < regions.length; index++) {
+        const layerRaster = carved[index];
+        const layerBytes = await encodePng(layerRaster);
+        const layerName = outputFilename(original.filename, item.sourceId, regions[index].role);
+        outputs.push({
+          planId: plan.id,
+          sourceId: item.sourceId,
+          role: regions[index].role,
+          filename: `${regions[index].role}/${layerName}`,
+          width: layerRaster.width,
+          height: layerRaster.height,
+          sha256: await sha256Hex(layerBytes),
+          status: "verified",
+          uncertain: item.uncertain || plan.decision === "best-effort",
+          warnings: ["Cut from the corrected master by mask. The original was not resampled again."],
+          pngBytes: layerBytes,
+          raster: layerRaster,
+        });
+      }
+    }
   }
   return { outputs, finalResamples: telemetry.finalResamples - before };
 }
@@ -71,7 +95,7 @@ export function attachExports(batch: BatchState, outputs: ExportResult[]): Batch
     phase: "exported",
     instrumentation: {
       ...batch.instrumentation,
-      finalResamples: batch.instrumentation.finalResamples + outputs.length,
+      finalResamples: batch.instrumentation.finalResamples + outputs.filter((item) => item.role === "corrected-master").length,
       outputFilesWritten: batch.instrumentation.outputFilesWritten + outputs.length,
     },
   };

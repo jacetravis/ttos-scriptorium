@@ -4,12 +4,13 @@ import test from "node:test";
 import { PNG } from "pngjs";
 import { detectOuterBoundary, detectReporting, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
 import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
-import { augmentDetection, relateQuads } from "../src/lib/scriptorium/cooperate.ts";
+import { augmentDetection, cohortScales, relateQuads } from "../src/lib/scriptorium/cooperate.ts";
 import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
 import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
 import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
 import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
+import { carveLayers, compositePartition, rgbaEqual } from "../src/lib/scriptorium/layers.ts";
 import {
   applyH,
   canonicalizeQuad,
@@ -35,13 +36,17 @@ import {
 import {
   activeRevision,
   analyzeBatch,
+  anchorFor,
+  anchorKey,
   blankAspect,
   blankBoundary,
+  batchDisposition,
   createRevision,
   detectionFingerprint,
   emptyBatch,
   knownAspect,
   latestCandidate,
+  materializeBoundaries,
   remeasureBatch,
   tryFreeze,
 } from "../src/lib/scriptorium/plan.ts";
@@ -1175,6 +1180,196 @@ test("count two searches around a measured boundary and count one does not", () 
   const extra = several.ranked.find((item) => item.quad !== outer);
   assert.ok(extra);
   assert.ok(extra.minSupport >= 0.3);
+});
+
+test("editing one source boundary does not rewrite another boundary or another source", () => {
+  const revision = createRevision("a", null);
+  revision.boundaries = [
+    { ...blankBoundary(1), id: "b1", corners: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 80 }, { x: 0, y: 80 }] },
+    { ...blankBoundary(2), id: "b2", corners: [{ x: 10, y: 10 }, { x: 40, y: 10 }, { x: 40, y: 30 }, { x: 10, y: 30 }] },
+  ];
+  const anchors: Record<string, { quad: Quad; confirmed: boolean; userAdjusted: boolean }> = {};
+  const moved = [
+    { x: 12, y: 12 },
+    { x: 42, y: 12 },
+    { x: 42, y: 34 },
+    { x: 12, y: 34 },
+  ] as Quad;
+  anchors[anchorKey("source-a", "b2")] = { quad: moved, confirmed: false, userAdjusted: true };
+  assert.equal(anchorFor(anchors, "source-a", "b1", "b1"), undefined);
+  assert.equal(anchorFor(anchors, "source-b", "b2", "b1"), undefined);
+  assert.equal(anchorFor(anchors, "source-a", "b2", "b1")?.quad[0].x, 12);
+  assert.equal(revision.boundaries[0].corners?.[0].x, 0);
+  assert.equal(revision.boundaries[1].corners?.[0].x, 10);
+});
+
+test("a missing middle slot keeps its id instead of sliding later boundaries forward", () => {
+  const revision = createRevision(null, null);
+  const rect = (inset: number): Quad => [
+    { x: inset, y: inset },
+    { x: 200 - inset, y: inset },
+    { x: 200 - inset, y: 300 - inset },
+    { x: inset, y: 300 - inset },
+  ];
+  revision.boundaries = [0, 20, 40, 60, 80].map((inset, index) => ({ ...blankBoundary(index + 1), corners: rect(inset) }));
+  const found = [0, 40, 80].map((inset, index) => ({
+    index,
+    quad: rect(inset),
+    status: "direct" as const,
+    support: 0.8,
+    minSupport: 0.6,
+    residual: 1,
+    quality: 0.8,
+    reason: "measured",
+  }));
+  const next = materializeBoundaries(revision, { found, expected: 5, present: 3, unresolved: 2, extras: 0, note: "" }, { quad: rect(0), locked: false });
+  assert.deepEqual(next.boundaries.map((boundary) => boundary.id), ["b1", "b2", "b3", "b4", "b5"]);
+  assert.equal(next.boundaries[1].corners, null);
+  assert.equal(next.boundaries[3].corners, null);
+  assert.ok(next.boundaries[2].corners);
+  assert.equal(next.boundaries[2].cornerStatus, "direct");
+});
+
+test("two unrelated quads are not forced into an exact pair", () => {
+  const left = {
+    quad: [{ x: 10, y: 10 }, { x: 80, y: 12 }, { x: 78, y: 90 }, { x: 12, y: 88 }] as Quad,
+    support: 0.9,
+    minSupport: 0.8,
+    residual: 1,
+    quality: 0.95,
+  };
+  const right = {
+    quad: [{ x: 200, y: 10 }, { x: 280, y: 12 }, { x: 276, y: 90 }, { x: 202, y: 88 }] as Quad,
+    support: 0.9,
+    minSupport: 0.8,
+    residual: 1,
+    quality: 0.9,
+  };
+  const set = selectBoundarySet([left, right], { mode: "exact", count: 2 }, 320, 160);
+  assert.equal(set.present, 1);
+  assert.equal(set.unresolved, 1);
+});
+
+test("complementary layers recompose the master and do not resample", async () => {
+  const width = 6;
+  const height = 5;
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 4;
+      data[offset] = 20 + x * 10;
+      data[offset + 1] = 30 + y * 8;
+      data[offset + 2] = x * y * 3;
+      data[offset + 3] = x === 0 ? 128 : 255;
+    }
+  }
+  const master = { width, height, data };
+  const outer = [
+    { x: 0, y: 0 },
+    { x: width, y: 0 },
+    { x: width, y: height },
+    { x: 0, y: height },
+  ];
+  const inner = [
+    { x: 2, y: 1 },
+    { x: 5, y: 1 },
+    { x: 5, y: 4 },
+    { x: 2, y: 4 },
+  ];
+  const layers = carveLayers(master, [outer, inner]);
+  const owners = new Uint8Array(width * height);
+  for (let index = 0; index < owners.length; index++) {
+    const frame = layers[0].data[index * 4 + 3] > 0 ? 1 : 0;
+    const hole = layers[1].data[index * 4 + 3] > 0 ? 1 : 0;
+    assert.equal(frame + hole, 1);
+    owners[index] = frame + hole;
+  }
+  assert.equal(rgbaEqual(compositePartition(layers), master), true);
+  resetTelemetry();
+  const encode = async (raster: Raster) => raster.data;
+  const frozen = {
+    id: "plan-layers",
+    decision: "strict" as const,
+    createdAt: new Date().toISOString(),
+    profileRevisionId: "cal",
+    detectionFingerprint: "x",
+    waivedGates: [],
+    sources: [
+      {
+        sourceId: "src",
+        sha256: "abc",
+        candidateId: "c",
+        corners: outer as Quad,
+        homography: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+        inverseHomography: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+        canvas: { width, height, x0: 0, y0: 0 },
+        contourPolicy: "rectangular" as const,
+        contour: null,
+        warnings: [],
+        uncertain: false,
+        layers: [
+          { role: "frame", polygon: outer },
+          { role: "interior", polygon: inner },
+        ],
+      },
+    ],
+  };
+  const executed = await executeFrozenPlan(frozen, new Map([["src", { raster: master, filename: "card.png", sha256: "abc" }]]), encode);
+  assert.equal(executed.finalResamples, 1);
+  assert.equal(telemetry.finalResamples, 1);
+  assert.equal(executed.outputs.length, 3);
+  assert.equal(executed.outputs[1].filename.startsWith("frame/"), true);
+  assert.equal(rgbaEqual(compositePartition([executed.outputs[1].raster, executed.outputs[2].raster]), executed.outputs[0].raster), true);
+});
+
+test("a cohort baseline ignores inferred rows and does not depend on order", () => {
+  const rows = [
+    { sourceId: "b", outerArea: 100, innerArea: 25, confident: true, provenance: "direct" },
+    { sourceId: "a", outerArea: 100, innerArea: 36, confident: true, provenance: "direct" },
+    { sourceId: "c", outerArea: 100, innerArea: 4, confident: true, provenance: "inferred" },
+  ];
+  const forward = cohortScales(rows);
+  const backward = cohortScales([...rows].reverse());
+  assert.equal(forward.ok, true);
+  assert.equal(backward.ok, true);
+  if (forward.ok && backward.ok) assert.deepEqual(forward.scales, backward.scales);
+  assert.equal(cohortScales([rows[0]]).ok, false);
+});
+
+test("batch disposition counts invalid geometry separately from review", () => {
+  const batch = emptyBatch();
+  batch.sources = [
+    { id: "a", filename: "a.png", sha256: "a", byteLength: 1, width: 2, height: 2, exifOrientation: 1, orientationMapping: "", viewTurns: 0, orientationPipeline: "", importOrder: 1 },
+    { id: "b", filename: "b.png", sha256: "b", byteLength: 1, width: 2, height: 2, exifOrientation: 1, orientationMapping: "", viewTurns: 0, orientationPipeline: "", importOrder: 2 },
+  ];
+  batch.exclusions = ["b"];
+  batch.candidates = [
+    {
+      id: "c",
+      sourceId: "a",
+      boundaryId: "b1",
+      profileRevisionId: "r",
+      pass: 1,
+      corners: null,
+      userAdjusted: false,
+      homography: null,
+      inverseHomography: null,
+      aspectProvenance: "unset",
+      referenceSize: null,
+      canvas: null,
+      coverage: null,
+      contour: null,
+      cornerRadiusPx: null,
+      score: { version: "scriptorium-evidence-1", components: { edgeSupport: null, sampleSeparation: null, residual: null, coverage: null, consistency: null }, aggregate: null, note: "" },
+      gates: [{ id: "geometry-valid", level: "mandatory", pass: false, detail: "missing" }],
+      resolved: false,
+      warnings: [],
+    },
+  ];
+  const summary = batchDisposition(batch);
+  assert.equal(summary.excluded, 1);
+  assert.equal(summary.invalid, 1);
+  assert.equal(summary.resolved, 0);
 });
 
 test("the loupe stays wide while a corner travels and leans in once it is held", () => {

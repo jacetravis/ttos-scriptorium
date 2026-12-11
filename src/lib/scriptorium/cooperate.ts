@@ -1,7 +1,7 @@
 import { measureEdges, snapQuadToRidges, type Detection, type RankedQuad } from "./detect.ts";
 import { applyH, centroid, dist, homography, pointInPoly, polygonArea, quadIssues } from "./geometry.ts";
 import type { BoundaryExpectation, EdgeId, Point, Quad, Raster } from "./types.ts";
-import { EDGE_IDS } from "./types.ts";
+import { BOUNDARY_COUNT_MAX, EDGE_IDS } from "./types.ts";
 
 export const BOUNDARY_COLORS = ["#d4a574", "#7fbfa4", "#d08a8a", "#8eadd4", "#d2c48a", "#c3a0d4", "#e0b36a", "#9ec4c4"];
 
@@ -12,8 +12,9 @@ export type QuadRelation = {
   /** Rectified-pixel gaps from the inner edge to the outer edge. Null when neither contains the other. */
   margins: Record<EdgeId, number> | null;
   centerOffset: number;
-  /** Mean absolute departure from a right angle, in the larger boundary's own plane. Degrees. */
   angularDisagreement: number;
+  /** Largest single corner's departure from a right angle, in the larger boundary's plane. */
+  maxCornerDeg: number;
   scale: number;
   samePlane: boolean;
   note: string;
@@ -59,21 +60,24 @@ export function relateQuads(a: Quad, b: Quad): QuadRelation {
   const mappedOuter = H ? target : null;
   const mappedInner = H ? (inner.map((point) => applyH(H, point)) as Quad) : null;
   let angular = 180;
+  let maxCorner = 180;
   if (mappedInner && quadIssues(mappedInner).length === 0) {
-    angular = mappedInner.reduce((sum, point, index) => {
+    const corners = mappedInner.map((point, index) => {
       const prev = mappedInner[(index + 3) % 4];
       const next = mappedInner[(index + 1) % 4];
-      return sum + Math.abs(angleAt(prev, point, next) - 90);
-    }, 0) / 4;
+      return Math.abs(angleAt(prev, point, next) - 90);
+    });
+    angular = corners.reduce((sum, value) => sum + value, 0) / 4;
+    maxCorner = Math.max(...corners);
   }
   const centerOffset = mappedInner && mappedOuter ? dist(centroid(mappedInner), centroid(mappedOuter)) / Math.max(1, dist(mappedOuter[0], mappedOuter[2])) : 1;
   const margins = mappedInner && mappedOuter && (containment === "contains" || containment === "inside") ? marginRecord(mappedOuter, mappedInner) : null;
   const scale = areaA > 1 ? Math.min(areaA, areaB) / Math.max(areaA, areaB) : 0;
   const samePlane = angular < 14 && (containment === "contains" || containment === "inside" || centerOffset < 0.22);
   const note = samePlane
-    ? `${containment} on one plane. Angular disagreement ${angular.toFixed(1)}°. Center offset ${(centerOffset * 100).toFixed(0)}% of the diagonal.${margins ? ` Margins ${EDGE_IDS.map((edge) => margins[edge].toFixed(1)).join(", ")} px.` : ""}`
-    : `${containment}, not forced onto one plane. Angular disagreement ${angular.toFixed(1)}°.`;
-  return { containment, margins, centerOffset, angularDisagreement: angular, scale, samePlane, note };
+    ? `${containment} on one plane. Mean angular disagreement ${angular.toFixed(1)}°, worst corner ${maxCorner.toFixed(1)}°. Center offset ${(centerOffset * 100).toFixed(0)}% of the diagonal.${margins ? ` Margins ${EDGE_IDS.map((edge) => margins[edge].toFixed(1)).join(", ")} px.` : ""} These are projective, not a calibrated physical distance.`
+    : `${containment}, not forced onto one plane. Mean angular disagreement ${angular.toFixed(1)}°, worst corner ${maxCorner.toFixed(1)}°.`;
+  return { containment, margins, centerOffset, angularDisagreement: angular, maxCornerDeg: maxCorner, scale, samePlane, note };
 }
 
 function overlaps(a: Quad, b: Quad): boolean {
@@ -138,32 +142,40 @@ function combinations<T>(items: T[], count: number): T[][] {
   return found;
 }
 
-/** Pick a geometrically compatible subset. Count decides the combination, not a later trim of unrelated winners. */
+function groupCompatible(group: RankedQuad[]): boolean {
+  for (let i = 0; i < group.length; i++) {
+    for (let j = i + 1; j < group.length; j++) if (pairScore(group[i].quad, group[j].quad) <= -0.2) return false;
+  }
+  return true;
+}
+
+/** Largest compatible subset up to the requested count. An incompatible pair is not forced in to fill the count. */
 export function chooseCompatible(pool: RankedQuad[], expectation: BoundaryExpectation): RankedQuad[] {
   if (!pool.length) return [];
   if (expectation.mode === "exact" && expectation.count === 1) return [pool[0]];
-  const capped = pool.slice(0, 7);
-  if (expectation.mode === "discover") {
-    const kept: RankedQuad[] = [];
-    for (const choice of capped) {
-      if (!kept.length || kept.every((item) => pairScore(item.quad, choice.quad) > -0.2)) kept.push(choice);
+  const capped = pool.slice(0, BOUNDARY_COUNT_MAX);
+  const limit = expectation.mode === "discover" ? capped.length : Math.min(expectation.count, capped.length);
+  let best: RankedQuad[] = [];
+  for (let size = limit; size >= 1; size--) {
+    let winner: RankedQuad[] | null = null;
+    let winnerScore = -Infinity;
+    for (const group of combinations(capped, size)) {
+      if (!groupCompatible(group)) continue;
+      const score = combinationScore(group);
+      if (score > winnerScore) {
+        winner = group;
+        winnerScore = score;
+      }
     }
-    return kept;
-  }
-  const size = Math.min(expectation.count, capped.length);
-  let best = capped.slice(0, size);
-  let bestScore = combinationScore(best);
-  for (const group of combinations(capped, size)) {
-    const score = combinationScore(group);
-    if (score > bestScore) {
-      best = group;
-      bestScore = score;
+    if (winner) {
+      best = winner;
+      break;
     }
   }
-  if (expectation.mode === "minimum") {
+  if (expectation.mode === "minimum" || expectation.mode === "discover") {
     for (const choice of capped) {
       if (best.includes(choice)) continue;
-      if (best.every((item) => pairScore(item.quad, choice.quad) > -0.15)) best.push(choice);
+      if (best.every((item) => pairScore(item.quad, choice.quad) > -0.2)) best.push(choice);
     }
   }
   return best;
@@ -188,10 +200,11 @@ function distinct(quad: Quad, others: Quad[], diagonal: number): boolean {
  * Search the original pixels around an already measured boundary.
  * A scale or nudge is only a place to look. It is kept only when the edges there are measured.
  */
-export function seekAround(raster: Raster, anchor: Quad, sensitivity: number, reach: number): RankedQuad[] {
+export function seekAround(raster: Raster, anchor: Quad, sensitivity: number, reach: number, scales?: number[]): RankedQuad[] {
   if (quadIssues(anchor).length) return [];
   const diagonal = Math.hypot(raster.width, raster.height) || 1;
-  const predictions = [0.5, 0.62, 0.74, 0.86, 0.94, 1.12, 1.28].map((factor) => scaleAbout(anchor, factor));
+  const factors = scales?.length ? scales : [0.5, 0.62, 0.74, 0.86, 0.94, 1.12, 1.28];
+  const predictions = factors.map((factor) => scaleAbout(anchor, factor));
   const found: RankedQuad[] = [];
   const accepted: Quad[] = [anchor];
   for (const prediction of predictions) {
@@ -213,9 +226,14 @@ export function seekAround(raster: Raster, anchor: Quad, sensitivity: number, re
   return found;
 }
 
-export function augmentDetection(raster: Raster, detection: Detection, expectation: BoundaryExpectation | null | undefined): Detection {
+export function augmentDetection(
+  raster: Raster,
+  detection: Detection,
+  expectation: BoundaryExpectation | null | undefined,
+  scales?: number[],
+): Detection {
   if (!expectation || (expectation.mode === "exact" && expectation.count <= 1) || !detection.corners) return detection;
-  const extra = seekAround(raster, detection.corners, 28, 10);
+  const extra = seekAround(raster, detection.corners, 28, 10, scales);
   if (!extra.length) return detection;
   const ranked = detection.ranked.slice();
   for (const choice of extra) {
@@ -227,6 +245,26 @@ export function augmentDetection(raster: Raster, detection: Detection, expectati
     ...detection,
     ranked,
     alternateQuads: ranked.slice(1, 4).map((item) => item.quad),
-    warnings: [...detection.warnings, `Searched ${extra.length} additional boundar${extra.length === 1 ? "y" : "ies"} around the measured one. Unsupported predictions were discarded.`],
+    warnings: [...detection.warnings, `Searched ${extra.length} additional boundar${extra.length === 1 ? "y" : "ies"} around the measured one${scales?.length ? " using the cohort scale" : ""}. Unsupported predictions were discarded.`],
   };
+}
+
+export type CohortRow = {
+  sourceId: string;
+  outerArea: number;
+  innerArea: number;
+  confident: boolean;
+  provenance: string;
+};
+
+/** Dimensionless inner/outer scale. Raw coordinates are not averaged. Inferred rows are ignored. */
+export function cohortScales(rows: CohortRow[]): { ok: true; scales: number[] } | { ok: false; reason: string } {
+  const usable = rows.filter((row) => row.confident && row.provenance !== "inferred" && row.outerArea > 1 && row.innerArea > 1);
+  if (usable.length < 2) return { ok: false, reason: "Fewer than two reliable observations. No cohort baseline was used." };
+  const ratios = usable.map((row) => Math.sqrt(row.innerArea / row.outerArea)).sort((a, b) => a - b);
+  const mid = ratios.length % 2 ? ratios[(ratios.length - 1) / 2] : (ratios[ratios.length / 2 - 1] + ratios[ratios.length / 2]) / 2;
+  if (!Number.isFinite(mid) || mid <= 0.2 || mid >= 0.98) {
+    return { ok: false, reason: "The cohort scale was not a usable inset. Independent measurements were kept." };
+  }
+  return { ok: true, scales: [Number(mid.toFixed(4))] };
 }

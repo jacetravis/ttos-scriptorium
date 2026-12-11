@@ -111,10 +111,13 @@ export function zipStore(files: Array<{ name: string; data: Uint8Array }>): Uint
   return concat([...parts, centralBlob, end]);
 }
 
+/** One optional role directory, then a file name. Parent traversal collapses to the file name. */
 export function sanitizeZipName(name: string): string {
-  const base = name.split(/[/\\]/).pop() ?? "file";
-  const clean = base.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || "file";
-  return clean.slice(0, 120);
+  const raw = name.split(/[/\\]/).filter(Boolean);
+  const dangerous = raw.some((part) => part === ".." || part === "." || part.startsWith("\\"));
+  const kept = dangerous || raw.length < 2 ? raw.slice(-1) : raw.slice(-2);
+  const clean = kept.map((part) => part.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || "file");
+  return clean.join("/").slice(0, 160);
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array {

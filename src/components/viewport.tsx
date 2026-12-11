@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { applyH, canonicalToView, fitView, screenToSource, sourceToScreen, viewDimensions, viewToCanonical, type View } from "@/lib/scriptorium/geometry.ts";
 import { getOriginal, getPreviewRaster, useScriptorium } from "@/lib/scriptorium/store.ts";
-import { latestCandidate } from "@/lib/scriptorium/plan.ts";
+import { anchorFor, latestCandidate, primaryBoundary } from "@/lib/scriptorium/plan.ts";
 import { registerBitmapClear } from "@/lib/scriptorium/caches.ts";
 import type { BoundaryDef, EdgeId, Point, Quad } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
@@ -128,7 +128,7 @@ export function Viewport() {
     ctx.imageSmoothingEnabled = view.scale < 1.2;
     drawPhotograph(ctx, bitmap, view, viewTurns, original.raster.width, original.raster.height);
     const evidence = batch.evidence.filter((item) => item.sourceId === activeId).at(-1);
-    const quad = useScriptorium.getState().liveQuad ?? evidence?.corners ?? null;
+    const quad = useScriptorium.getState().liveQuad;
     const brass = cssVar("--color-brass", "#d4a574");
     const paper = cssVar("--color-fg", "#ebe4d6");
     const muted = cssVar("--color-muted", "#9c9384");
@@ -162,11 +162,17 @@ export function Viewport() {
       ctx.setLineDash([]);
     }
     for (const boundary of boundaries) {
-      if (!boundary.corners || !boundary.enabled || boundary.visible === false) continue;
-      const same = quad && boundary.corners.every((point, index) => Math.abs(point.x - quad[index].x) < 0.5 && Math.abs(point.y - quad[index].y) < 0.5);
+      const draft = useScriptorium.getState().draft;
+      const primaryId = draft ? primaryBoundary(draft).id : boundary.id;
+      const observed =
+        (activeId && draft ? anchorFor(batch.anchors, activeId, boundary.id, primaryId)?.quad : undefined) ??
+        (activeId ? latestCandidate(batch, activeId, boundary.id)?.corners : null) ??
+        boundary.corners;
+      if (!observed || !boundary.enabled || boundary.visible === false) continue;
+      const same = quad && observed.every((point, index) => Math.abs(point.x - quad[index].x) < 0.5 && Math.abs(point.y - quad[index].y) < 0.5);
       if (same) continue;
       ctx.setLineDash(boundary.cornerStatus === "extra" || boundary.cornerStatus === "uncertain" || boundary.cornerStatus === "inferred" ? [4, 4] : []);
-      strokeQuadScreen(ctx, boundary.corners, toScreen, boundary.overlayColor || brass, 1.75);
+      strokeQuadScreen(ctx, observed, toScreen, boundary.overlayColor || brass, 1.75);
       ctx.setLineDash([]);
     }
     ctx.globalAlpha = opacity;
