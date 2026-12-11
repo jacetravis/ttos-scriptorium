@@ -23,6 +23,10 @@ export function Workbench() {
   const error = useScriptorium((s) => s.error);
   const note = useScriptorium((s) => s.note);
   const batch = useScriptorium((s) => s.batch);
+  const resetPrompt = useScriptorium((s) => s.resetPrompt);
+  const requestReset = useScriptorium((s) => s.requestReset);
+  const cancelReset = useScriptorium((s) => s.cancelReset);
+  const resetWorkspace = useScriptorium((s) => s.resetWorkspace);
 
   useEffect(() => {
     if (!restored) void boot();
@@ -36,9 +40,14 @@ export function Workbench() {
             <p className="font-display text-2xl leading-none">The Scriptorium</p>
             <p className="mt-1 text-sm text-muted">Geometric extraction. Originals stay untouched until you execute.</p>
           </div>
-          <p className="hidden text-sm text-muted sm:block">
-            {batch.instrumentation.finalResamples} final resamples · {batch.instrumentation.analysisPasses} passes
-          </p>
+          <div className="flex items-center gap-3">
+            <button type="button" className="work-button" onClick={() => requestReset()}>
+              Start over
+            </button>
+            <p className="hidden text-sm text-muted sm:block">
+              {batch.instrumentation.finalResamples} final resamples · {batch.instrumentation.analysisPasses} passes
+            </p>
+          </div>
         </div>
         <nav className="mt-3 flex gap-2 overflow-x-auto" aria-label="Stages">
           {stages.map((item) => (
@@ -52,6 +61,21 @@ export function Workbench() {
             </button>
           ))}
         </nav>
+        {resetPrompt ? (
+          <div className="mt-3 flex flex-col gap-2 border border-line p-3">
+            <p className="text-sm">
+              Clear all uploaded images, calibration settings, analysis and results from this Scriptorium workspace? This cannot be undone. Files on your device and previously downloaded exports will not be deleted.
+            </p>
+            <div className="flex gap-2">
+              <button type="button" className="work-button" onClick={() => void resetWorkspace()}>
+                Clear workspace
+              </button>
+              <button type="button" className="work-button" onClick={() => cancelReset()}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : null}
       </header>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Viewport />
@@ -154,15 +178,83 @@ function CalibratePanel() {
   const askVision = useScriptorium((s) => s.askVision);
   const removeSample = useScriptorium((s) => s.removeSample);
   const visionConfigured = useScriptorium((s) => s.visionConfigured);
+  const visionConsent = useScriptorium((s) => s.visionConsent);
+  const setVisionConsent = useScriptorium((s) => s.setVisionConsent);
+  const setExpectation = useScriptorium((s) => s.setExpectation);
+  const autoCalibrate = useScriptorium((s) => s.autoCalibrate);
+  const undoCalibration = useScriptorium((s) => s.undoCalibration);
+  const resetCalibration = useScriptorium((s) => s.resetCalibration);
+  const selectBoundary = useScriptorium((s) => s.selectBoundary);
+  const toggleLock = useScriptorium((s) => s.toggleLock);
+  const activeBoundaryId = useScriptorium((s) => s.activeBoundaryId);
+  const redetectForce = useScriptorium((s) => s.redetect);
   const [width, setWidth] = useState("2");
   const [height, setHeight] = useState("3");
+  const [countText, setCountText] = useState(String(useScriptorium.getState().draft?.expectation.count ?? 1));
   if (!draft) return <p className="text-sm text-muted">Import an image first.</p>;
-  const boundary = primaryBoundary(draft);
+  const boundary = draft.boundaries.find((item) => item.id === activeBoundaryId) ?? primaryBoundary(draft);
   const candidate = activeId ? latestCandidate(batch, activeId) : null;
   const evidence = activeId ? batch.evidence.filter((item) => item.sourceId === activeId).at(-1) : null;
   const source = batch.sources.find((item) => item.id === activeId);
   return (
     <section className="flex flex-col gap-4">
+      <h2 className="font-display text-xl">Calibrate</h2>
+      <p className="text-sm text-muted">
+        {batch.boundaryReport ?? "Choose how many physical boundaries to look for, then auto calibrate. Nothing is confirmed until you confirm it."}
+      </p>
+      <label className="flex flex-col gap-1 text-sm">
+        Expected boundaries
+        <select
+          className="field"
+          value={draft.expectation.mode}
+          onChange={(event) => setExpectation(event.target.value as typeof draft.expectation.mode, Number(countText))}
+        >
+          <option value="exact">Exact count</option>
+          <option value="minimum">At least</option>
+          <option value="discover">Discover</option>
+        </select>
+      </label>
+      <label className="flex flex-col gap-1 text-sm">
+        Count (1–8, not clamped)
+        <input
+          className="field"
+          inputMode="numeric"
+          aria-label="Expected boundary count"
+          value={countText}
+          onChange={(event) => {
+            setCountText(event.target.value);
+            const count = Number(event.target.value);
+            if (Number.isInteger(count)) setExpectation(draft.expectation.mode, count);
+          }}
+        />
+      </label>
+      <button type="button" className="work-button stage-on" onClick={() => void autoCalibrate("reference")}>
+        Auto calibrate
+      </button>
+      <button type="button" className="work-button" onClick={() => void autoCalibrate("all")}>
+        Auto calibrate all sources
+      </button>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="work-button" onClick={undoCalibration}>Undo calibration</button>
+        <button type="button" className="work-button" onClick={resetCalibration}>Reset calibration</button>
+      </div>
+      <p className="text-sm text-muted">Reset calibration restores default settings and keeps the uploads. Start over clears the workspace.</p>
+      {draft.boundaries.length > 1 ? (
+        <div className="flex flex-wrap gap-2">
+          {draft.boundaries.map((item) => (
+            <button key={item.id} type="button" className={item.id === boundary.id ? "work-button stage-on" : "work-button"} onClick={() => selectBoundary(item.id)}>
+              {item.label} · {item.cornerStatus}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={visionConsent} onChange={(event) => setVisionConsent(event.target.checked)} />
+        Allow Grok to see a thumbnail for a geometric proposal
+      </label>
+      <details className="flex flex-col gap-4">
+        <summary className="cursor-pointer text-sm text-muted">Advanced calibration</summary>
+        <div className="mt-3 flex flex-col gap-4">
       <h2 className="font-display text-xl">{boundary.label}</h2>
       <div className="flex flex-wrap gap-2">
         <button type="button" className="work-button" onClick={() => rotateView("ccw")}>Rotate counterclockwise</button>
@@ -174,6 +266,7 @@ function CalibratePanel() {
       </p>
       <div className="flex flex-wrap gap-2">
         <button type="button" className="work-button" onClick={() => void redetect()}>Detect boundaries again</button>
+        <button type="button" className="work-button" onClick={() => void redetectForce(true)}>Replace manual anchors</button>
         <button type="button" className="work-button" onClick={placeQuad}>Place quad</button>
         <button type="button" className="work-button" onClick={snapToEdges}>Snap to edges</button>
         <button type="button" className="work-button" onClick={confirmCorners}>Confirm</button>
@@ -194,6 +287,14 @@ function CalibratePanel() {
       </p>
       <Slider label="Edge sensitivity" min={0} max={100} value={boundary.sensitivity} onChange={(value) => patchBoundary({ sensitivity: value })} />
       <Slider label="Color tolerance" min={0} max={100} value={boundary.colorTolerance} onChange={(value) => patchBoundary({ colorTolerance: value })} />
+      <Slider label="Search radius" min={2} max={24} value={boundary.searchRadius} onChange={(value) => patchBoundary({ searchRadius: value })} />
+      <div className="flex flex-wrap gap-2 text-sm">
+        {(["sensitivity", "colorTolerance", "searchRadius", "anchors", "samples", "offsets"] as const).map((key) => (
+          <button key={key} type="button" className={boundary.locks[key] ? "work-button stage-on" : "work-button"} onClick={() => toggleLock(key)}>
+            {boundary.locks[key] ? "Locked" : "Unlocked"} {key}
+          </button>
+        ))}
+      </div>
       <Slider label="Overlay opacity" min={0.15} max={1} step={0.05} value={opacity} onChange={setOpacity} />
       <p className="text-sm text-muted">Opacity changes the drawing only. It is not an analysis input.</p>
       <div className="flex gap-2">
@@ -262,6 +363,8 @@ function CalibratePanel() {
           <option value="inset">Inset inside the rounded corner</option>
         </select>
       </label>
+        </div>
+      </details>
       {candidate ? (
         <p className="text-sm text-muted">
           Coverage {candidate.coverage == null ? "not computed" : `${(candidate.coverage * 100).toFixed(1)}%`}. Evidence{" "}
@@ -273,6 +376,7 @@ function CalibratePanel() {
           {EDGE_IDS.map((edge) => (
             <li key={edge}>
               {edge}: support {evidence.support[edge].toFixed(2)}
+              {evidence.edgeReasons?.[edge] ? ` · ${evidence.edgeReasons[edge]}` : ""}
               {evidence.support[edge] < 0.34 ? " — uncertain" : ""}
               {evidence.edgeProvenance[edge] === "manual" ? " — moved by you" : ""}
             </li>
@@ -295,7 +399,7 @@ function AnalyzePanel() {
     <section className="flex flex-col gap-3">
       <h2 className="font-display text-xl">Analysis</h2>
       <p className="text-sm text-muted">
-        Each pass remeasures the originals and writes only ledger numbers. A later pass replaces corners only when edge support improves.
+        Each pass remeasures the originals and writes only ledger numbers. A later pass replaces corners only when edge support improves. Passes do not yet share a baseline across images.
       </p>
       <Slider label="Passes" min={1} max={10} value={batch.passesRequested} onChange={(value) => setPasses(value, batch.earlyStop)} />
       <label className="flex items-center gap-2 text-sm">

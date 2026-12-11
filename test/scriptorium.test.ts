@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PNG } from "pngjs";
-import { detectOuterBoundary, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
+import { detectOuterBoundary, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
+import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
+import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
+import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
+import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
 import {
   applyH,
@@ -30,7 +34,9 @@ import {
   activeRevision,
   analyzeBatch,
   blankAspect,
+  blankBoundary,
   createRevision,
+  detectionFingerprint,
   emptyBatch,
   knownAspect,
   latestCandidate,
@@ -784,4 +790,228 @@ test("turning the view does not change corner-label order by itself", () => {
   assert.equal(activeRevision(analyzed)?.orientationTurns, before);
   assert.equal(telemetry.finalResamples, 0);
 });
+
+test("vision is not called unless the published source exists and consent allows it", () => {
+  assert.equal(visionRequestPlan({ consent: true, configured: null, sourcePresent: true }).call, true);
+  assert.equal(visionRequestPlan({ consent: true, configured: false, sourcePresent: true }).call, false);
+  assert.equal(visionRequestPlan({ consent: false, configured: true, sourcePresent: true }).call, false);
+  assert.equal(visionRequestPlan({ consent: true, configured: true, sourcePresent: false }).call, false);
+});
+
+test("boundary count rejects values outside 1 through 8 without clamping", () => {
+  assert.equal(parseBoundaryCount("exact", 0).ok, false);
+  assert.equal(parseBoundaryCount("exact", 9).ok, false);
+  assert.equal(parseBoundaryCount("exact", 1.5).ok, false);
+  const parsed = parseBoundaryCount("minimum", 3);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.deepEqual(parsed.expectation, { mode: "minimum", count: 3 });
+});
+
+test("exact five with three measured quads leaves two unresolved and invents nothing", () => {
+  const ranked = [0, 1, 2].map((index) => ({
+    quad: [
+      { x: 10 + index * 30, y: 10 + index * 20 },
+      { x: 200 - index * 20, y: 12 + index * 20 },
+      { x: 190 - index * 20, y: 300 - index * 20 },
+      { x: 20 + index * 20, y: 290 - index * 20 },
+    ] as Quad,
+    support: 0.8,
+    minSupport: 0.6,
+    residual: 1.2,
+    quality: 0.9 - index * 0.05,
+  }));
+  const set = selectBoundarySet(ranked, { mode: "exact", count: 5 }, 320, 400);
+  assert.equal(set.present, 3);
+  assert.equal(set.unresolved, 2);
+  assert.equal(set.found.filter((item) => item.status === "unresolved" && item.quad === null).length, 2);
+  assert.equal(set.found.filter((item) => item.quad).length, 3);
+});
+
+test("exact three with four credible quads flags the extra instead of silently dropping the count", () => {
+  const ranked = [0, 1, 2, 3].map((index) => ({
+    quad: [
+      { x: 8 + index * 25, y: 8 + index * 18 },
+      { x: 280 - index * 18, y: 10 + index * 18 },
+      { x: 270 - index * 18, y: 360 - index * 16 },
+      { x: 16 + index * 18, y: 350 - index * 16 },
+    ] as Quad,
+    support: 0.77,
+    minSupport: 0.55,
+    residual: 1.4,
+    quality: 0.88 - index * 0.04,
+  }));
+  const exact = selectBoundarySet(ranked, { mode: "exact", count: 3 }, 360, 420);
+  const minimum = selectBoundarySet(ranked, { mode: "minimum", count: 3 }, 360, 420);
+  assert.equal(exact.extras, 1);
+  assert.equal(exact.present, 3);
+  assert.equal(minimum.extras, 0);
+  assert.equal(minimum.present, 4);
+  assert.ok(minimum.note.includes("proposed"));
+});
+
+test("workspace reset keys do not include unrelated storage", () => {
+  const keys = workspaceStorageKeys(["ledger", "bytes:abc", "profile:one", "cache:preview", "vision:x", "auth-session", "ttos-deck"]);
+  assert.deepEqual(keys, ["ledger", "bytes:abc", "profile:one", "cache:preview", "vision:x"]);
+});
+
+test("a weak bottom edge fails review even when the other edges are strong", () => {
+  const raster = fill(240, 300, (x, y, o, data) => {
+    const top = y >= 28 && y <= 36 && x >= 40 && x <= 200;
+    const left = x >= 38 && x <= 46 && y >= 30 && y <= 250;
+    const right = x >= 194 && x <= 202 && y >= 30 && y <= 250;
+    const n = top || left || right ? 245 : 18;
+    data[o] = n;
+    data[o + 1] = n;
+    data[o + 2] = n;
+    data[o + 3] = 255;
+  });
+  const quad: Quad = [
+    { x: 42, y: 32 },
+    { x: 198, y: 32 },
+    { x: 198, y: 250 },
+    { x: 42, y: 250 },
+  ];
+  const { batch, id } = batchFor("weak-bottom.png", raster, quad, knownAspect(156, 218));
+  batch.anchors[id].confirmed = false;
+  const analyzed = analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch;
+  const candidate = latestCandidate(analyzed, id);
+  const edge = candidate?.gates.find((gate) => gate.id === "edge-support");
+  const evidenceGate = candidate?.gates.find((gate) => gate.id === "evidence");
+  assert.ok(edge);
+  assert.equal(edge?.pass, false);
+  assert.match(edge?.detail ?? "", /bottom/);
+  assert.equal(candidate?.gates.find((gate) => gate.id === "geometry-valid")?.pass, true);
+  if ((candidate?.score.aggregate ?? 0) >= 0.45) assert.equal(evidenceGate?.pass, true);
+});
+
+test("explicit confirmation does not waive invalid geometry", () => {
+  const { raster } = load("01_clear.png");
+  const crossed: Quad = [
+    { x: 10, y: 10 },
+    { x: 100, y: 80 },
+    { x: 20, y: 90 },
+    { x: 110, y: 20 },
+  ];
+  const { batch, id } = batchFor("01_clear.png", raster, crossed, knownAspect(2, 3));
+  batch.anchors[id] = { quad: crossed, confirmed: true, userAdjusted: true };
+  const candidate = latestCandidate(analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch, id);
+  assert.equal(candidate?.gates.find((gate) => gate.id === "geometry-valid")?.pass, false);
+  assert.equal(tryFreeze(analyzeBatch(batch, new Map([[id, raster]]), 1, false).batch, "best-effort").ok, false);
+});
+
+test("locked calibration values survive an auto result", () => {
+  const boundary = blankBoundary();
+  boundary.sensitivity = 17;
+  boundary.colorTolerance = 19;
+  boundary.searchRadius = 9;
+  boundary.offsetGlobal = 4;
+  boundary.locks = { ...boundary.locks, sensitivity: true, samples: true };
+  boundary.insideSamples = [{ id: "keep", x: 1, y: 2, r: 3, g: 4, b: 5, patch: 2, provenance: "manual" }];
+  const applied = applyUnlocked(boundary, {
+    sensitivity: 80,
+    colorTolerance: 40,
+    searchRadius: 14,
+    inside: [],
+    outside: [],
+  });
+  assert.equal(applied.sensitivity, 17);
+  assert.equal(applied.colorTolerance, 40);
+  assert.equal(applied.searchRadius, 14);
+  assert.equal(applied.offsetGlobal, 4);
+  assert.equal(applied.insideSamples[0]?.id, "keep");
+  assert.equal(applied.locks.sensitivity, true);
+});
+
+test("auto calibration searches more than one setting and does not confirm a weak field", async () => {
+  const raster = fill(180, 220, (x, y, o, data) => {
+    const card = x > 30 && x < 150 && y > 24 && y < 190;
+    data[o] = card ? 236 : 22 + (x % 5);
+    data[o + 1] = card ? 230 : 20;
+    data[o + 2] = card ? 214 : 28;
+    data[o + 3] = 255;
+  });
+  const boundary = blankBoundary();
+  const result = await autoCalibrateReference(raster, { boundary, orientationTurns: 0 });
+  assert.ok(result.trials.length >= 8, `trials ${result.trials.length}`);
+  const distinct = new Set(result.trials.map((trial) => `${trial.sensitivity}:${trial.colorTolerance}:${trial.searchRadius}`));
+  assert.ok(distinct.size >= 4, `distinct ${distinct.size}`);
+  assert.equal(result.cancelled, false);
+  assert.ok(result.elapsedMs >= 0);
+  if (result.detection.corners) {
+    const error = quadMeanError(result.detection.corners, [
+      { x: 30, y: 24 },
+      { x: 150, y: 24 },
+      { x: 150, y: 190 },
+      { x: 30, y: 190 },
+    ]);
+    assert.ok(error.median <= 8, `median ${error.median} max ${error.max}`);
+    const samples = sampleAcrossEdges(raster, result.detection.corners);
+    assert.ok(samples.inside.length > 0 && samples.outside.length > 0);
+  }
+  assert.equal(telemetry.finalResamples, 0);
+});
+
+test("changing the expected count changes the detection fingerprint", () => {
+  const rev = createRevision(null, null);
+  const first = detectionFingerprint(rev, []);
+  const next = detectionFingerprint({ ...rev, expectation: { mode: "exact", count: 3 } }, []);
+  assert.notEqual(first, next);
+  assert.equal(first.includes("opacity"), false);
+});
+
+test("an exact count of two does not duplicate one quad or invent a missing mate", () => {
+  const raster = fill(300, 400, (x, y, o, data) => {
+    const outer = x > 40 && x < 250 && y > 30 && y < 360;
+    const inner = x > 80 && x < 200 && y > 90 && y < 250;
+    const n = inner ? 250 : outer ? 40 : 140;
+    data[o] = n;
+    data[o + 1] = n;
+    data[o + 2] = n;
+    data[o + 3] = 255;
+  });
+  const { batch, id } = batchFor("nested.png", raster, null, knownAspect(210, 330));
+  const rev = activeRevision(batch);
+  assert.ok(rev);
+  rev.expectation = { mode: "exact", count: 2 };
+  batch.anchors = {};
+  const cycle = analyzeBatch(batch, new Map([[id, raster]]), 1, false);
+  const boundaries = cycle.revision?.boundaries ?? [];
+  const withCorners = boundaries.filter((boundary) => boundary.corners);
+  const unresolved = boundaries.filter((boundary) => boundary.cornerStatus === "unresolved");
+  assert.ok(withCorners.length + unresolved.length >= 1);
+  for (let i = 0; i < withCorners.length; i++) {
+    for (let j = i + 1; j < withCorners.length; j++) {
+      const error = quadMeanError(withCorners[i].corners as Quad, withCorners[j].corners as Quad);
+      assert.ok(error.median > 8, `duplicated quad ${error.median}`);
+    }
+  }
+  if (withCorners.length < 2) {
+    assert.ok(unresolved.some((boundary) => boundary.corners === null));
+    assert.match(cycle.batch.boundaryReport ?? "", /unresolved|No edge was invented|not supported/i);
+  }
+  assert.equal(telemetry.finalResamples, 0);
+  const gate = latestCandidate(cycle.batch, id)?.gates.find((item) => item.id === "boundary-count");
+  if (withCorners.length < 2) assert.equal(gate?.pass, false);
+});
+
+test("snap rejection keeps the previous quadrilateral", () => {
+  const raster = fill(120, 160, (x, y, o, data) => {
+    const n = 90 + ((x * 3 + y) % 9);
+    data[o] = n;
+    data[o + 1] = n;
+    data[o + 2] = n;
+    data[o + 3] = 255;
+  });
+  const quad: Quad = [
+    { x: 20, y: 20 },
+    { x: 100, y: 24 },
+    { x: 96, y: 140 },
+    { x: 24, y: 136 },
+  ];
+  const judged = judgeSnap(raster, quad, 28, 8);
+  if (!judged.accepted) assert.equal(quadMeanError(judged.quad, quad).median, 0);
+  else assert.ok(quadMeanError(judged.quad, quad).median < 14);
+  assert.ok(judged.reasons.length > 0);
+});
+
 

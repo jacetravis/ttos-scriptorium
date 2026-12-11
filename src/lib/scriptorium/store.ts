@@ -3,26 +3,32 @@ import { thumbnailJpeg, decodeOriginal, rasterToPng, verifyPng } from "./decode.
 import { attachExports, executeFrozenPlan } from "./execute.ts";
 import { applyOrientation, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeometryIsStale, sha256Hex, sourceId, zipStore } from "./io.ts";
 import { viewToCanonical } from "./geometry.ts";
-import { defaultQuad, measureEdges, snapQuadToRidges } from "./detect.ts";
+import { defaultQuad, judgeSnap } from "./detect.ts";
+import { clearBitmapCache } from "./caches.ts";
+import { applyUnlocked, autoCalibrateReference } from "./calibrate.ts";
+import { parseBoundaryCount } from "./boundaries.ts";
 import {
   activeRevision,
   analyzeBatch,
+  boundaryById,
   createRevision,
   detectionFingerprint,
   emptyBatch,
   geometryFingerprint,
   knownAspect,
   latestCandidate,
-  primaryBoundary,
+  normalizeBatch,
+  normalizeRevision,
   remeasureBatch,
   suggestAspect,
   tryFreeze,
 } from "./plan.ts";
 import { resampleMaster, telemetry } from "./resample.ts";
-import { sessionGet, sessionSet } from "./session.ts";
-import type { Anchor, BatchState, BoundaryDef, CalibrationRevision, Quad, Raster } from "./types.ts";
+import { deleteWorkspaceStorage, sessionDelete, sessionGet, sessionSet } from "./session.ts";
+import type { Anchor, BatchState, BoundaryDef, BoundaryLocks, CalibrationRevision, CountMode, Quad, Raster } from "./types.ts";
 import { PROMPT_VERSION, VISION_MODEL } from "./types.ts";
 import { proposeBoundary, visionAvailability } from "./vision.ts";
+import { visionRequestPlan } from "./vision-plan.ts";
 import { parseVisionProposal } from "./vision-validate.ts";
 
 export type Stage = "import" | "calibrate" | "analyze" | "review" | "finalize" | "export";
@@ -32,6 +38,11 @@ type Original = { bytes: ArrayBuffer; raster: Raster; filename: string };
 const originals = new Map<string, Original>();
 const visionCache = new Map<string, string>();
 let previewRaster: Raster | null = null;
+let workspaceGeneration = 1;
+
+export function workspaceGenerationNow(): number {
+  return workspaceGeneration;
+}
 
 export function getOriginal(id: string): Original | undefined {
   return originals.get(id);
@@ -60,6 +71,9 @@ type WorkState = {
   error: string | null;
   note: string | null;
   visionConfigured: boolean | null;
+  visionConsent: boolean;
+  activeBoundaryId: string | null;
+  resetPrompt: boolean;
   liveQuad: Quad | null;
   restored: boolean;
   boot: () => Promise<void>;
@@ -74,7 +88,7 @@ type WorkState = {
   setLongEdge: (px: number) => void;
   rotateLabels: () => void;
   rotateView: (direction: "cw" | "ccw" | "reset") => void;
-  redetect: () => Promise<void>;
+  redetect: (force?: boolean) => Promise<void>;
   placeQuad: () => void;
   confirmCorners: () => void;
   moveCorner: (index: number, point: { x: number; y: number }, commit: boolean) => void;
@@ -89,6 +103,16 @@ type WorkState = {
   execute: () => Promise<void>;
   showPreview: () => void;
   clearPreview: () => void;
+  setVisionConsent: (consent: boolean) => void;
+  setExpectation: (mode: CountMode, count: number) => void;
+  selectBoundary: (id: string) => void;
+  toggleLock: (key: keyof BoundaryLocks) => void;
+  autoCalibrate: (scope: "reference" | "all") => Promise<void>;
+  undoCalibration: () => void;
+  resetCalibration: () => void;
+  requestReset: () => void;
+  cancelReset: () => void;
+  resetWorkspace: () => Promise<void>;
 };
 
 function cloneRev(rev: CalibrationRevision): CalibrationRevision {
@@ -108,6 +132,7 @@ function commit(batch: BatchState, draft: CalibrationRevision): { batch: BatchSt
 }
 
 async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "stage">) {
+  const gen = workspaceGeneration;
   const payload: Persisted = {
     batch: state.batch,
     draft: state.draft,
@@ -115,10 +140,18 @@ async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "
     stage: state.stage,
   };
   try {
+    if (gen !== workspaceGeneration) return;
     await sessionSet("ledger", payload);
+    if (gen !== workspaceGeneration) await sessionDelete("ledger");
   } catch {
     /* session storage is optional; the in-memory ledger still works */
   }
+}
+
+async function rememberBytes(gen: number, id: string, bytes: ArrayBuffer) {
+  if (gen !== workspaceGeneration) return;
+  await sessionSet(`bytes:${id}`, bytes);
+  if (gen !== workspaceGeneration) await sessionDelete(`bytes:${id}`);
 }
 
 function rasters(): Map<string, Raster> {
@@ -126,36 +159,53 @@ function rasters(): Map<string, Raster> {
 }
 
 async function localizeExtent(
-  id: string,
-  set: (partial: Partial<WorkState> | ((state: WorkState) => Partial<WorkState>)) => void,
-  get: () => WorkState,
-): Promise<{ quad: Quad | null; detail: string | null }> {
-  const original = originals.get(id);
-  const source = get().batch.sources.find((item) => item.id === id);
-  if (!original || !source) return { quad: null, detail: null };
-  if (get().visionConfigured === false) {
-    return { quad: null, detail: "Grok vision is not available. The in-browser boundary fit is running instead." };
-  }
+  source: { id: string; sha256: string; viewTurns?: 0 | 1 | 2 | 3 },
+  original: Original,
+  expectationKey: string,
+): Promise<{ quad: Quad | null; detail: string | null; attempt: boolean; success: boolean; error: boolean; cacheHit: boolean }> {
   const turns = source.viewTurns ?? 0;
   const raster = turns ? applyOrientation(original.raster, exifForViewTurns(turns)).raster : original.raster;
-  set({ busy: "Locating the photographed object" });
+  const cacheKey = `${source.sha256}|${PROMPT_VERSION}|${VISION_MODEL}|turns:${turns}|${expectationKey}`;
+  const cached = visionCache.get(cacheKey);
   try {
-    const imageBase64 = await thumbnailJpeg(raster);
-    const result = await proposeBoundary({ data: { imageBase64, width: raster.width, height: raster.height } });
-    if (!result.ok) {
-      set({ visionConfigured: result.error.includes("not configured") ? false : get().visionConfigured });
-      return { quad: null, detail: result.error };
+    let text = cached ?? null;
+    let attempt = false;
+    let success = false;
+    const cacheHit = !!cached;
+    if (!text) {
+      attempt = true;
+      const imageBase64 = await thumbnailJpeg(raster);
+      const result = await proposeBoundary({ data: { imageBase64, width: raster.width, height: raster.height } });
+      if (!result.ok) {
+        return { quad: null, detail: result.error, attempt, success: false, error: true, cacheHit: false };
+      }
+      text = result.text;
+      success = true;
+      visionCache.set(cacheKey, text);
     }
-    set({ visionConfigured: true });
-    const parsed = parseVisionProposal(result.text, raster.width, raster.height);
-    if (!parsed.ok) return { quad: null, detail: parsed.reason };
+    const parsed = parseVisionProposal(text, raster.width, raster.height);
+    if (!parsed.ok) return { quad: null, detail: parsed.reason, attempt, success, error: false, cacheHit };
     const quad = turns
       ? (parsed.corners.map((point) => viewToCanonical(point, original.raster.width, original.raster.height, turns)) as Quad)
       : parsed.corners;
-    return { quad, detail: null };
+    return { quad, detail: null, attempt, success: success || cacheHit, error: false, cacheHit };
   } catch (err) {
-    return { quad: null, detail: err instanceof Error ? err.message : "The vision request failed." };
+    return { quad: null, detail: err instanceof Error ? err.message : "The vision request failed.", attempt: !cached, success: false, error: true, cacheHit: !!cached };
   }
+}
+
+function countVision(batch: BatchState, located: { attempt: boolean; success: boolean; error: boolean; cacheHit: boolean }): BatchState {
+  return {
+    ...batch,
+    instrumentation: {
+      ...batch.instrumentation,
+      aiAttempts: batch.instrumentation.aiAttempts + (located.attempt ? 1 : 0),
+      aiSuccesses: batch.instrumentation.aiSuccesses + (located.success && located.attempt ? 1 : 0),
+      aiErrors: batch.instrumentation.aiErrors + (located.error ? 1 : 0),
+      aiCacheHits: batch.instrumentation.aiCacheHits + (located.cacheHit ? 1 : 0),
+      aiCalls: batch.instrumentation.aiCalls + (located.attempt && located.success ? 1 : 0),
+    },
+  };
 }
 
 export const useScriptorium = create<WorkState>((set, get) => ({
@@ -170,6 +220,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   error: null,
   note: null,
   visionConfigured: null,
+  visionConsent: true,
+  activeBoundaryId: null,
+  resetPrompt: false,
   liveQuad: null,
   restored: false,
   boot: async () => {
@@ -213,7 +266,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         });
       }
       set({
-        batch: {
+        batch: normalizeBatch({
           ...saved.batch,
           sources: present,
           anchors,
@@ -222,8 +275,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           frozen: dropped ? null : saved.batch.frozen,
           exports: dropped ? [] : saved.batch.exports,
           detectionFingerprint: dropped ? null : saved.batch.detectionFingerprint,
-        },
-        draft: saved.draft,
+        }),
+        draft: saved.draft ? normalizeRevision(saved.draft) : null,
         activeId: present.some((source) => source.id === saved.activeId) ? saved.activeId : (present[0]?.id ?? null),
         stage: present.length ? saved.stage : "import",
         restored: true,
@@ -262,6 +315,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     set({ activeId: id, liveQuad: candidate?.corners ? structuredClone(candidate.corners) : get().batch.anchors[id]?.quad ?? null });
   },
   importFiles: async (files) => {
+    const gen = workspaceGeneration;
     set({ busy: "Reading originals", error: null });
     const state = get();
     let batch = state.batch;
@@ -269,13 +323,16 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const errors: string[] = [];
     let firstNew: string | null = null;
     for (const file of files) {
+      if (gen !== workspaceGeneration) return;
       try {
         const bytes = await file.arrayBuffer();
+        if (gen !== workspaceGeneration) return;
         const sha = await sha256Hex(bytes);
         const decoded = await decodeOriginal(bytes);
         const id = sourceId(sha, batch.sources.length + 1);
         originals.set(id, { bytes, raster: decoded.raster, filename: file.name });
-        await sessionSet(`bytes:${id}`, bytes);
+        await rememberBytes(gen, id, bytes);
+        if (gen !== workspaceGeneration) return;
         batch = {
           ...batch,
           sources: [
@@ -302,35 +359,54 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         errors.push(`${file.name}: ${err instanceof Error ? err.message : "could not be read"}`);
       }
     }
+    if (gen !== workspaceGeneration) return;
     if (!batch.sources.length) {
       set({ busy: null, error: errors.join(" ") || "No images were imported." });
       return;
     }
     const committed = commit(batch, draft);
     const referenceId = committed.batch.referenceSourceId;
+    const reference = referenceId ? committed.batch.sources.find((item) => item.id === referenceId) : undefined;
+    set({
+      batch: committed.batch,
+      draft: committed.draft,
+      activeId: firstNew ?? referenceId,
+      stage: "calibrate",
+      busy: "Measuring boundaries",
+    });
     const proposals = new Map<string, Quad | null>();
     let visionDetail: string | null = null;
-    let visionCalls = 0;
-    if (referenceId && get().visionConfigured !== false) {
-      const located = await localizeExtent(referenceId, set, get);
-      visionDetail = located.detail;
-      if (located.quad) {
-        proposals.set(referenceId, located.quad);
-        visionCalls = 1;
+    let visionBatch = committed.batch;
+    const expectationKey = `${committed.draft.expectation?.mode ?? "exact"}:${committed.draft.expectation?.count ?? 1}`;
+    const plan = visionRequestPlan({
+      consent: get().visionConsent,
+      configured: get().visionConfigured,
+      sourcePresent: !!reference && !!referenceId && originals.has(referenceId),
+    });
+    if (!plan.call) visionDetail = plan.reason;
+    if (plan.call && reference && referenceId) {
+      const original = originals.get(referenceId);
+      if (original) {
+        const located = await localizeExtent(reference, original, expectationKey);
+        if (gen !== workspaceGeneration) return;
+        visionDetail = located.detail ?? (located.cacheHit ? "Used a cached geometric proposal. The photograph was not sent again." : null);
+        if (located.error && located.detail?.includes("not configured")) set({ visionConfigured: false });
+        if (located.success && located.attempt) set({ visionConfigured: true });
+        if (located.quad) proposals.set(referenceId, located.quad);
+        visionBatch = countVision(get().batch.sources.length ? get().batch : committed.batch, located);
       }
     }
-    set({ busy: "Measuring boundaries", draft: committed.draft });
-    const analyzed = analyzeBatch(committed.batch, rasters(), committed.batch.passesRequested || 1, committed.batch.earlyStop, proposals);
-    if (visionCalls) {
-      analyzed.batch.instrumentation.aiCalls += visionCalls;
-    }
+    if (gen !== workspaceGeneration) return;
+    const analyzed = analyzeBatch(visionBatch, rasters(), visionBatch.passesRequested || 1, visionBatch.earlyStop, proposals);
+    if (gen !== workspaceGeneration) return;
     const activeId = firstNew ?? get().activeId ?? analyzed.batch.sources[0]?.id ?? null;
     const corners = activeId ? latestCandidate(analyzed.batch, activeId)?.corners ?? null : null;
     const confident = activeId ? analyzed.batch.evidence.filter((item) => item.sourceId === activeId).at(-1)?.confident : false;
     set({
       batch: analyzed.batch,
-      draft: committed.draft,
+      draft: analyzed.revision ?? committed.draft,
       activeId,
+      activeBoundaryId: analyzed.revision?.boundaries[0]?.id ?? committed.draft.boundaries[0]?.id ?? null,
       liveQuad: corners,
       stage: "calibrate",
       busy: null,
@@ -338,6 +414,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       note: [
         `Imported ${files.length - errors.length} original${files.length - errors.length === 1 ? "" : "s"}. Hashes are stored. No corrected image was written.`,
         confident ? "A boundary was measured. It is not confirmed until you confirm it." : "The automatic boundary is uncertain. Move the anchors or detect again.",
+        analyzed.batch.boundaryReport,
         visionDetail,
       ]
         .filter(Boolean)
@@ -348,9 +425,18 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   patchBoundary: (partial) => {
     const draft = get().draft;
     if (!draft) return;
-    const boundary = { ...primaryBoundary(draft), ...partial };
-    const next = { ...draft, boundaries: draft.boundaries.map((item) => (item.id === boundary.id ? boundary : item)) };
-    const detectionTouch = ["sensitivity", "colorTolerance", "insideSamples", "outsideSamples"].some((key) => key in partial);
+    const current = boundaryById(draft, get().activeBoundaryId);
+    const locks = { ...current.locks };
+    if (!("locks" in partial)) {
+      if ("sensitivity" in partial) locks.sensitivity = true;
+      if ("colorTolerance" in partial) locks.colorTolerance = true;
+      if ("searchRadius" in partial) locks.searchRadius = true;
+      if ("offsetGlobal" in partial || "offsetPerEdge" in partial || "offsetUnit" in partial) locks.offsets = true;
+      if ("insideSamples" in partial || "outsideSamples" in partial) locks.samples = true;
+    }
+    const boundary = { ...current, ...partial, locks: partial.locks ?? locks };
+    const next = { ...draft, boundaries: draft.boundaries.map((item) => (item.id === current.id ? boundary : item)) };
+    const detectionTouch = ["sensitivity", "colorTolerance", "searchRadius", "insideSamples", "outsideSamples"].some((key) => key in partial);
     set({
       draft: next,
       batch: {
@@ -408,27 +494,52 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       note: "The photograph turned with its anchors. Nothing was resampled. Detect again if the top edge should follow this view. Rotate label only changes which edge is the top of the export.",
     });
   },
-  redetect: async () => {
+  redetect: async (force) => {
     const state = get();
+    const gen = workspaceGeneration;
     if (!state.activeId || !state.draft) return;
+    const anchor = state.batch.anchors[state.activeId];
+    const boundary = boundaryById(state.draft, state.activeBoundaryId);
+    if ((anchor?.userAdjusted || boundary.locks.anchors) && !force) {
+      set({
+        error: "These anchors were adjusted by hand. They were not replaced. Choose Replace manual anchors to detect again.",
+      });
+      return;
+    }
     const anchors = { ...state.batch.anchors };
     delete anchors[state.activeId];
     const committed = commit({ ...state.batch, anchors, frozen: null, exports: [], detectionFingerprint: null }, state.draft);
     set({ batch: committed.batch, draft: committed.draft, busy: "Detecting the boundary again", error: null });
     const proposals = new Map<string, Quad | null>();
-    const located = await localizeExtent(state.activeId, set, get);
-    if (located.quad) proposals.set(state.activeId, located.quad);
-    const analyzed = analyzeBatch(get().batch, rasters(), 1, false, proposals);
-    if (located.quad) analyzed.batch.instrumentation.aiCalls += 1;
+    const source = committed.batch.sources.find((item) => item.id === state.activeId);
+    const original = originals.get(state.activeId);
+    const plan = visionRequestPlan({
+      consent: get().visionConsent,
+      configured: get().visionConfigured,
+      sourcePresent: !!source && !!original,
+    });
+    let detail = plan.call ? null : plan.reason;
+    let nextBatch = committed.batch;
+    if (plan.call && source && original) {
+      const expectationKey = `${committed.draft.expectation.mode}:${committed.draft.expectation.count}`;
+      const located = await localizeExtent(source, original, expectationKey);
+      if (gen !== workspaceGeneration) return;
+      detail = located.detail;
+      if (located.quad) proposals.set(state.activeId, located.quad);
+      nextBatch = countVision(get().batch, located);
+    }
+    if (gen !== workspaceGeneration) return;
+    const analyzed = analyzeBatch(nextBatch, rasters(), 1, false, proposals);
+    if (gen !== workspaceGeneration) return;
     const corners = latestCandidate(analyzed.batch, state.activeId)?.corners ?? null;
     const evidence = analyzed.batch.evidence.filter((item) => item.sourceId === state.activeId).at(-1);
     set({
       batch: analyzed.batch,
-      draft: committed.draft,
+      draft: analyzed.revision ?? committed.draft,
       liveQuad: corners,
       busy: null,
       stage: "calibrate",
-      note: [evidence?.warnings[0], located.detail, "Automatic detection replaced the previous anchors. It is not a confirmation."]
+      note: [evidence?.warnings[0], detail, "Automatic detection replaced the previous anchors. It is not a confirmation."]
         .filter(Boolean)
         .join(" "),
     });
@@ -439,8 +550,16 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const original = activeId ? originals.get(activeId) : undefined;
     if (!activeId || !original || !draft) return;
     const quad = defaultQuad(original.raster.width, original.raster.height, draft.orientationTurns);
+    const boundary = boundaryById(draft, get().activeBoundaryId);
     const anchors = { ...get().batch.anchors, [activeId]: { quad, confirmed: false, userAdjusted: true } satisfies Anchor };
-    set({ batch: { ...get().batch, anchors, frozen: null }, liveQuad: quad, selectedCorner: 0, note: "Starter quadrilateral. It is not a detection until you snap or run analysis." });
+    const nextBoundary = { ...boundary, locks: { ...boundary.locks, anchors: true }, corners: quad, cornerStatus: "manual" as const };
+    set({
+      draft: { ...draft, boundaries: draft.boundaries.map((item) => (item.id === boundary.id ? nextBoundary : item)) },
+      batch: { ...get().batch, anchors, frozen: null },
+      liveQuad: quad,
+      selectedCorner: 0,
+      note: "Starter quadrilateral. It is not a detection until you snap or run analysis.",
+    });
   },
   confirmCorners: () => {
     const { activeId, batch, liveQuad } = get();
@@ -449,18 +568,24 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       ...batch.anchors,
       [activeId]: { quad: liveQuad, confirmed: true, userAdjusted: true },
     };
-    set({ batch: { ...batch, anchors } });
+    set({ batch: { ...batch, anchors }, note: "Corners explicitly confirmed. Invalid geometry still cannot be waived." });
     remeasureNow(set, get);
   },
   moveCorner: (index, point, commitMove) => {
-    const { activeId, batch, liveQuad } = get();
+    const { activeId, batch, liveQuad, draft } = get();
     const base = liveQuad ?? (activeId ? latestCandidate(batch, activeId)?.corners : null);
     if (!activeId || !base) return;
     const quad = base.map((corner, i) => (i === index ? { x: point.x, y: point.y } : { ...corner })) as Quad;
     set({ liveQuad: quad, selectedCorner: index });
-    if (!commitMove) return;
-    const anchors = { ...batch.anchors, [activeId]: { quad, confirmed: true, userAdjusted: true } };
-    set({ batch: { ...get().batch, anchors } });
+    if (!commitMove || !draft) return;
+    const boundary = boundaryById(draft, get().activeBoundaryId);
+    const nextBoundary = { ...boundary, locks: { ...boundary.locks, anchors: true }, corners: quad, cornerStatus: "manual" as const };
+    const anchors = { ...batch.anchors, [activeId]: { quad, confirmed: false, userAdjusted: true } };
+    set({
+      draft: { ...draft, boundaries: draft.boundaries.map((item) => (item.id === boundary.id ? nextBoundary : item)) },
+      batch: { ...get().batch, anchors, frozen: null },
+      note: "Anchor moved. That is a manual adjustment, not a confirmation.",
+    });
     remeasureNow(set, get);
   },
   snapToEdges: () => {
@@ -468,19 +593,20 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const original = activeId ? originals.get(activeId) : undefined;
     const quad = liveQuad ?? (activeId ? latestCandidate(batch, activeId)?.corners : null);
     if (!activeId || !original || !draft || !quad) return;
-    const snapped = snapQuadToRidges(original.raster, quad, primaryBoundary(draft).sensitivity) ?? quad;
-    const measured = measureEdges(original.raster, snapped, primaryBoundary(draft).sensitivity);
-    const support = measured.support.reduce((sum, value) => sum + value, 0) / 4;
-    if (support < 0.2) {
-      set({ error: "No strong edge was found near the anchors. They were left where they are." });
+    const boundary = boundaryById(draft, get().activeBoundaryId);
+    const judged = judgeSnap(original.raster, quad, boundary.sensitivity, boundary.searchRadius || 8);
+    if (!judged.accepted) {
+      set({ error: judged.reasons.join(" "), note: "Previous anchor coordinates were kept." });
       return;
     }
-    const anchors = { ...batch.anchors, [activeId]: { quad: snapped, confirmed: false, userAdjusted: true } };
+    const anchors = { ...batch.anchors, [activeId]: { quad: judged.quad, confirmed: false, userAdjusted: true } };
     set({
-      liveQuad: snapped,
+      liveQuad: judged.quad,
       batch: { ...batch, anchors, frozen: null },
       error: null,
-      note: "Anchors moved onto nearby ridges. That is not a confirmation, and it did not rewrite the photograph.",
+      note: judged.uncertain
+        ? `Snap moved the anchors, but ${judged.reasons.join("; ")}. This is not a confirmation.`
+        : "Anchors moved onto nearby ridges. That is not a confirmation, and it did not rewrite the photograph.",
     });
     remeasureNow(set, get);
   },
@@ -490,8 +616,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     if (!original || !draft) return;
     const patch = sampleMean(original.raster, point.x, point.y, 2);
     if (!patch) return;
-    const boundary = primaryBoundary(draft);
-    const sample = { id: `s_${Math.random().toString(36).slice(2, 7)}`, ...patch, x: point.x, y: point.y, patch: 2 };
+    const boundary = boundaryById(draft, get().activeBoundaryId);
+    const sample = { id: `s_${Math.random().toString(36).slice(2, 7)}`, ...patch, x: point.x, y: point.y, patch: 2, provenance: "manual" as const };
     const key = which === "inside" ? "insideSamples" : "outsideSamples";
     get().patchBoundary({ [key]: [...boundary[key], sample] });
     set({ batch: { ...get().batch, detectionFingerprint: null }, note: "Sample stored. Run analysis to use it. Opacity is display-only." });
@@ -499,7 +625,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   removeSample: (which, id) => {
     const draft = get().draft;
     if (!draft) return;
-    const boundary = primaryBoundary(draft);
+    const boundary = boundaryById(draft, get().activeBoundaryId);
     const key = which === "inside" ? "insideSamples" : "outsideSamples";
     get().patchBoundary({ [key]: boundary[key].filter((sample) => sample.id !== id) });
     set({ batch: { ...get().batch, detectionFingerprint: null } });
@@ -510,19 +636,28 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   },
   runAnalysis: async () => {
     const state = get();
+    const gen = workspaceGeneration;
     if (!state.draft || !state.batch.sources.length) return;
     set({ busy: "Analyzing originals", error: null });
     const committed = commit(state.batch, state.draft);
     await new Promise((resolve) => setTimeout(resolve, 20));
+    if (gen !== workspaceGeneration) return;
     const analyzed = analyzeBatch(committed.batch, rasters(), committed.batch.passesRequested || 1, committed.batch.earlyStop);
+    if (gen !== workspaceGeneration) return;
     const corners = state.activeId ? latestCandidate(analyzed.batch, state.activeId)?.corners ?? null : null;
     set({
       batch: analyzed.batch,
-      draft: committed.draft,
+      draft: analyzed.revision ?? committed.draft,
       liveQuad: corners,
       stage: "review",
       busy: null,
-      note: analyzed.stopReport ?? `Completed ${analyzed.passesRun} analysis pass${analyzed.passesRun === 1 ? "" : "es"}. No output image was written.`,
+      note: [
+        analyzed.stopReport ?? `Completed ${analyzed.passesRun} analysis pass${analyzed.passesRun === 1 ? "" : "es"}. No output image was written.`,
+        "Passes remeasure each original. They do not yet learn a shared baseline across the batch.",
+        analyzed.batch.boundaryReport,
+      ]
+        .filter(Boolean)
+        .join(" "),
     });
     await persist(get());
   },
@@ -532,66 +667,47 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     set({ batch: { ...get().batch, exclusions, frozen: null, exports: [] } });
   },
   askVision: async () => {
+    const gen = workspaceGeneration;
     const { activeId, draft } = get();
     const original = activeId ? originals.get(activeId) : undefined;
-    if (!activeId || !original || !draft) return;
-    const cacheKey = `${get().batch.sources.find((s) => s.id === activeId)?.sha256}|${PROMPT_VERSION}|${VISION_MODEL}`;
-    const cached = visionCache.get(cacheKey);
-    set({ busy: "Asking Grok for a boundary proposal", error: null });
-    try {
-      let text = cached;
-      if (!text) {
-        const imageBase64 = await thumbnailJpeg(original.raster);
-        const result = await proposeBoundary({ data: { imageBase64, width: original.raster.width, height: original.raster.height } });
-        if (!result.ok) {
-          set({ busy: null, error: result.error, visionConfigured: result.error.includes("not configured") ? false : get().visionConfigured });
-          return;
-        }
-        text = result.text;
-        visionCache.set(cacheKey, text);
-        set({
-          batch: {
-            ...get().batch,
-            instrumentation: { ...get().batch.instrumentation, aiCalls: get().batch.instrumentation.aiCalls + 1 },
-          },
-        });
-      }
-      const parsed = parseVisionProposal(text, original.raster.width, original.raster.height);
-      if (!parsed.ok) {
-        set({ busy: null, error: parsed.reason });
-        return;
-      }
-      const snapped = snapQuadToRidges(original.raster, parsed.corners, primaryBoundary(draft).sensitivity);
-      const measured = measureEdges(original.raster, snapped ?? parsed.corners, primaryBoundary(draft).sensitivity);
-      const support = measured.support.reduce((sum, value) => sum + value, 0) / 4;
-      const current = get().liveQuad;
-      const currentSupport = current
-        ? measureEdges(original.raster, current, primaryBoundary(draft).sensitivity).support.reduce((sum, value) => sum + value, 0) / 4
-        : 0;
-      if (!snapped || support < 0.22) {
-        set({
-          busy: null,
-          error: "Grok proposed a quadrilateral, but it did not land on measured edges. The proposal was discarded.",
-        });
-        return;
-      }
-      if (support + 0.02 < currentSupport) {
-        set({
-          busy: null,
-          note: "Grok's proposal was weaker than the edges already on the photograph. It was not applied.",
-        });
-        return;
-      }
-      const anchors = { ...get().batch.anchors, [activeId]: { quad: snapped, confirmed: false, userAdjusted: false } };
-      set({
-        liveQuad: snapped,
-        busy: null,
-        batch: { ...get().batch, anchors },
-        note: "Proposal snapped to edges in the original. Raw model coordinates were not stored as truth. Confirm or run analysis.",
-      });
-    } catch (err) {
-      set({ busy: null, error: err instanceof Error ? err.message : "Vision request failed." });
+    const source = get().batch.sources.find((item) => item.id === activeId);
+    if (!activeId || !original || !draft || !source) return;
+    const plan = visionRequestPlan({ consent: get().visionConsent, configured: get().visionConfigured, sourcePresent: true });
+    if (!plan.call) {
+      set({ error: plan.reason });
+      return;
     }
+    if (get().batch.anchors[activeId]?.userAdjusted || boundaryById(draft, get().activeBoundaryId).locks.anchors) {
+      set({ error: "Manual anchors are locked. The proposal was not applied." });
+      return;
+    }
+    set({ busy: "Asking Grok for a boundary proposal", error: null });
+    const expectationKey = `${draft.expectation.mode}:${draft.expectation.count}`;
+    const located = await localizeExtent(source, original, expectationKey);
+    if (gen !== workspaceGeneration) return;
+    const counted = countVision(get().batch, located);
+    if (located.error && located.detail?.includes("not configured")) set({ visionConfigured: false });
+    if (!located.quad) {
+      set({ busy: null, batch: counted, error: located.detail ?? "No geometric proposal was returned." });
+      return;
+    }
+    const boundary = boundaryById(draft, get().activeBoundaryId);
+    const judged = judgeSnap(original.raster, located.quad, boundary.sensitivity, boundary.searchRadius || 8);
+    if (!judged.accepted) {
+      set({
+        busy: null,
+        batch: counted,
+        error: "Grok proposed a quadrilateral, but it did not land on measured edges. The proposal was discarded.",
+      });
+      return;
+    }
+    const anchors = { ...counted.anchors, [activeId]: { quad: judged.quad, confirmed: false, userAdjusted: false } };
+    set({
+      liveQuad: judged.quad,
+      busy: null,
+      batch: { ...counted, anchors },
+      note: "Proposal snapped to edges in the original. Raw model coordinates were not stored as truth, and this is not a confirmation.",
+    });
   },
   freeze: (decision) => {
     const result = tryFreeze(get().batch, decision);
@@ -604,6 +720,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     void persist(get());
   },
   execute: async () => {
+    const gen = workspaceGeneration;
     const plan = get().batch.frozen;
     if (!plan) {
       set({ error: "Freeze a plan before execution." });
@@ -641,6 +758,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         outputs: verified.map(({ pngBytes: _png, raster: _raster, ...rest }) => rest),
       };
       files.push({ name: "manifest.json", data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)) });
+      if (gen !== workspaceGeneration) return;
       const zip = zipStore(files);
       downloadBlob(new Blob([Uint8Array.from(zip)], { type: "application/zip" }), `scriptorium-${plan.id}.zip`);
       const next = attachExports(get().batch, verified.map(({ pngBytes: _p, raster: _r, ...rest }) => rest));
@@ -679,6 +797,176 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   clearPreview: () => {
     previewRaster = null;
     set({ note: "Preview discarded." });
+  },
+  setVisionConsent: (consent) => {
+    set({
+      visionConsent: consent,
+      note: consent
+        ? "Grok may be asked for a geometric proposal. It does not run until you import, detect, or ask."
+        : "Vision transmission is off. Photographs stay in this workspace.",
+    });
+  },
+  setExpectation: (mode, count) => {
+    const draft = get().draft;
+    if (!draft) {
+      set({ error: "Import an image before setting a boundary count." });
+      return;
+    }
+    const parsed = parseBoundaryCount(mode, count);
+    if (!parsed.ok) {
+      set({ error: parsed.reason });
+      return;
+    }
+    set({
+      draft: { ...draft, expectation: parsed.expectation },
+      batch: { ...get().batch, detectionFingerprint: null, frozen: null, exports: [] },
+      error: null,
+      note: `Expected boundaries: ${parsed.expectation.mode} ${parsed.expectation.count}. This changes the search. It does not invent edges. Run Auto Calibrate or analysis.`,
+    });
+  },
+  selectBoundary: (id) => {
+    const draft = get().draft;
+    if (!draft) return;
+    const boundary = draft.boundaries.find((item) => item.id === id);
+    if (!boundary) return;
+    set({ activeBoundaryId: id, liveQuad: boundary.corners ? structuredClone(boundary.corners) : get().liveQuad });
+  },
+  toggleLock: (key) => {
+    const draft = get().draft;
+    if (!draft) return;
+    const boundary = boundaryById(draft, get().activeBoundaryId);
+    const locks = { ...boundary.locks, [key]: !boundary.locks[key] };
+    get().patchBoundary({ locks });
+    set({ note: locks[key] ? `${key} is locked. Auto calibration will not change it.` : `${key} is unlocked.` });
+  },
+  autoCalibrate: async (scope) => {
+    const gen = workspaceGeneration;
+    const { draft, activeId, batch } = get();
+    const referenceId = draft?.sourceReferenceId ?? batch.referenceSourceId ?? activeId;
+    const original = referenceId ? originals.get(referenceId) : undefined;
+    if (!draft || !original || !referenceId) {
+      set({ error: "Import a reference image before auto calibration." });
+      return;
+    }
+    const boundary = boundaryById(draft, get().activeBoundaryId);
+    set({ busy: "Reading the original for calibration", error: null });
+    const result = await autoCalibrateReference(
+      original.raster,
+      { boundary, orientationTurns: draft.orientationTurns, proposal: null },
+      {
+        cancelled: () => gen !== workspaceGeneration,
+        onProgress: (done, total) => {
+          if (gen === workspaceGeneration) set({ busy: `Trying detection settings ${done} of ${total}` });
+        },
+      },
+    );
+    if (gen !== workspaceGeneration || result.cancelled) return;
+    const nextBoundary = applyUnlocked(boundary, result);
+    const lockedAnchors = nextBoundary.locks.anchors || !!batch.anchors[referenceId]?.userAdjusted;
+    if (!lockedAnchors && result.detection.corners) {
+      nextBoundary.corners = result.detection.corners;
+      nextBoundary.cornerStatus = result.detection.confident ? "direct" : "uncertain";
+    }
+    const nextDraft = { ...draft, boundaries: draft.boundaries.map((item) => (item.id === boundary.id ? nextBoundary : item)) };
+    const anchors = { ...batch.anchors };
+    if (!lockedAnchors && result.detection.corners) {
+      anchors[referenceId] = { quad: result.detection.corners, confirmed: false, userAdjusted: false };
+    }
+    const committed = commit({ ...batch, anchors, frozen: null, exports: [], detectionFingerprint: null }, nextDraft);
+    let analyzed: ReturnType<typeof analyzeBatch> | null = null;
+    if (scope === "all") {
+      set({ busy: "Measuring the batch with the calibrated settings", draft: committed.draft, batch: committed.batch });
+      analyzed = analyzeBatch(committed.batch, rasters(), 1, false);
+      if (gen !== workspaceGeneration) return;
+    }
+    const qualityNote = `Auto calibration ran ${result.trials.length} measured trials in ${result.elapsedMs} ms. Baseline quality ${result.baselineQuality.toFixed(3)}, chosen ${result.chosenQuality.toFixed(3)}. ${result.keptBaseline ? "Previous settings scored higher and were kept." : "A measured candidate replaced the previous settings."} ${result.searched ? "Settings were searched, not preset." : "Locked parameters were not searched."}`;
+    set({
+      batch: analyzed?.batch ?? committed.batch,
+      draft: analyzed?.revision ?? committed.draft,
+      liveQuad: !lockedAnchors && result.detection.corners ? result.detection.corners : get().liveQuad,
+      busy: null,
+      stage: "calibrate",
+      error: null,
+      note: [qualityNote, ...result.warnings, "Crop offsets, output size, pass count, and confirmation were not changed."].filter(Boolean).join(" "),
+    });
+    await persist(get());
+  },
+  undoCalibration: () => {
+    const { batch, draft } = get();
+    const parent = draft?.parentId ? batch.revisions.find((item) => item.id === draft.parentId) : undefined;
+    if (!parent) {
+      set({ error: "There is no earlier calibration revision." });
+      return;
+    }
+    set({
+      draft: structuredClone(parent),
+      batch: { ...batch, activeRevisionId: parent.id, frozen: null, exports: [], detectionFingerprint: null, geometryFingerprint: null },
+      note: "Restored the previous calibration revision. Uploads remain. Any frozen plan was invalidated.",
+    });
+    void persist(get());
+  },
+  resetCalibration: () => {
+    const { batch, draft } = get();
+    if (!draft && !batch.sources.length) return;
+    const fresh = createRevision(draft?.sourceReferenceId ?? batch.referenceSourceId, draft);
+    const committed = commit(
+      { ...batch, anchors: {}, frozen: null, exports: [], detectionFingerprint: null, geometryFingerprint: null, phase: "calibrate" },
+      fresh,
+    );
+    set({
+      batch: committed.batch,
+      draft: committed.draft,
+      liveQuad: null,
+      activeBoundaryId: committed.draft.boundaries[0]?.id ?? null,
+      error: null,
+      note: "Calibration settings returned to defaults. Uploads remain. This is not Start Over.",
+    });
+    void persist(get());
+  },
+  requestReset: () => {
+    const { batch, draft } = get();
+    const empty = !batch.sources.length && !batch.evidence.length && !batch.frozen && !draft;
+    if (empty) {
+      void get().resetWorkspace();
+      return;
+    }
+    set({ resetPrompt: true });
+  },
+  cancelReset: () => set({ resetPrompt: false, note: "Reset cancelled. The workspace was not changed." }),
+  resetWorkspace: async () => {
+    workspaceGeneration += 1;
+    const gen = workspaceGeneration;
+    set({ busy: "Clearing the workspace", resetPrompt: false, error: null });
+    originals.clear();
+    visionCache.clear();
+    previewRaster = null;
+    clearBitmapCache();
+    try {
+      await deleteWorkspaceStorage();
+    } catch (err) {
+      if (gen !== workspaceGeneration) return;
+      set({
+        busy: null,
+        error: `The workspace could not be cleared${err instanceof Error ? `: ${err.message}` : ""}. It was not marked empty. Try Start Over again.`,
+      });
+      return;
+    }
+    if (gen !== workspaceGeneration) return;
+    set({
+      batch: emptyBatch(),
+      draft: null,
+      stage: "import",
+      activeId: null,
+      activeBoundaryId: null,
+      liveQuad: null,
+      opacity: 0.9,
+      tool: "corners",
+      selectedCorner: 0,
+      busy: null,
+      error: null,
+      resetPrompt: false,
+      note: "Workspace cleared. Uploaded copies, calibration, analysis, and staged results are gone. Files on your device and earlier downloads were not deleted.",
+    });
   },
 }));
 

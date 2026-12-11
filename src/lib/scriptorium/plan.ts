@@ -1,4 +1,5 @@
-import { detectOuterBoundary, measureEdges, type DetectParams } from "./detect.ts";
+import { detectOuterBoundary, measureEdges, type DetectParams, type Detection } from "./detect.ts";
+import { selectBoundarySet, type BoundarySet } from "./boundaries.ts";
 import {
   aspectIsUsable,
   canonicalToView,
@@ -8,8 +9,10 @@ import {
   mappingCoverage,
   mappingRoundtripPx,
   photographedLongEdge,
+  pointLineDistance,
   quadIssues,
   quadToRect,
+  lineThrough,
   viewToCanonical,
 } from "./geometry.ts";
 import { applyOrientation, exifForViewTurns } from "./io.ts";
@@ -18,8 +21,10 @@ import type {
   AspectSetting,
   BatchState,
   BoundaryDef,
+  BoundaryLocks,
   CalibrationRevision,
   Candidate,
+  CornerStatus,
   EdgeId,
   Evidence,
   EvidenceScore,
@@ -36,15 +41,30 @@ const IMPROVEMENT_SUPPORT = 0.02;
 const EARLY_STOP_SUPPORT = 0.01;
 const EARLY_STOP_MOVE_PX = 0.5;
 
-export function blankBoundary(): BoundaryDef {
+export function blankLocks(): BoundaryLocks {
   return {
-    id: "b1",
-    label: "Boundary 1",
+    sensitivity: false,
+    colorTolerance: false,
+    searchRadius: false,
+    anchors: false,
+    samples: false,
+    offsets: false,
+  };
+}
+
+export function blankBoundary(index = 1): BoundaryDef {
+  return {
+    id: `b${index}`,
+    label: `Boundary ${index}`,
     planeGroup: "plane-1",
     policy: "required",
-    roles: ["reference", "canvas", "crop", "output-critical"],
+    roles: index === 1 ? ["reference", "canvas", "crop", "output-critical"] : ["reference", "supporting"],
     sensitivity: 28,
     colorTolerance: 24,
+    searchRadius: 8,
+    locks: blankLocks(),
+    corners: null,
+    cornerStatus: "empty",
     insideSamples: [],
     outsideSamples: [],
     offsetGlobal: 0,
@@ -72,6 +92,7 @@ export function createRevision(sourceReferenceId: string | null, parent: Calibra
     parentId: parent?.id ?? null,
     sourceReferenceId,
     boundaries: [blankBoundary()],
+    expectation: { mode: "exact", count: 1 },
     aspect: blankAspect(),
     orientationTurns: 0,
     createdAt: new Date().toISOString(),
@@ -97,6 +118,7 @@ export function emptyBatch(): BatchState {
     frozen: null,
     exports: [],
     exclusions: [],
+    boundaryReport: null,
     instrumentation: {
       analysisPasses: 0,
       remeasures: 0,
@@ -104,6 +126,10 @@ export function emptyBatch(): BatchState {
       previewResamples: 0,
       outputFilesWritten: 0,
       aiCalls: 0,
+      aiAttempts: 0,
+      aiSuccesses: 0,
+      aiErrors: 0,
+      aiCacheHits: 0,
     },
   };
 }
@@ -118,13 +144,56 @@ export function primaryBoundary(rev: CalibrationRevision): BoundaryDef {
   return found;
 }
 
+export function boundaryById(rev: CalibrationRevision, id: string | null | undefined): BoundaryDef {
+  return rev.boundaries.find((boundary) => boundary.id === id) ?? primaryBoundary(rev);
+}
+
+export function normalizeBoundary(boundary: Partial<BoundaryDef> | undefined, index = 1): BoundaryDef {
+  const blank = blankBoundary(index);
+  const merged = { ...blank, ...(boundary ?? {}) } as BoundaryDef;
+  return {
+    ...merged,
+    id: merged.id || blank.id,
+    searchRadius: Number.isFinite(merged.searchRadius) ? merged.searchRadius : 8,
+    locks: { ...blank.locks, ...(boundary?.locks ?? {}) },
+    corners: merged.corners ?? null,
+    cornerStatus: merged.cornerStatus ?? "empty",
+    offsetPerEdge: { ...blank.offsetPerEdge, ...(boundary?.offsetPerEdge ?? {}) },
+    insideSamples: merged.insideSamples ?? [],
+    outsideSamples: merged.outsideSamples ?? [],
+  };
+}
+
+export function normalizeRevision(rev: CalibrationRevision): CalibrationRevision {
+  const boundaries = (rev.boundaries?.length ? rev.boundaries : [blankBoundary()]).map((boundary, index) => normalizeBoundary(boundary, index + 1));
+  const expectation = rev.expectation?.count >= 1 ? rev.expectation : { mode: "exact" as const, count: 1 };
+  return { ...rev, boundaries, expectation, orientationTurns: rev.orientationTurns ?? 0 };
+}
+
+export function normalizeBatch(batch: BatchState): BatchState {
+  const blank = emptyBatch();
+  return {
+    ...blank,
+    ...batch,
+    revisions: (batch.revisions ?? []).map(normalizeRevision),
+    boundaryReport: batch.boundaryReport ?? null,
+    instrumentation: { ...blank.instrumentation, ...(batch.instrumentation ?? {}) },
+  };
+}
+
 export function detectionFingerprint(rev: CalibrationRevision, sources?: Array<{ id: string; viewTurns?: 0 | 1 | 2 | 3 }>): string {
   const b = primaryBoundary(rev);
   return JSON.stringify({
-    sensitivity: b.sensitivity,
-    colorTolerance: b.colorTolerance,
-    inside: b.insideSamples.map((s) => [round(s.x), round(s.y), round(s.r), round(s.g), round(s.b)]),
-    outside: b.outsideSamples.map((s) => [round(s.x), round(s.y), round(s.r), round(s.g), round(s.b)]),
+    expectation: rev.expectation ?? { mode: "exact", count: 1 },
+    boundaries: rev.boundaries.map((boundary) => ({
+      id: boundary.id,
+      enabled: boundary.enabled,
+      sensitivity: boundary.sensitivity,
+      colorTolerance: boundary.colorTolerance,
+      searchRadius: boundary.searchRadius ?? 8,
+      inside: boundary.insideSamples.map((s) => [round(s.x), round(s.y), round(s.r), round(s.g), round(s.b)]),
+      outside: boundary.outsideSamples.map((s) => [round(s.x), round(s.y), round(s.r), round(s.g), round(s.b)]),
+    })),
     turns: rev.orientationTurns,
     views: (sources ?? []).map((source) => [source.id, source.viewTurns ?? 0]),
     boundaryId: b.id,
@@ -132,10 +201,16 @@ export function detectionFingerprint(rev: CalibrationRevision, sources?: Array<{
 }
 
 export function geometryFingerprint(rev: CalibrationRevision, anchors: Record<string, Anchor>): string {
-  const b = primaryBoundary(rev);
   return JSON.stringify({
     aspect: rev.aspect,
-    offsets: { g: b.offsetGlobal, e: b.offsetPerEdge, u: b.offsetUnit, c: b.contourPolicy },
+    offsets: rev.boundaries.map((boundary) => ({
+      id: boundary.id,
+      g: boundary.offsetGlobal,
+      e: boundary.offsetPerEdge,
+      u: boundary.offsetUnit,
+      c: boundary.contourPolicy,
+      corners: boundary.corners?.map((point) => [round(point.x), round(point.y)]) ?? null,
+    })),
     anchors: Object.fromEntries(
       Object.entries(anchors).map(([id, a]) => [id, { q: a.quad.map((p) => [round(p.x), round(p.y)]), c: a.confirmed }]),
     ),
@@ -199,10 +274,19 @@ export function buildCandidate(input: {
     number
   >;
   const edgeProvenance = Object.fromEntries(
-    EDGE_IDS.map((id, i) => [id, provenanceFor(input.userAdjusted, support[id], residualPx[id])]),
+    EDGE_IDS.map((id) => [id, provenanceFor(input.userAdjusted, support[id], residualPx[id])]),
   ) as Record<EdgeId, Provenance>;
   const meanSupport = measured ? measured.support.reduce((s, v) => s + v, 0) / 4 : null;
   const meanResidual = measured ? measured.residualPx.reduce((s, v) => s + v, 0) / 4 : null;
+  const edgeReasons = Object.fromEntries(
+    EDGE_IDS.map((id) => {
+      const supportValue = support[id];
+      const residual = residualPx[id];
+      const weak = supportValue < 0.34 || residual > 6;
+      return [id, weak ? `${id} support ${supportValue.toFixed(2)} residual ${residual.toFixed(1)} px` : `${id} support ${supportValue.toFixed(2)}`];
+    }),
+  ) as Record<EdgeId, string>;
+  const weakEdges = EDGE_IDS.filter((id) => support[id] < 0.34 || residualPx[id] > 6);
   const consistency =
     measured && Math.max(...measured.support) > 0.05
       ? Math.min(...measured.support) / Math.max(...measured.support)
@@ -215,7 +299,11 @@ export function buildCandidate(input: {
   let coverage: number | null = null;
   let roundtrip = Infinity;
   const warnings = [...(input.detection?.warnings ?? [])];
-  if (input.userAdjusted) warnings.push("Corners are user-confirmed. Edge support was measured on the original; it was not replaced by the detector.");
+  if (input.userAdjusted && input.userConfirmed) {
+    warnings.push("Corners were explicitly confirmed. Measurements still come from the original. Confirmation cannot repair invalid geometry.");
+  } else if (input.userAdjusted) {
+    warnings.push("Corners were adjusted by hand. That is not an explicit confirmation.");
+  }
 
   if (corners && issues.length === 0 && aspectIsUsable(input.revision.aspect) && input.revision.aspect.widthOverHeight) {
     const longEdge = input.revision.aspect.longEdgePx > 0 ? input.revision.aspect.longEdgePx : photographedLongEdge(corners);
@@ -303,6 +391,15 @@ export function buildCandidate(input: {
           ? `User confirmed these corners. Evidence aggregate ${score.aggregate.toFixed(3)} (threshold ${EVIDENCE_THRESHOLD}). Confirmation does not raise the score.`
           : `Evidence aggregate ${score.aggregate.toFixed(3)} against review threshold ${EVIDENCE_THRESHOLD}. This is not a probability.`,
   });
+  const edgeHoldWaived = input.userConfirmed && weakEdges.length > 0;
+  gates.push({
+    id: "edge-support",
+    level: "review",
+    pass: weakEdges.length === 0 || input.userConfirmed,
+    detail: weakEdges.length
+      ? `${edgeHoldWaived ? "Explicit confirmation waives this review hold only. " : ""}Weak required edges: ${weakEdges.join(", ")}. ${weakEdges.map((id) => edgeReasons[id]).join("; ")}. The aggregate score does not waive this.`
+      : "Each required edge is inside the review band for support and residual.",
+  });
   gates.push({
     id: "independent-angle",
     level: "review",
@@ -323,6 +420,7 @@ export function buildCandidate(input: {
     edgeProvenance,
     support,
     residualPx,
+    edgeReasons,
     sampleSeparation: separation,
     overlayPoints: input.detection?.overlayPoints ?? [],
     contour: input.detection?.contour ?? null,
@@ -376,6 +474,7 @@ function detectParams(rev: CalibrationRevision): DetectParams {
     colorTolerance: b.colorTolerance,
     insideSamples: b.insideSamples,
     outsideSamples: b.outsideSamples,
+    searchRadius: b.searchRadius ?? 8,
     orientationTurns: rev.orientationTurns,
   };
 }
@@ -397,10 +496,151 @@ function cornerMove(a: Quad | null, b: Quad | null): number {
   return errs.length % 2 ? errs[mid] : (errs[mid - 1] + errs[mid]) / 2;
 }
 
+function lastIndex<T>(items: T[], pred: (item: T) => boolean): number {
+  for (let index = items.length - 1; index >= 0; index--) if (pred(items[index])) return index;
+  return -1;
+}
+
+function pinPrimary(rev: CalibrationRevision, corners: Quad | null, locked: boolean, confident = false): CalibrationRevision {
+  const boundary = primaryBoundary(rev);
+  const hold = locked || boundary.locks.anchors;
+  const next: BoundaryDef = {
+    ...boundary,
+    corners: hold ? (boundary.corners ?? corners) : corners,
+    cornerStatus: !corners ? "unresolved" : hold ? "manual" : confident ? "direct" : "uncertain",
+  };
+  return { ...rev, boundaries: rev.boundaries.map((item) => (item.id === boundary.id ? next : item)) };
+}
+
+export function materializeBoundaries(
+  rev: CalibrationRevision,
+  set: BoundarySet,
+  primary: { quad: Quad | null; locked: boolean },
+): CalibrationRevision {
+  const previous = new Map(rev.boundaries.map((boundary) => [boundary.id, boundary]));
+  const slots: BoundaryDef[] = [];
+  const first = normalizeBoundary(previous.get("b1"), 1);
+  const holdPrimary = primary.locked || first.locks.anchors;
+  slots.push({
+    ...first,
+    corners: holdPrimary ? (first.corners ?? primary.quad) : primary.quad,
+    cornerStatus: (!primary.quad && !holdPrimary ? "unresolved" : holdPrimary ? "manual" : "direct") as CornerStatus,
+    enabled: true,
+    policy: "required",
+  });
+  const rest = set.found.filter((item) => item.quad && (!primary.quad || cornerMove(item.quad, primary.quad) > 12));
+  let number = 2;
+  for (const item of rest) {
+    const prev = normalizeBoundary(previous.get(`b${number}`), number);
+    const hold = prev.locks.anchors && !!prev.corners;
+    slots.push({
+      ...prev,
+      id: `b${number}`,
+      label: `Boundary ${number}`,
+      corners: hold ? prev.corners : item.quad,
+      cornerStatus: (hold ? prev.cornerStatus : item.status === "extra" ? "extra" : "direct") as CornerStatus,
+      policy: item.status === "extra" ? "optional" : "required",
+      roles: ["reference", "supporting"],
+      enabled: true,
+    });
+    number += 1;
+  }
+  for (const item of set.found.filter((entry) => entry.status === "unresolved")) {
+    const prev = normalizeBoundary(previous.get(`b${number}`), number);
+    slots.push({
+      ...prev,
+      id: `b${number}`,
+      label: `Boundary ${number}`,
+      corners: prev.locks.anchors ? prev.corners : null,
+      cornerStatus: prev.locks.anchors && prev.corners ? prev.cornerStatus : "unresolved",
+      policy: "required",
+      enabled: true,
+    });
+    number += 1;
+    void item;
+  }
+  return { ...rev, boundaries: slots.length ? slots : rev.boundaries };
+}
+
+export function relationshipNote(quads: Quad[]): string {
+  if (quads.length < 2) return "No second boundary to compare. Inference was not used.";
+  const notes: string[] = [];
+  const outer = quads[0];
+  for (let index = 1; index < quads.length; index++) {
+    const inner = quads[index];
+    const margins = [0, 1, 2, 3].map((edge) => {
+      const line = lineThrough(outer[edge], outer[(edge + 1) % 4]);
+      const mid = { x: (inner[edge].x + inner[(edge + 1) % 4].x) / 2, y: (inner[edge].y + inner[(edge + 1) % 4].y) / 2 };
+      return line ? pointLineDistance(mid, line) : 0;
+    });
+    notes.push(
+      `Boundary ${index + 1} margins against boundary 1: ${margins.map((margin) => margin.toFixed(1)).join(", ")} px. These are direct measurements, not an inferred edge.`,
+    );
+  }
+  return notes.join(" ");
+}
+
+function withCountGate(candidate: Candidate, evidence: Evidence, pass: boolean, detail: string): { candidate: Candidate; evidence: Evidence } {
+  const gate: GateResult = { id: "boundary-count", level: "review", pass, detail };
+  const gates = [...candidate.gates.filter((item) => item.id !== "boundary-count"), gate];
+  return {
+    candidate: { ...candidate, gates, resolved: gates.every((item) => item.pass) },
+    evidence: { ...evidence, warnings: pass ? evidence.warnings : [...evidence.warnings, detail] },
+  };
+}
+
+function boundaryRecord(source: SourceRecord, boundary: BoundaryDef, pass: number, revisionId: string, raster: Raster): Evidence {
+  const measured = boundary.corners ? measureEdges(raster, boundary.corners, boundary.sensitivity, boundary.searchRadius || 8) : null;
+  const support = Object.fromEntries(EDGE_IDS.map((id, index) => [id, measured ? measured.support[index] : 0])) as Record<EdgeId, number>;
+  const residualPx = Object.fromEntries(EDGE_IDS.map((id, index) => [id, measured ? measured.residualPx[index] : 0])) as Record<EdgeId, number>;
+  const reasons = Object.fromEntries(
+    EDGE_IDS.map((id) => [
+      id,
+      boundary.cornerStatus === "unresolved" ? `${id} unresolved` : `${id} support ${support[id].toFixed(2)}, residual ${residualPx[id].toFixed(1)} px`,
+    ]),
+  ) as Record<EdgeId, string>;
+  const mean = measured ? measured.support.reduce((sum, value) => sum + value, 0) / 4 : null;
+  return {
+    id: `ev_${source.id}_p${pass}_${boundary.id}`,
+    sourceId: source.id,
+    boundaryId: boundary.id,
+    pass,
+    profileRevisionId: revisionId,
+    corners: boundary.corners,
+    lines: null,
+    edgeProvenance: Object.fromEntries(
+      EDGE_IDS.map((id) => [id, boundary.cornerStatus === "direct" ? "direct" : boundary.cornerStatus === "manual" ? "manual" : "uncertain"]),
+    ) as Record<EdgeId, Provenance>,
+    support,
+    residualPx,
+    edgeReasons: reasons,
+    sampleSeparation: null,
+    overlayPoints: [],
+    contour: null,
+    cornerRadiusPx: null,
+    foregroundFraction: 0,
+    alternateQuads: [],
+    confident: false,
+    warnings: [
+      boundary.cornerStatus === "unresolved"
+        ? "Expected boundary has no measured corners."
+        : `Recorded ${boundary.cornerStatus} ${boundary.label}. Mean support ${mean == null ? "n/a" : mean.toFixed(2)}.`,
+    ],
+    score: scoreFrom({
+      edgeSupport: mean,
+      sampleSeparation: null,
+      residual: measured ? 1 - Math.max(0, Math.min(1, measured.residualPx.reduce((sum, value) => sum + value, 0) / 24)) : null,
+      coverage: null,
+      consistency: null,
+    }),
+  };
+}
+
 export type AnalysisCycle = {
   batch: BatchState;
   passesRun: number;
   stopReport: string | null;
+  revision: CalibrationRevision | null;
 };
 
 function viewRaster(raster: Raster, turns: 0 | 1 | 2 | 3): Raster {
@@ -428,6 +668,7 @@ function mapDetection(
     overlayPoints: detection.overlayPoints.map(map),
     contour: detection.contour ? detection.contour.map(map) : null,
     alternateQuads: detection.alternateQuads.map((quad) => quad.map(map) as Quad),
+    ranked: detection.ranked.map((item) => ({ ...item, quad: item.quad.map(map) as Quad })),
   };
 }
 
@@ -451,6 +692,10 @@ export function analyzeBatch(
   let passesRun = 0;
   let stopReport: string | null = null;
   const previousBySource = new Map<string, Candidate>();
+  let referenceDetection: Detection | null = null;
+  let referenceCorners: Quad | null = null;
+  let referenceLocked = false;
+  const referenceId = revision.sourceReferenceId ?? batch.sources[0]?.id ?? null;
 
   for (let pass = 1; pass <= requested; pass++) {
     const passCandidates: Candidate[] = [];
@@ -490,6 +735,11 @@ export function analyzeBatch(
         passEvidence.push({ ...built.evidence, corners: chosen.corners, warnings: [...built.evidence.warnings, "Kept the earlier corner set; this pass was not better supported."] });
       }
       passCandidates.push(chosen);
+      if (source.id === referenceId) {
+        referenceDetection = detection;
+        referenceCorners = chosen.corners;
+        referenceLocked = locked;
+      }
     }
     evidence.push(...passEvidence);
     const moves: number[] = [];
@@ -515,8 +765,39 @@ export function analyzeBatch(
     }
   }
 
+  const expectation = revision.expectation ?? { mode: "exact" as const, count: 1 };
+  const referenceRaster = referenceId ? rasters.get(referenceId) : undefined;
+  let working = revision;
+  let report =
+    expectation.mode === "exact" && expectation.count === 1
+      ? "Expected 1 boundary. Search uses the outer measured object. Additional artwork lines are not extra borders unless you raise the count."
+      : "No reference photograph was available for a boundary set.";
+  if (referenceRaster && referenceDetection && expectation.mode === "exact" && expectation.count === 1) {
+    working = pinPrimary(revision, referenceCorners, referenceLocked, !!referenceDetection.confident);
+  } else if (referenceRaster && referenceDetection) {
+    const set = selectBoundarySet(referenceDetection.ranked ?? [], expectation, referenceRaster.width, referenceRaster.height);
+    working = materializeBoundaries(revision, set, { quad: referenceCorners, locked: referenceLocked });
+    report = `${set.note} ${relationshipNote(working.boundaries.flatMap((boundary) => (boundary.corners ? [boundary.corners] : [])))}`.trim();
+    const countPass = set.unresolved === 0 && (expectation.mode !== "exact" || set.extras === 0);
+    const candidateIndex = candidates.findIndex((candidate) => candidate.sourceId === referenceId);
+    const evidenceIndex = lastIndex(evidence, (item) => item.sourceId === referenceId && item.boundaryId === primaryBoundary(revision).id);
+    if (candidateIndex >= 0 && evidenceIndex >= 0) {
+      const gated = withCountGate(candidates[candidateIndex], evidence[evidenceIndex], countPass, report);
+      candidates[candidateIndex] = gated.candidate;
+      evidence[evidenceIndex] = gated.evidence;
+    }
+    const source = batch.sources.find((item) => item.id === referenceId);
+    if (source) {
+      for (const boundary of working.boundaries) {
+        if (boundary.id === primaryBoundary(working).id) continue;
+        evidence.push(boundaryRecord(source, boundary, passesRun, working.id, referenceRaster));
+      }
+    }
+  }
+
   const next: BatchState = {
     ...batch,
+    revisions: batch.revisions.map((item) => (item.id === working.id ? working : item)),
     evidence,
     candidates,
     passesRequested: requested,
@@ -524,8 +805,9 @@ export function analyzeBatch(
     earlyStop,
     stopReport,
     phase: "review",
-    detectionFingerprint: detectionFingerprint(revision, batch.sources),
-    geometryFingerprint: geometryFingerprint(revision, batch.anchors),
+    detectionFingerprint: detectionFingerprint(working, batch.sources),
+    geometryFingerprint: geometryFingerprint(working, batch.anchors),
+    boundaryReport: report,
     frozen: null,
     exports: [],
     instrumentation: {
@@ -533,7 +815,7 @@ export function analyzeBatch(
       analysisPasses: batch.instrumentation.analysisPasses + passesRun,
     },
   };
-  return { batch: next, passesRun, stopReport };
+  return { batch: next, passesRun, stopReport, revision: working };
 }
 
 /** Recompute mapping, coverage, and scores from current corners without a new detection. */
@@ -559,6 +841,7 @@ export function remeasureBatch(batch: BatchState, rasters: Map<string, Raster>):
       residualPx: null,
       foregroundFraction: prior?.foregroundFraction ?? 0,
       alternateQuads: prior?.alternateQuads ?? [],
+      ranked: [],
       confident: prior?.confident ?? false,
       explanation: prior?.warnings[0] ?? "",
       warnings: [],

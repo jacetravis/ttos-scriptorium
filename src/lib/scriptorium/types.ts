@@ -25,9 +25,32 @@ export type Sample = {
   g: number;
   b: number;
   patch: number;
+  /** Spread of the patch. High values usually mean the patch crossed an edge. */
+  dispersion?: number;
+  provenance?: "auto" | "manual";
 };
 
 export type ContourPolicy = "rectangular" | "preserve-contour" | "inset";
+
+export type BoundaryLocks = {
+  sensitivity: boolean;
+  colorTolerance: boolean;
+  searchRadius: boolean;
+  anchors: boolean;
+  samples: boolean;
+  offsets: boolean;
+};
+
+/** How many physical boundaries the search should look for. Not a crop count. */
+export type CountMode = "exact" | "minimum" | "discover";
+
+export type BoundaryExpectation = {
+  mode: CountMode;
+  /** Positive integer. Not silently clamped. */
+  count: number;
+};
+
+export type CornerStatus = "empty" | "direct" | "manual" | "uncertain" | "inferred" | "unresolved" | "extra";
 
 export type BoundaryDef = {
   id: string;
@@ -37,6 +60,12 @@ export type BoundaryDef = {
   roles: Array<"reference" | "supporting" | "output-critical" | "canvas" | "crop" | "mask">;
   sensitivity: number;
   colorTolerance: number;
+  /** Ridge search distance in source pixels. */
+  searchRadius: number;
+  locks: BoundaryLocks;
+  /** Canonical corners for this boundary. Null means the slot is unresolved, not a guess. */
+  corners: Quad | null;
+  cornerStatus: CornerStatus;
   insideSamples: Sample[];
   outsideSamples: Sample[];
   offsetGlobal: number;
@@ -63,6 +92,8 @@ export type CalibrationRevision = {
   parentId: string | null;
   sourceReferenceId: string | null;
   boundaries: BoundaryDef[];
+  /** Search target. Independent of crop, mask, and pass count. */
+  expectation: BoundaryExpectation;
   aspect: AspectSetting;
   /** Extra quarter-turns applied after the uppermost-edge rule. */
   orientationTurns: 0 | 1 | 2 | 3;
@@ -101,6 +132,8 @@ export type Evidence = {
   edgeProvenance: Record<EdgeId, Provenance>;
   support: Record<EdgeId, number>;
   residualPx: Record<EdgeId, number>;
+  /** Measured reason for each edge. A score is not a substitute for this. */
+  edgeReasons: Record<EdgeId, string>;
   sampleSeparation: number | null;
   overlayPoints: Point[];
   contour: Point[] | null;
@@ -222,6 +255,8 @@ export type BatchState = {
   frozen: FrozenPlan | null;
   exports: ExportResult[];
   exclusions: string[];
+  /** Human-readable found-versus-expected note. Not a confidence score. */
+  boundaryReport: string | null;
   instrumentation: {
     analysisPasses: number;
     remeasures: number;
@@ -229,6 +264,10 @@ export type BatchState = {
     previewResamples: number;
     outputFilesWritten: number;
     aiCalls: number;
+    aiAttempts: number;
+    aiSuccesses: number;
+    aiErrors: number;
+    aiCacheHits: number;
   };
 };
 
@@ -237,3 +276,5 @@ export const EVIDENCE_THRESHOLD = 0.45;
 export const COVERAGE_PASS = 0.995;
 export const PROMPT_VERSION = "scriptorium-boundary-v2";
 export const VISION_MODEL = "grok-4.5";
+/** Host-tested practical maximum. Requests above this are rejected, not clamped. */
+export const BOUNDARY_COUNT_MAX = 8;

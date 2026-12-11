@@ -18,8 +18,18 @@ export type DetectParams = {
   orientationTurns: 0 | 1 | 2 | 3;
   /** Approximate extent from vision. Refined against pixels. Never stored as truth. */
   proposal?: Quad | null;
+  /** Ridge half-width in source pixels. Defaults to 8. */
+  searchRadius?: number;
   /** support-area is the previous ranker, kept so accuracy can be compared. */
   rank?: "quality" | "support-area";
+};
+
+export type RankedQuad = {
+  quad: Quad;
+  support: number;
+  minSupport: number;
+  residual: number;
+  quality: number;
 };
 
 export type Detection = {
@@ -32,6 +42,8 @@ export type Detection = {
   residualPx: [number, number, number, number] | null;
   foregroundFraction: number;
   alternateQuads: Quad[];
+  /** Distinct measured candidates, best quality first. Display and set selection, not confirmation. */
+  ranked: RankedQuad[];
   confident: boolean;
   explanation: string;
   warnings: string[];
@@ -677,7 +689,6 @@ export function measureEdges(raster: Raster, quad: Quad, sensitivity: number, re
     const signed: number[] = [];
     let strong = 0;
     const samples = 72;
-    const reach = 8;
     if (!line) {
       support.push(0);
       residual.push(reach);
@@ -755,6 +766,63 @@ export function snapQuadToRidges(raster: Raster, quad: Quad, sensitivity: number
   if (edgeQuality(after) + 0.02 < edgeQuality(before)) return null;
   if (Math.min(...after.support) + 0.12 < Math.min(...before.support)) return null;
   return next;
+}
+
+const EDGE_NAMES = ["top", "right", "bottom", "left"] as const;
+
+export type SnapJudgement = {
+  quad: Quad;
+  accepted: boolean;
+  uncertain: boolean;
+  reasons: string[];
+};
+
+/** Accept a snap only when it stays local and does not discard a previously supported edge. */
+export function judgeSnap(raster: Raster, quad: Quad, sensitivity: number, reach = 8): SnapJudgement {
+  const before = measureEdges(raster, quad, sensitivity, reach);
+  const snapped = snapQuadToRidges(raster, quad, sensitivity, reach);
+  if (!snapped) {
+    return {
+      quad,
+      accepted: false,
+      uncertain: true,
+      reasons: ["Snap stayed put. The ridge fit would have left the neighborhood or weakened an edge."],
+    };
+  }
+  const after = measureEdges(raster, snapped, sensitivity, reach);
+  const reasons: string[] = [];
+  let uncertain = false;
+  for (let i = 0; i < 4; i++) {
+    if (after.support[i] + 0.08 < before.support[i] && before.support[i] >= 0.34) {
+      return {
+        quad,
+        accepted: false,
+        uncertain: true,
+        reasons: [
+          `${EDGE_NAMES[i]} support would fall from ${before.support[i].toFixed(2)} to ${after.support[i].toFixed(2)}. Previous anchors kept.`,
+        ],
+      };
+    }
+    if (after.support[i] < 0.34) {
+      uncertain = true;
+      reasons.push(`${EDGE_NAMES[i]} support ${after.support[i].toFixed(2)} is below 0.34`);
+    }
+    if (after.residualPx[i] > 6) {
+      uncertain = true;
+      reasons.push(`${EDGE_NAMES[i]} residual ${after.residualPx[i].toFixed(1)} px`);
+    }
+  }
+  const mean = after.support.reduce((sum, value) => sum + value, 0) / 4;
+  if (Math.min(...after.support) < 0.2 && mean < 0.28) {
+    return {
+      quad,
+      accepted: false,
+      uncertain: true,
+      reasons: ["No edge was strong enough to accept the snap. Previous anchors kept.", ...reasons],
+    };
+  }
+  if (!reasons.length) reasons.push("Each edge stayed inside the snap neighborhood.");
+  return { quad: snapped, accepted: true, uncertain, reasons };
 }
 
 function edgeQuality(measured: EdgeMeasure): number {
@@ -879,6 +947,7 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
   }
   if (params.proposal && quadIssues(params.proposal).length === 0) candidates.unshift(params.proposal);
   const overlayFallback = subsample(edges.length ? edges : points, 500);
+  const reach = clamp(params.searchRadius ?? 8, 2, 28);
   if (!candidates.length) {
     warnings.push("Not enough boundary evidence to fit a quadrilateral.");
     return empty(built.fraction, overlayFallback, maskContour, warnings);
@@ -900,10 +969,10 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
     if (seen.has(quadKey(quad))) continue;
     seen.add(quadKey(quad));
     const refined = refineQuad(quad, refinePool) ?? { quad, lines: [] as LineEq[] };
-    const snapped = snapQuadToRidges(raster, refined.quad, params.sensitivity) ?? refined.quad;
+    const snapped = snapQuadToRidges(raster, refined.quad, params.sensitivity, reach) ?? refined.quad;
     const turned = canonicalizeQuad(snapped, params.orientationTurns);
     if (!turned || quadIssues(turned).length) continue;
-    const measured = measureEdges(raster, turned, params.sensitivity);
+    const measured = measureEdges(raster, turned, params.sensitivity, reach);
     const support = measured.support.reduce((s, v) => s + v, 0) / 4;
     const minSupport = Math.min(...measured.support);
     const residual = measured.residualPx.reduce((s, v) => s + v, 0) / 4;
@@ -936,7 +1005,7 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
     return empty(built.fraction, overlayFallback, maskContour, warnings);
   }
   const winner = params.rank === "support-area" ? rankBySupportArea(usable, params.sensitivity) : rankByObject(usable, raster, params.proposal ?? null);
-  const measured = measureEdges(raster, winner.quad, params.sensitivity);
+  const measured = measureEdges(raster, winner.quad, params.sensitivity, reach);
   const meanSupport = measured.support.reduce((s, v) => s + v, 0) / 4;
   const names = ["top", "right", "bottom", "left"];
   const weak = measured.support.map((value, index) => (value < 0.34 ? names[index] : null)).filter((name): name is string => !!name);
@@ -956,6 +1025,16 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
     .sort((a, b) => b.quality - a.quality)
     .slice(0, 3)
     .map((choice) => choice.quad);
+  const ranked = usable
+    .slice()
+    .sort((a, b) => b.quality - a.quality || b.minSupport - a.minSupport)
+    .map((choice) => ({
+      quad: choice.quad,
+      support: choice.support,
+      minSupport: choice.minSupport,
+      residual: choice.residual,
+      quality: choice.quality,
+    }));
   return {
     corners: winner.quad,
     lines: winner.lines.length === 4 ? winner.lines : null,
@@ -966,6 +1045,7 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
     residualPx: measured.residualPx,
     foregroundFraction: built.fraction,
     alternateQuads: alternates,
+    ranked,
     confident,
     explanation: warnings[0] ?? "",
     warnings,
@@ -1072,6 +1152,7 @@ function empty(fraction: number, overlayPoints: Point[], contour: Point[] | null
     residualPx: null,
     foregroundFraction: fraction,
     alternateQuads: [],
+    ranked: [],
     confident: false,
     explanation: warnings[0] ?? "No boundary.",
     warnings,

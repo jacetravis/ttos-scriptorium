@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { applyH, canonicalToView, fitView, screenToSource, sourceToScreen, viewDimensions, viewToCanonical, type View } from "@/lib/scriptorium/geometry.ts";
 import { getOriginal, getPreviewRaster, useScriptorium } from "@/lib/scriptorium/store.ts";
 import { latestCandidate } from "@/lib/scriptorium/plan.ts";
+import { registerBitmapClear } from "@/lib/scriptorium/caches.ts";
 import type { EdgeId, Point, Quad } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
 
@@ -22,9 +23,14 @@ export function Viewport() {
   const tool = useScriptorium((s) => s.tool);
   const liveQuad = useScriptorium((s) => s.liveQuad);
   const batch = useScriptorium((s) => s.batch);
+  const boundaries = useScriptorium((s) => s.draft?.boundaries ?? []);
   const moveCorner = useScriptorium((s) => s.moveCorner);
   const addSample = useScriptorium((s) => s.addSample);
   const setTool = useScriptorium((s) => s.setTool);
+
+  useEffect(() => {
+    registerBitmapClear(() => bitmaps.clear());
+  }, []);
 
   useEffect(() => {
     userNavigated.current = false;
@@ -95,11 +101,19 @@ export function Viewport() {
       for (const alternate of evidence.alternateQuads ?? []) strokeQuadScreen(ctx, alternate, toScreen, muted, 1);
       ctx.setLineDash([]);
     }
+    for (const boundary of boundaries) {
+      if (!boundary.corners || !boundary.enabled) continue;
+      const same = quad && boundary.corners.every((point, index) => Math.abs(point.x - quad[index].x) < 0.5 && Math.abs(point.y - quad[index].y) < 0.5);
+      if (same) continue;
+      ctx.setLineDash(boundary.cornerStatus === "extra" || boundary.cornerStatus === "uncertain" ? [4, 4] : []);
+      strokeQuadScreen(ctx, boundary.corners, toScreen, boundary.cornerStatus === "unresolved" ? muted : brass, 1);
+      ctx.setLineDash([]);
+    }
     ctx.globalAlpha = opacity;
     if (quad) {
       const weak = new Set<EdgeId>(
         evidence
-          ? EDGE_IDS.filter((edge, index) => (evidence.support[edge] ?? 1) < 0.34)
+          ? EDGE_IDS.filter((edge) => (evidence.support[edge] ?? 1) < 0.34)
           : [],
       );
       ctx.lineWidth = 1.75;
