@@ -53,6 +53,11 @@
   .stage {
     white-space: nowrap;
   }
+  .stage-tab {
+    min-height: 2.5rem;
+    padding: 0.35rem 0.7rem;
+    text-align: center;
+  }
   .stage-on,
   .source-on {
     border-color: var(--color-brass);

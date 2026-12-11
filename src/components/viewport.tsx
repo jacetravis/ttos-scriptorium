@@ -536,7 +536,7 @@ function tagPoint(a: Point, b: Point, corners: Point[]): Point {
   const cx = corners.reduce((sum, point) => sum + point.x, 0) / corners.length;
   const cy = corners.reduce((sum, point) => sum + point.y, 0) / corners.length;
   const sign = (mid.x - cx) * normal.x + (mid.y - cy) * normal.y >= 0 ? 1 : -1;
-  return { x: mid.x + normal.x * sign * 16, y: mid.y + normal.y * sign * 16 };
+  return { x: mid.x + normal.x * sign * 28, y: mid.y + normal.y * sign * 28 };
 }
 
 function drawEdgeTag(ctx: CanvasRenderingContext2D, text: string, point: Point, color: string, border: string) {

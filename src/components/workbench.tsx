@@ -22,7 +22,6 @@ export function Workbench() {
   const busy = useScriptorium((s) => s.busy);
   const error = useScriptorium((s) => s.error);
   const note = useScriptorium((s) => s.note);
-  const batch = useScriptorium((s) => s.batch);
   const activeId = useScriptorium((s) => s.activeId);
   const resetPrompt = useScriptorium((s) => s.resetPrompt);
   const requestReset = useScriptorium((s) => s.requestReset);
@@ -35,57 +34,9 @@ export function Workbench() {
 
   return (
     <main className="flex h-dvh flex-col bg-bg text-fg">
-      <header className="border-b border-line px-4 py-3">
-        <div className="flex items-baseline justify-between gap-3">
-          <div>
-            <p className="font-display text-2xl leading-none">The Scriptorium</p>
-            <p className="mt-1 text-sm text-muted">Geometric extraction. Originals stay untouched until you execute.</p>
-          </div>
-          <div className="flex items-center gap-3">
-            <button type="button" className="work-button" onClick={() => requestReset()}>
-              Start over
-            </button>
-            <p className="hidden text-sm text-muted sm:block">
-              {batch.instrumentation.finalResamples} final resamples · {batch.instrumentation.analysisPasses} passes
-            </p>
-          </div>
-        </div>
-        <nav className="mt-3 flex gap-2 overflow-x-auto" aria-label="Stages">
-          {stages.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={item.id === stage ? "stage stage-on" : "stage"}
-              onClick={() => setStage(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </nav>
-        {busy && !activeId ? (
-          <div className="mt-3">
-            <WorkMeter busy={busy} />
-          </div>
-        ) : null}
-        {resetPrompt ? (
-          <div className="mt-3 flex flex-col gap-2 border border-line p-3">
-            <p className="text-sm">
-              Clear all uploaded images, calibration settings, analysis and results from this Scriptorium workspace? This cannot be undone. Files on your device and previously downloaded exports will not be deleted.
-            </p>
-            <div className="flex gap-2">
-              <button type="button" className="work-button" onClick={() => void resetWorkspace()}>
-                Clear workspace
-              </button>
-              <button type="button" className="work-button" onClick={() => cancelReset()}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        ) : null}
-      </header>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Viewport />
-        <aside className="max-h-[46dvh] shrink-0 overflow-y-auto border-t border-line lg:max-h-none lg:w-96 lg:shrink lg:border-t-0 lg:border-l">
+        <aside className="max-h-[28dvh] shrink-0 overflow-y-auto border-t border-line lg:max-h-none lg:w-80 lg:shrink lg:border-t-0 lg:border-l">
           <div className="flex flex-col gap-4 p-4">
             {error ? <p className="text-sm text-brass">{error}</p> : null}
             {note ? <p className="text-sm text-muted">{note}</p> : null}
@@ -98,6 +49,44 @@ export function Workbench() {
           </div>
         </aside>
       </div>
+      {busy && !activeId ? (
+        <div className="shrink-0 border-t border-line px-3 py-2">
+          <WorkMeter busy={busy} />
+        </div>
+      ) : null}
+      {resetPrompt ? (
+        <div className="flex shrink-0 flex-col gap-2 border-t border-line px-3 py-3">
+          <p className="text-sm">
+            Clear all uploaded images, calibration settings, analysis and results from this Scriptorium workspace? This cannot be undone. Files on your device and previously downloaded exports will not be deleted.
+          </p>
+          <div className="flex gap-2">
+            <button type="button" className="work-button" onClick={() => void resetWorkspace()}>
+              Clear workspace
+            </button>
+            <button type="button" className="work-button" onClick={() => cancelReset()}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : null}
+      <nav
+        className="flex shrink-0 items-stretch gap-1.5 overflow-x-auto border-t border-line px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+        aria-label="Stages"
+      >
+        {stages.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={item.id === stage ? "stage stage-tab stage-on" : "stage stage-tab"}
+            onClick={() => setStage(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+        <button type="button" className="stage stage-tab" onClick={() => requestReset()}>
+          Start over
+        </button>
+      </nav>
     </main>
   );
 }
