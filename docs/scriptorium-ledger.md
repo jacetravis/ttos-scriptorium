@@ -4,7 +4,8 @@ This is not a v1.0 release and it is not deployed.
 
 Product checkpoint before this closure: `646afcd16c2c7a710c3d6f126056b109e25d80a5`.
 Reviewed integration checkpoint: `3bf577d13807e4ae4419efe19ad531a035f271dd`.
-This commit is the closure candidate. GitHub Actions on this exact SHA is recorded after the push, not assumed here.
+Closure candidate: `51afe0f19dd5c529dfebff753f2c9bb3e53b9f41`.
+GitHub Actions [run 48727374780](https://github.com/jacetravis/ttos-scriptorium/actions/runs/48727374780) on that SHA completed successfully. This ledger note is a later docs commit; it does not replace that candidate.
 
 ## What changed
 
