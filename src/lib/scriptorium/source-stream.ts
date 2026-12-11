@@ -38,7 +38,7 @@ export async function executeSource(job:SourceJob, emit:OutputEmitter, signal?:A
     // Yield in a no-worker fallback; synchronous resampling itself is not interruptible there.
     await new Promise<void>(resolve=>setTimeout(resolve,0));
   };
-  await emitRaster(master,'corrected-master',outputFilename(filename,item.sourceId,'corrected-master'),0,0,[...item.warnings,decision==='best-effort'?'Best-effort release. Not fully validated.':'Frozen strict plan.'],false);
+  await emitRaster(master,'corrected-master',outputFilename(filename,item.sourceId,'corrected-master'),0,0,[...item.warnings,decision==='best-effort'?'Best-effort release. Not fully validated.':'Frozen strict plan.',item.aspectProvenance==='estimated'?'Object proportions were estimated, not supplied as a known measurement.':''].filter(Boolean),false);
   for(const layer of layers){
     guard();
     if(layer.polygon.length<3||layer.polygon.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y)))throw new Error(`Invalid mask ${layer.role}`);

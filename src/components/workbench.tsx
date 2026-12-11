@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { AutomaticShell, ModeChoice } from "./automatic-shell.tsx";
 import { StudioShell } from "./studio-shell.tsx";
 import { PreviewPlate } from "@/components/viewport.tsx";
 import { complementaryCoverage } from "@/lib/scriptorium/layers.ts";
@@ -18,6 +19,13 @@ const GATE_NAME: Record<string, string> = {
 };
 
 export function Workbench() {
+  const mode = useScriptorium((state) => state.mode);
+  const restored = useScriptorium((state) => state.restored);
+  const boot = useScriptorium((state) => state.boot);
+  useEffect(() => { if (!restored) void boot(); }, [restored, boot]);
+  if (!restored) return <main className="ss-shell" data-busy="true"><p role="status">Opening workspace…</p></main>;
+  if (mode === "automatic") return <AutomaticShell />;
+  if (mode === "choose") return <ModeChoice />;
   return <StudioShell slots={{collect:<ImportPanel/>,calibrate:<CalibratePanel/>,analyze:<AnalyzePanel/>,review:<ReviewPanel/>,prepare:<FinalizePanel/>,download:<ExportPanel/>}}/>;
 }
 

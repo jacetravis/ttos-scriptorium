@@ -107,3 +107,26 @@ Not a new extraction. Not a physical retest. Not deployed until the platform shi
 Ready is not an archive. Export is two steps: approve the plan, then create the export. Both actions lived only in the footer. On the phone the footer text was visible and the button sat under the Android navigation. Approve extraction and Create export are now the first control in that stage, and the footer puts the action above the status line with clearance for the system bar.
 
 Not a physical retest. Not deployed until the platform ships this commit.
+
+## Dual-mode intelligence, UX03
+
+Reviewed checkpoint: `f766ad07cbe6fee101e220eaca0b2a33ec5dac3e`.
+
+An empty workspace now asks for Fully Automated or Advanced before any stage rail. Fully Automated imports photographs and runs one orchestrator over the existing engine: discovery, representative selection, unlocked auto-calibration, estimated proportions, at most five analysis passes, then a strict freeze. It does not click through Advanced, does not download by itself, and does not lower a threshold. Advanced is the same five-stage studio. A saved workspace with no mode field opens in Advanced. Reset returns to the choice. A collection that is already open keeps its mode.
+
+Estimated proportions are no longer treated as a geometric failure. `uncertain` means a best-effort release or a waived review. The frozen source records `aspectProvenance` separately. A strict plan with an estimate, no waived gates, and verified outputs is `fullyValidated: true`. The quality report still says the proportion was estimated.
+
+Checked on this workspace, synthetic images only:
+
+- `npx tsc --noEmit` passed.
+- `npm test` passed, including the new automatic-preparation tests and the estimated-aspect regression. Known-aspect strict output is still `uncertain: false`. Best-effort clipped output is still `uncertain: true`.
+- Python RC03 tests: 21 passed.
+- Runtime audit: no actionable advisories. `@tanstack/react-start` 1.168.60.
+- `npm run build` succeeded. Database migration skipped because `DATABASE_URL` is not set.
+- Playwright, local preview, synthetic card, Vision left off:
+  - Fully Automated desktop: no stage rail, ready without Approve extraction, one Create export inside the viewport, ZIP only after that click. Independent verifier: strict, 1 master, 0 originals, reported resamples 1, max corner error 2.121 px, staging `opfs`. Manifest `fullyValidated` true. Quality report `aspectProvenance` estimated and `geometricallyUncertain` false.
+  - Fully Automated mobile emulation, 390×844: same shape, Create export inside the viewport. Not a physical phone.
+  - Advanced desktop single-source strict: pass, including ZIP, verifier, reload, and reset back to the mode choice.
+
+Not verified: physical Android, the original phone photographs, a weak edge that only a later cohort pass can recover, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
+

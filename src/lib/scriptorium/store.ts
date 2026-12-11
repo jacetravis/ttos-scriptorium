@@ -35,6 +35,16 @@ import {
   suggestAspect,
   tryFreeze,
 } from "./plan.ts";
+import {
+  emptyAuto,
+  incompatibleAutomatic,
+  migrateOperatingMode,
+  prepareAutomatically,
+  restoreAutoPhase,
+  shouldApplyAutomaticResult,
+  type AutoMetrics,
+  type OperatingMode,
+} from "./auto-prepare.ts";
 import { resampleMaster, telemetry } from "./resample.ts";
 import { deleteWorkspaceStorage, sessionGet, sessionSet } from "./session.ts";
 import type { Anchor, BatchState, BoundaryDef, BoundaryLocks, CalibrationRevision, CountMode, LayerDef, Quad, Raster } from "./types.ts";
@@ -60,6 +70,8 @@ let exportTask: Promise<void> | null = null;
 let resetting = false;
 let analysisAbort = new AbortController();
 let analysisRunning = false;
+let autoSerial = 0;
+let autoRunning = false;
 const offeredArchives = new Map<string, () => Promise<void>>();
 async function readOriginalBytes(id: string): Promise<ArrayBuffer> {
   const bytes = await sessionGet<ArrayBuffer>(`bytes:${id}`);
@@ -154,6 +166,8 @@ type Persisted = {
   draft: CalibrationRevision | null;
   activeId: string | null;
   stage: Stage;
+  mode?: OperatingMode;
+  auto?: AutoMetrics;
 };
 
 type WorkState = {
@@ -174,6 +188,14 @@ type WorkState = {
   liveQuad: Quad | null;
   restored: boolean;
   decodedEpoch: number;
+  mode: OperatingMode;
+  auto: AutoMetrics;
+  chooseMode: (mode: OperatingMode) => void;
+  openAdvanced: (sourceId?: string) => void;
+  returnToAutomatic: () => Promise<void>;
+  continueAutomatic: () => Promise<void>;
+  cancelAutomatic: () => void;
+  confirmOmit: (sourceIds: string[]) => Promise<void>;
   cancelExecution: () => void;
   cancelAnalysis: () => void;
   releaseArchive: () => Promise<void>;
@@ -251,18 +273,20 @@ function commit(batch: BatchState, draft: CalibrationRevision): { batch: BatchSt
   };
 }
 
-async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "stage">) {
+async function persist(state: Pick<WorkState, "batch" | "draft" | "activeId" | "stage" | "mode" | "auto">) {
   const gen = workspaceGeneration;
+  const serial = autoSerial;
   const payload: Persisted = {
     batch: state.batch,
     draft: state.draft,
     activeId: state.activeId,
     stage: state.stage,
+    mode: state.mode,
+    auto: state.auto,
   };
   try {
-    if (gen !== workspaceGeneration) return;
+    if (gen !== workspaceGeneration || serial !== autoSerial) return;
     await sessionSet("ledger", payload);
-    // Reset is queued after writes already submitted. Never delete a newer generation ledger here.
   } catch {
     /* session storage is optional; the in-memory ledger still works */
   }
@@ -346,6 +370,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   liveQuad: null,
   restored: false,
   decodedEpoch: 0,
+  mode: "choose",
+  auto: emptyAuto(),
   cancelExecution: () => exportAbort?.abort(new DOMException("Export cancelled", "AbortError")),
   cancelAnalysis: () => analysisAbort.abort(new DOMException("Analysis cancelled", "AbortError")),
   hasStagedArchive: false,
@@ -359,7 +385,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       const saved = await sessionGet<Persisted>("ledger");
       if (gen !== workspaceGeneration) return;
       if (!saved?.batch) {
-        set({ restored: true });
+        set({ restored: true, mode: "choose", auto: emptyAuto() });
       } else {
       const present = [];
       let dropped = false;
@@ -403,6 +429,12 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       const nextActive = present.some((source) => source.id === saved.activeId) ? saved.activeId : (present[0]?.id ?? null);
       const nextBoundary = nextDraft ? primaryBoundary(nextDraft).id : null;
       const restoredCandidate = nextActive && nextBoundary ? latestCandidate(nextBatch, nextActive, nextBoundary) : null;
+      const mode = migrateOperatingMode({ mode: saved.mode, sourceCount: present.length });
+      let auto = saved.auto ?? emptyAuto(mode === "automatic" ? "interrupted" : "not-started");
+      if (mode === "automatic") {
+        auto = { ...auto, phase: restoreAutoPhase(mode, dropped ? "interrupted" : auto.phase) };
+        if (dropped) auto = { ...auto, termination: "Saved corners were cleared because the orientation frame changed. Automatic preparation was not restarted." };
+      } else auto = emptyAuto();
       set({
         batch: nextBatch,
         draft: nextDraft,
@@ -410,6 +442,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         activeBoundaryId: nextBoundary,
         liveQuad: restoredCandidate?.corners ?? null,
         stage: present.length ? saved.stage : "import",
+        mode,
+        auto,
         restored: true,
         note: dropped
           ? "Saved corners were cleared because the orientation frame changed. Detect the boundary again. Original bytes were not modified."
@@ -431,6 +465,76 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     set({ visionConfigured: working });
   },
   setStage: (stage) => set({ stage }),
+  chooseMode: (mode) => {
+    if (get().batch.sources.length && mode === "choose") return;
+    set({ mode, error: null, auto: mode === "automatic" ? { ...get().auto, phase: get().batch.sources.length ? get().auto.phase : "not-started" } : get().auto });
+    void persist(get());
+  },
+  openAdvanced: (sourceId) => {
+    autoSerial += 1;
+    analysisAbort.abort(new DOMException("Opened Advanced", "AbortError"));
+    const state = get();
+    const batch = state.batch;
+    set({
+      mode: "advanced",
+      busy: null,
+      error: null,
+      stage: batch.frozen ? "export" : batch.candidates.length ? "review" : batch.sources.length ? "calibrate" : "import",
+      auto: { ...state.auto, phase: state.auto.phase === "processing" ? "interrupted" : state.auto.phase },
+    });
+    if (sourceId && batch.sources.some((source) => source.id === sourceId)) get().selectSource(sourceId);
+    void persist(get());
+  },
+  returnToAutomatic: async () => {
+    const state = get();
+    const reason = incompatibleAutomatic(state.batch);
+    if (reason) {
+      set({ error: reason, note: "Advanced configuration was kept. Nothing was discarded." });
+      return;
+    }
+    const ready = !!state.batch.frozen && state.batch.frozen.decision === "strict" && !detectionStale(state.batch, state.draft) && !geometryStale(state.batch, state.draft);
+    const phase = ready ? "ready" : state.auto.phase === "completed" ? "completed" : state.auto.phase === "cancelled" ? "cancelled" : "interrupted";
+    set({ mode: "automatic", error: null, auto: { ...state.auto, phase, stage: ready ? "Ready to export" : state.auto.stage } });
+    await persist(get());
+    if (phase === "ready" || phase === "completed" || phase === "cancelled") return;
+    await get().continueAutomatic();
+  },
+  continueAutomatic: async () => {
+    const phase = get().auto.phase;
+    const count = phase === "awaiting" || phase === "interrupted" || phase === "cancelled" ? get().auto.interventions + 1 : get().auto.interventions;
+    set({ auto: { ...get().auto, interventions: count }, error: null });
+    await runAutomaticPrepare();
+  },
+  cancelAutomatic: () => {
+    autoSerial += 1;
+    analysisAbort.abort(new DOMException("Automatic preparation cancelled", "AbortError"));
+    const current = get();
+    set({
+      busy: null,
+      auto: {
+        ...current.auto,
+        phase: "cancelled",
+        recovering: [],
+        stage: "Cancelled",
+        termination: "Cancelled. No archive was created.",
+        finishedAt: new Date().toISOString(),
+      },
+    });
+    void persist(get());
+  },
+  confirmOmit: async (sourceIds) => {
+    const batch = get().batch;
+    const known = sourceIds.filter((id) => batch.sources.some((source) => source.id === id) && !batch.exclusions.includes(id));
+    if (!known.length) return;
+    const exclusions = [...batch.exclusions, ...known];
+    set({
+      batch: { ...batch, exclusions, frozen: null, exports: [] },
+      auto: { ...get().auto, omitted: [...new Set([...get().auto.omitted, ...known])], interventions: get().auto.interventions + 1 },
+      note: `${known.length} photograph${known.length === 1 ? "" : "s"} will be omitted. The omission is recorded. Thresholds were not lowered.`,
+    });
+    await persist(get());
+    await runAutomaticPrepare();
+  },
   setOpacity: (opacity) => set({ opacity }),
   setTool: (tool) => set({ tool }),
   selectSource: (id) => {
@@ -504,6 +608,24 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       return;
     }
     const committed = commit(batch, draft);
+    if (get().mode === "automatic") {
+      const activeId = firstNew ?? committed.batch.referenceSourceId;
+      set({
+        batch: committed.batch,
+        draft: committed.draft,
+        activeId,
+        activeBoundaryId: committed.draft.boundaries[0]?.id ?? null,
+        stage: "import",
+        busy: null,
+        error: errors.length ? errors.join(" ") : null,
+        note: `Imported ${committed.batch.sources.length} original${committed.batch.sources.length === 1 ? "" : "s"}. No archive has been created. Original bytes were not modified.`,
+        auto: { ...get().auto, imported: committed.batch.sources.length, phase: "processing", stage: "Photographs imported" },
+      });
+      await persist(get());
+      if (gen !== workspaceGeneration) return;
+      await runAutomaticPrepare();
+      return;
+    }
     const referenceId = committed.batch.referenceSourceId;
     const reference = referenceId ? committed.batch.sources.find((item) => item.id === referenceId) : undefined;
     const expectationKey = `${committed.draft.expectation?.mode ?? "exact"}:${committed.draft.expectation?.count ?? 1}`;
@@ -1092,7 +1214,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         telemetry.finalResamples = before + result.resamples;
         next.instrumentation.finalResamples = telemetry.finalResamples;
         next.instrumentation.previewResamples = telemetry.previewResamples;
-        set({ batch: next, hasStagedArchive: true, busy: null, stage: "export", note: "Archive verified; browser download requested. Original bytes were not changed." });
+        set({ batch: next, hasStagedArchive: true, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", stage: "Export completed", termination: "Archive verified after Create export. Original bytes were not changed." } : get().auto, note: "Archive verified; browser download requested. Original bytes were not changed." });
         await persist(get());
       } catch (err) {
         if (gen === workspaceGeneration) set({ busy: null, error: err instanceof Error ? err.message : "Execution failed." });
@@ -1380,6 +1502,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   resetWorkspace: async () => {
     if (resetting) return;
     workspaceGeneration += 1;
+    autoSerial += 1;
     const gen = workspaceGeneration;
     set({ busy: "Clearing the workspace", resetPrompt: false, error: null });
     resetting = true;
@@ -1417,6 +1540,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       activeId: null,
       activeBoundaryId: null,
       liveQuad: null,
+      mode: "choose",
+      auto: emptyAuto(),
       opacity: 0.9,
       tool: "corners",
       selectedCorner: 0,
@@ -1427,6 +1552,96 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     });
   },
 }));
+
+async function runAutomaticPrepare(): Promise<void> {
+  if (resetting || autoRunning || analysisRunning) return;
+  const state = useScriptorium.getState();
+  if (state.mode !== "automatic") return;
+  const blocked = incompatibleAutomatic(state.batch);
+  if (blocked) {
+    useScriptorium.setState({ error: blocked, busy: null, auto: { ...state.auto, phase: "awaiting", termination: blocked, stage: "Needs attention" } });
+    await persist(useScriptorium.getState());
+    return;
+  }
+  const serial = ++autoSerial;
+  const gen = workspaceGeneration;
+  const ticket = { generation: gen, serial };
+  autoRunning = true;
+  analysisRunning = true;
+  if (analysisAbort.signal.aborted) analysisAbort = new AbortController();
+  const signal = analysisAbort.signal;
+  try {
+    const result = await prepareAutomatically({
+      batch: useScriptorium.getState().batch,
+      rasters: analysisPool(),
+      signal,
+      assertCurrent: () => {
+        if (!shouldApplyAutomaticResult(ticket, { generation: workspaceGeneration, serial: autoSerial })) {
+          const error = new Error("Stale automatic preparation.");
+          error.name = "AbortError";
+          throw error;
+        }
+      },
+      maxPasses: 5,
+      interventions: useScriptorium.getState().auto.interventions,
+      omitted: useScriptorium.getState().auto.omitted,
+      vision: useScriptorium.getState().visionConsent && useScriptorium.getState().visionConfigured === true
+        ? {
+            enabled: true,
+            propose: async (raster) => {
+              const source = useScriptorium.getState().batch.sources.find((item) => item.id === useScriptorium.getState().auto.representativeId);
+              if (!source) return null;
+              const located = await localizeExtent(source, { raster, filename: source.filename }, "exact:1");
+              if (!shouldApplyAutomaticResult(ticket, { generation: workspaceGeneration, serial: autoSerial })) return null;
+              useScriptorium.setState({ batch: countVision(useScriptorium.getState().batch, located) });
+              return located.quad;
+            },
+          }
+        : { enabled: false },
+      onProgress: async (metrics, batch) => {
+        if (!shouldApplyAutomaticResult(ticket, { generation: workspaceGeneration, serial: autoSerial })) return;
+        const draft = activeRevision(batch) ?? useScriptorium.getState().draft;
+        useScriptorium.setState({ auto: metrics, batch, draft, busy: metrics.stage });
+        await persist(useScriptorium.getState());
+      },
+    });
+    if (!shouldApplyAutomaticResult(ticket, { generation: workspaceGeneration, serial: autoSerial })) return;
+    const draft = activeRevision(result.batch) ?? useScriptorium.getState().draft;
+    const activeId = result.metrics.representativeId ?? useScriptorium.getState().activeId;
+    const boundaryId = draft ? primaryBoundary(draft).id : null;
+    useScriptorium.setState({
+      batch: result.batch,
+      draft,
+      auto: result.metrics,
+      activeId,
+      activeBoundaryId: boundaryId,
+      liveQuad: activeId && boundaryId ? latestCandidate(result.batch, activeId, boundaryId)?.corners ?? null : null,
+      busy: null,
+      stage: result.metrics.phase === "ready" ? "export" : "review",
+      error: result.metrics.phase === "awaiting" ? null : null,
+      note: result.metrics.termination,
+    });
+    await persist(useScriptorium.getState());
+  } catch (err) {
+    if (!shouldApplyAutomaticResult(ticket, { generation: workspaceGeneration, serial: autoSerial })) return;
+    const aborted = signal.aborted || (err instanceof Error && err.name === "AbortError");
+    useScriptorium.setState({
+      busy: null,
+      error: aborted ? null : err instanceof Error ? err.message : "Automatic preparation stopped.",
+      auto: {
+        ...useScriptorium.getState().auto,
+        phase: aborted ? "cancelled" : "awaiting",
+        stage: aborted ? "Cancelled" : "Needs attention",
+        termination: aborted ? "Cancelled. No archive was created." : err instanceof Error ? err.message : "Automatic preparation stopped.",
+        finishedAt: new Date().toISOString(),
+      },
+    });
+    await persist(useScriptorium.getState());
+  } finally {
+    autoRunning = false;
+    analysisRunning = false;
+  }
+}
 
 async function safeAnalyzeBatch(...args: Parameters<typeof analyzeBatch>): Promise<Awaited<ReturnType<typeof analyzeBatch>> | null> {
   const gen = workspaceGeneration;

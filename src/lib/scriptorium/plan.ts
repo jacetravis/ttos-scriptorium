@@ -882,6 +882,7 @@ export async function analyzeBatch(
   earlyStop: boolean,
   proposals?: ReadonlyMap<string, Quad | null>,
   onProgress?: (done: number, total: number) => void | Promise<void>,
+  options?: { stopWhenResolved?: boolean },
 ): Promise<AnalysisCycle> {
   const revision = activeRevision(batch);
   if (!revision) throw new Error("No calibration revision.");
@@ -1051,6 +1052,10 @@ export async function analyzeBatch(
     }
     candidates = candidates.filter((c) => !passCandidates.some((n) => n.sourceId === c.sourceId)).concat(passCandidates);
     passesRun = pass;
+    if (options?.stopWhenResolved && passCandidates.length > 0 && passCandidates.every((candidate) => candidate.resolved && !!candidate.corners)) {
+      stopReport = `Stopped after ${pass} of ${requested} passes: every included photograph passed its current gates. No further pass was run.`;
+      break;
+    }
     if ((revision.expectation?.count ?? 1) > 1 || batch.revisions.some((item) => (item.expectation?.count ?? 1) > 1)) {
       const grouped = new Map<string, Array<{ sourceId: string; slot: string; margins: MarginFractions }>>();
       for (const source of batch.sources) {
@@ -1486,7 +1491,7 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort",
     frozenSources.push({sourceId:source.id,sha256:source.sha256,candidateId:geom.candidate.id,profileId:sourceRevision.profileId,profileRevisionId:sourceRevision.id,
       perspectiveBoundaryId:sourceRevision.outputGeometry?.perspectiveBoundaryId??output.id,canvasBoundaryId:sourceRevision.outputGeometry?.canvasBoundaryId??output.id,cropBoundaryId:output.id,
       corners:cloneQuad(geom.candidate.corners!),homography:geom.homography.slice(),inverseHomography:geom.inverse.slice(),canvas:{...geom.canvas},contourPolicy:geom.contourPolicy,contour:geom.contour,
-      warnings:[...geom.candidate.warnings,...review.waived.map(x=>x.detail)],uncertain:decision==='best-effort'||geom.candidate.aspectProvenance==='estimated',layers:[...built.masks,...geom.extra]});
+      warnings:[...geom.candidate.warnings,...review.waived.map(x=>x.detail)],uncertain:decision==='best-effort'||review.waived.length>0,aspectProvenance:geom.candidate.aspectProvenance,layers:[...built.masks,...geom.extra]});
   }
   const plan: FrozenPlan = {
     id: `plan_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,

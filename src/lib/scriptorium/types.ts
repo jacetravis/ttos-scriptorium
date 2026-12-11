@@ -250,7 +250,10 @@ export type FrozenSource = {
   contourPolicy: ContourPolicy;
   contour: Point[] | null;
   warnings: string[];
+  /** Waived review or best-effort geometry. An estimated aspect is not this flag. */
   uncertain: boolean;
+  /** How the shared proportion was obtained. Independent of geometric uncertainty. */
+  aspectProvenance?: AspectMode;
   /** Canvas-space masks from this source's own corners. Empty keeps a single file. */
   layers?: Array<{ role: string; polygon: Point[]; subtract?: Point[] | null; tight?: boolean; mode?: CompositionMode }>;
 };

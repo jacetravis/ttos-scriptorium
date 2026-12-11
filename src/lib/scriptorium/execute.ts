@@ -53,7 +53,6 @@ export async function executeFrozenPlan(
       contour: item.contourPolicy === "preserve-contour" ? item.contour : null,
     });
     const pngBytes = await encodePng(raster);
-    const decodedNote = item.uncertain ? "best-effort or estimated" : "strict";
     const sha = await sha256Hex(pngBytes);
     const filename = uniqueName(outputFilename(original.filename, item.sourceId, "corrected-master"));
     outputs.push({
@@ -69,9 +68,8 @@ export async function executeFrozenPlan(
       warnings: [
         ...item.warnings,
         plan.decision === "best-effort" ? "Best-effort release. Not fully validated." : "Frozen strict plan.",
-        decodedNote === "best-effort or estimated" && plan.decision === "strict" && item.uncertain
-          ? "Aspect ratio is an estimate, or a review note remains. The file is not labeled fully validated."
-          : "",
+        item.aspectProvenance === "estimated" ? "Object proportions were estimated, not supplied as a known measurement." : "",
+        item.uncertain && plan.decision === "strict" ? "A review condition was waived. The file is not labeled fully validated." : "",
       ].filter(Boolean),
       originX: 0,
       originY: 0,

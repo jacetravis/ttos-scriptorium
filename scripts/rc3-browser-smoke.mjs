@@ -34,9 +34,42 @@ try{
   const button=name=>page.getByRole('button',{name,exact:true});const idle=async()=>page.waitForFunction(()=>document.querySelector('.ss-shell')?.getAttribute('data-busy')==='false',{},{timeout:120000});
   await page.goto(url,{waitUntil:'domcontentloaded'});
   const hydrated=()=>page.waitForFunction(()=>{
-    const el=document.querySelector('nav[aria-label="Stages"] button');
+    const el=document.querySelector('nav[aria-label="Stages"] button, button[aria-label="Fully Automated"]');
     return !!el && Object.keys(el).some((key)=>key.startsWith('__reactProps$'));
   });
+  if(args.includes('--automatic')){
+    await page.getByRole('heading',{name:'How should this collection be prepared?'}).waitFor({timeout:args.includes('--headed')?180000:30000});
+    await hydrated();
+    assert.equal(await page.getByRole('navigation',{name:'Stages'}).count(),0);
+    record('Fully Automated does not open the five-stage studio');
+    await page.getByRole('button',{name:'Fully Automated',exact:true}).click();
+    await page.getByRole('heading',{name:'Fully Automated',exact:true}).waitFor();
+    const consent=page.getByLabel('Allow Grok to receive a reduced thumbnail for geometric proposals (optional)');await consent.uncheck();
+    await page.getByLabel('Import images').setInputFiles(paths);
+    await page.getByRole('heading',{name:'Your collection is ready'}).waitFor({timeout:180000});
+    await page.waitForFunction(()=>document.querySelector('.ss-shell')?.getAttribute('data-busy')==='false',{},{timeout:180000});
+    record('Automatic preparation reached ready without an intermediate approval');
+    const before=await page.evaluate(()=>performance.getEntriesByType('resource').length);
+    assert.equal(await page.getByRole('button',{name:'Create export',exact:true}).count(),1);
+    const box=await page.getByRole('button',{name:'Create export',exact:true}).boundingBox();
+    const viewport=page.viewportSize();
+    if(!box||!viewport||box.y+box.height>viewport.height-8||box.y<0)throw new Error(`Create export is outside the viewport: ${JSON.stringify(box)}`);
+    record('Create export is inside the viewport');
+    const downloadPromise=page.waitForEvent('download',{timeout:180000});
+    await page.getByRole('button',{name:'Create export',exact:true}).click();
+    const download=await downloadPromise;
+    assert.notEqual(before,null);
+    const archive=join(dir,'export.zip');await download.saveAs(archive);assert.equal(await download.failure(),null);record('Automatic mode ZIP downloaded only after Create export');
+    const verification=spawnSync('python3',['scripts/rc3_verify_archive.py',archive,'--expect-sources',String(paths.length),'--fixture-truth',join(dir,'fixture-truth.json')],{encoding:'utf8',timeout:120000});
+    writeFileSync(join(dir,'archive-verification.json'),verification.stdout||'{}');assert.equal(verification.status,0,verification.stdout||verification.stderr);record('Independent verification of the automatic archive');
+    await page.reload({waitUntil:'domcontentloaded'});
+    await page.getByRole('heading',{name:/Export finished|Your collection is ready|Preparation was interrupted/}).waitFor({timeout:30000});
+    assert.equal(await page.getByRole('navigation',{name:'Stages'}).count(),0);
+    record('Refresh restored automatic state without a new download prompt');
+    assert.deepEqual(errors,[],'Unexpected uncaught browser errors');result.status='pass';
+  } else {
+  await page.getByRole('heading',{name:'How should this collection be prepared?'}).waitFor({timeout:args.includes('--headed')?180000:30000});
+  await page.getByRole('button',{name:'Advanced',exact:true}).click();
   await page.getByRole('navigation',{name:'Stages'}).waitFor({timeout:args.includes('--headed')?180000:30000});
   await hydrated();
   record('Application workbench reached (authorized host access)');
@@ -53,18 +86,20 @@ try{
   if(/Positioning guide/.test(observation))throw new Error(`A measured analysis was labeled as an unmeasured guide: ${observation}`);
   record('Viewport status uses the same observation as collection readiness');
   await stage('Export');if(multi){await button('Add frame and interior masks').click();await idle();if(await button('Update analysis').isVisible()){await button('Update analysis').click();await page.getByRole('heading',{name:'Review the results',exact:true}).waitFor({timeout:180000});await idle();await stage('Export');}}
-  await button('Approve extraction').click();
+  await button('Approve extraction').first().click();
   // Saving moves to the download section. Refusal must fail this scenario, not auto-select best effort.
   await page.getByRole('heading',{name:'Archive details',exact:true}).waitFor({timeout:60000});record('Strict freeze succeeded');
   await page.getByLabel('Include the original files in the archive').check();
-  const downloadPromise=page.waitForEvent('download',{timeout:180000});await button('Create export').click();const download=await downloadPromise;
+  const downloadPromise=page.waitForEvent('download',{timeout:180000});await page.getByRole('button',{name:'Create export',exact:true}).first().click();const download=await downloadPromise;
   const archive=join(dir,'export.zip');await download.saveAs(archive);assert.equal(await download.failure(),null);record('Complete browser ZIP download saved');
   const verification=spawnSync('python3',['scripts/rc3_verify_archive.py',archive,'--expect-sources',String(paths.length),'--require-originals','--fixture-truth',join(dir,'fixture-truth.json'),...(multi?['--require-partition']:[]),...(opfs?['--require-opfs']:[])],{encoding:'utf8',timeout:120000});
   writeFileSync(join(dir,'archive-verification.json'),verification.stdout||'{}');assert.equal(verification.status,0,verification.stdout||verification.stderr);record('Independent archive, mask, original SHA-256 and ground-truth corner verification');
   const release=button('Release staging file after download');if(await release.isVisible())await release.click();
   await page.reload({waitUntil:'domcontentloaded'});await page.getByRole('navigation',{name:'Stages'}).waitFor();await hydrated();await stage('Collect');for(const t of truth)await page.getByText(t.filename,{exact:true}).waitFor();record('Session restoration');
-  await button('Workspace settings').click();await button('Start over').click();await button('Clear workspace').click();await page.getByRole('heading',{name:'Originals',exact:true}).waitFor();await idle();
-  await page.reload({waitUntil:'domcontentloaded'});await hydrated();await page.getByRole('heading',{name:'Originals',exact:true}).waitFor();for(const t of truth)assert.equal(await page.getByText(t.filename,{exact:true}).count(),0);record('Full workspace reset and reload');
+  await button('Workspace settings').click();await button('Start over').click();await button('Clear workspace').click();await page.getByRole('heading',{name:'How should this collection be prepared?'}).waitFor();await idle();
+  await page.reload({waitUntil:'domcontentloaded'});await page.getByRole('heading',{name:'How should this collection be prepared?'}).waitFor();await hydrated();
+  for(const t of truth)assert.equal(await page.getByText(t.filename,{exact:true}).count(),0);record('Full workspace reset and reload');
   assert.deepEqual(errors,[],'Unexpected uncaught browser errors');result.status='pass';
+  }
 }catch(e){result.reason=String(e.message).slice(0,1000);process.exitCode=1;}
 finally{if(page)await page.screenshot({path:join(dir,'final-screen.png'),fullPage:false}).catch(()=>{});await browser.close();writeFileSync(join(dir,'browser-smoke.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));}

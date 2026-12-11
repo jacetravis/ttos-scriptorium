@@ -412,6 +412,27 @@ test("strict release of the clear fixture resamples once and keeps source colors
   assert.equal(telemetry.finalResamples, 2);
 });
 
+test("an estimated aspect does not make a strict release geometrically uncertain", async () => {
+  resetTelemetry();
+  const { raster } = load("01_clear.png");
+  const estimated = { ...knownAspect(480, 720), mode: "estimated" as const, note: "Estimated from the outline. Not a known physical measurement." };
+  const { batch, id } = batchFor("01_clear.png", raster, quadOf("01_clear.png"), estimated);
+  const analyzed = (await analyzeBatch(batch, new Map([[id, raster]]), 1, false)).batch;
+  const candidate = analyzed.candidates.find((item) => item.sourceId === id);
+  assert.equal(candidate?.aspectProvenance, "estimated");
+  assert.equal(candidate?.resolved, true, candidate?.gates.map((gate) => `${gate.id}:${gate.pass}`).join(" "));
+  const frozen = tryFreeze(analyzed, "strict");
+  assert.equal(frozen.ok, true, frozen.ok ? "" : frozen.reason);
+  if (!frozen.ok) return;
+  assert.equal(frozen.batch.frozen!.sources[0].uncertain, false);
+  assert.equal(frozen.batch.frozen!.sources[0].aspectProvenance, "estimated");
+  assert.equal(frozen.batch.frozen!.waivedGates.length, 0);
+  assert.equal(frozen.batch.exports.length, 0);
+  assert.equal(telemetry.finalResamples, 0);
+  const claim = frozen.batch.frozen!.decision === "strict" && frozen.batch.frozen!.waivedGates.length === 0 && frozen.batch.frozen!.sources.every((source) => !source.uncertain);
+  assert.equal(claim, true);
+});
+
 test("clipped geometry cannot be strict and does not invent missing pixels", async () => {
   resetTelemetry();
   const { raster } = load("05_clipped.png");
