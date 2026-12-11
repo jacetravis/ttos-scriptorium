@@ -12,6 +12,7 @@ Corrections after the installers:
 - An invalid quadrilateral names the actual geometry problem, including "self-intersecting". A missing quadrilateral still says "missing required".
 - Slot matching used by analysis considers at most eight boundaries, which is the product limit. It does not throw the batch away when detection returns more quads.
 - Share-card unit tests pass an empty directory so this project's site title and `public/og` card do not leak into assertions about other titles.
+- Workspace skill and auth-env tests no longer require the gitignored `.grok` directory. When that directory is present they still check it. A clean checkout checks the committed `AGENTS.md` and the default auth-on behavior.
 
 ## Verified here
 
