@@ -1,39 +1,41 @@
-# Scriptorium remaining work
+# Scriptorium ledger
 
-Current checkpoint: see `git log -1` after this commit lands.
+This is not a v1.0 release and it is not deployed.
 
-## Integrated in this session
+Product checkpoint before this closure: `646afcd16c2c7a710c3d6f126056b109e25d80a5`.
+Reviewed integration checkpoint: `3bf577d13807e4ae4419efe19ad531a035f271dd`.
+This commit is the closure candidate. GitHub Actions on this exact SHA is recorded after the push, not assumed here.
 
-RC01, RC02, and RC03 were applied onto `9c5fabd`. RC02's installer anchor for the geometry fingerprint was not unique because `normalizeRevision` uses the same two lines. That one replacement was made against the fingerprint object only. The other RC02 anchors matched. RC03's release files, CI gates, unique output roles, and vision opt-in default were applied after that.
+## What changed
 
-Corrections after the installers:
+- `better-auth` is pinned to 1.7.30 (exact), the current fix for GHSA-965c-763c-88jm and the other advisories that `npm audit` reported on 1.6.x. `npm audit fix --force` was not used.
+- Client sign-in uses `signIn.social`. The server popup uses `signInSocial`. Generic OAuth keeps `pkce: false` so the broker is not sent a code challenge. Grok providers still callback at `/api/auth/oauth2/callback/<id>` through an alias endpoint. Auth was not disabled and the security gate was not weakened.
+- An exact requested boundary count materializes the chosen direct set. Additional credible quads stay in the report; they are not extra required slots and they do not by themselves fail the count when the assigned count matches. Hybrid edge combinations on a frame-and-interior fixture were blocking a strict partition.
+- The batch detection fingerprint no longer includes the calibration revision id. Committing the same detection settings, including when complementary masks are added, is not treated as a new detection. Geometry still has to be remeasured before freeze.
+- The browser smoke waits until React is hydrated, then opens Advanced calibration before setting the known ratio. Assertions were not removed.
 
-- A profile with no `sourceReferenceId` uses the batch reference photograph, or the first photograph on that profile. Secondary slots are materialized again.
-- An invalid quadrilateral names the actual geometry problem, including "self-intersecting". A missing quadrilateral still says "missing required".
-- Slot matching used by analysis considers at most eight boundaries, which is the product limit. It does not throw the batch away when detection returns more quads.
-- Share-card unit tests pass an empty directory so this project's site title and `public/og` card do not leak into assertions about other titles.
-- Workspace skill and auth-env tests no longer require the gitignored `.grok` directory. When that directory is present they still check it. A clean checkout checks the committed `AGENTS.md` and the default auth-on behavior.
+## Verified on this workspace
 
-## Verified here
-
+- `@tanstack/react-start` 1.168.60. No framework security upgrade was required.
 - `npx tsc --noEmit` passed.
-- `node --experimental-strip-types --test` on the original suite plus `rc1-stream`, `rc1-export`, `rc2-core`, and `rc2-integration`: 98/98.
-- `npm test`: 197, 59, and 73 passed, zero failures, in this workspace.
-- `npm run check:auth` in this workspace: dev and build agree, sign-in off, because a dev server was reachable and `.grok/app-env.json` turns sign-in off.
-- `python3 -m unittest discover -s test -p 'rc3_*_test.py'`: 21/21.
+- `npm test`: 197, 59, and 73 passed. Zero failures.
+- `node --experimental-strip-types --test` on `test/rc1-stream.test.ts`, `test/rc1-export.test.ts`, `test/rc2-core.test.ts`, `test/rc2-integration.test.ts`: 25 passed.
+- `python3 -m unittest discover -s test -p 'rc3_*_test.py'`: 21 passed.
 - `npm run build` succeeded. Database migration skipped because `DATABASE_URL` is not set.
-- Codec bench only, Node 22, synthetic 4000×3000 raw RGBA, not photographs and not the UI. One image: 1656 ms total, 1376 ms codec, exact round trip, sampled RSS 294,789,120 bytes. Ten images: 14,448 ms total, 12,581 ms codec, sampled RSS 311,062,528 bytes, max RSS 350,620 KiB. Twenty-five images: 34,835 ms total, 30,575 ms codec, sampled RSS 324,739,072 bytes, max RSS 364,036 KiB. All round trips exact.
+- `node scripts/rc3-security.mjs`: pass. Runtime advisory counts were all zero, including critical and high.
+- `npm run check:auth` against the running dev server: dev and build agree, sign-in off. That is the local `.grok/app-env.json` configuration. A live broker sign-in with auth enabled was not performed.
+- Playwright Chromium, real UI, synthetic fixtures, Vision left off:
+  - Desktop single-source strict: pass, including downloaded ZIP. Independent verifier: strict, staging `opfs`, 1 original, 1 master, reported resamples 1, max corner error 2.121 px.
+  - Mobile emulation, single-source strict: pass. Same verifier result shape. This is not a physical phone.
+  - Desktop two-source complementary partition: pass with `--require-opfs`. Verifier: 2 sources, 2 verified partitions, 6 outputs, 2 originals, reported resamples 2, max corner error 2.121 px, staging `opfs`.
+  - Mobile emulation, two-source partition: pass with `--require-opfs`. Same verifier result. Not a physical phone.
+- Each passing smoke also restored the session after reload and cleared the workspace without deleting the already downloaded ZIP. Reset does not delete device files.
 
-## Not verified, and not a v1.0 release
+## Still not verified
 
-- [GitHub Actions run 48720701622](https://github.com/jacetravis/ttos-scriptorium/actions/runs/48720701622) on `646afcd` passed typecheck, `npm test`, the RC01/RC02 suites, the RC03 Python tests, and `npm run build`. It failed `node scripts/rc3-security.mjs`. That matches the local audit: one critical `better-auth` advisory, pinned to `~1.6.30`, with the reported fix at 1.7.30 outside the range. It was not force-upgraded. This blocks public release.
-- No browser smoke, no production preview click-through, no physical phone, no downloaded archive from the app, no independent verifier run on an app-produced ZIP.
-- No 50, 78, or 100 photograph application run. The codec numbers above are not that.
-- Not deployed. `https://ttos-scriptorium.grok.me/` was not updated by this session.
-- Grok was not called. Vision stays off until the user opts in.
-
-## Next
-
-1. Confirm GitHub Actions on the commit that stops requiring a live auth probe.
-2. Decide whether `better-auth` 1.7.30 is acceptable. Do not publish while the critical advisory remains.
-3. Run `scripts/rc3-browser-smoke.mjs` against the local preview, then a real export through the independent verifier.
+- Physical Android. Mobile emulation is not a substitute.
+- No 50, 78, or 100 photograph application run. The earlier codec bench remains a component measurement only: 1 image 1656 ms / codec 1376 ms; 10 images 14448 ms / codec 12581 ms; 25 images 34835 ms / codec 30575 ms. Exact round trips. Not UI batches.
+- Best-effort release, multi-profile editing, storage-failure injection, and reset races were not separate browser scenarios. Strict single-source and strict partition were.
+- `scripts/rc3-release-decision.py` still requires those manual gates plus a confirmed Actions run on this SHA. They are not marked passed.
+- Not deployed. `https://ttos-scriptorium.grok.me/` was not updated.
+- Vision stayed off. No photograph was sent to a model.

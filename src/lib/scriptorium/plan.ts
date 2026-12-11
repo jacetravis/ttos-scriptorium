@@ -329,7 +329,6 @@ export function batchDetectionFingerprint(batch: BatchState): string {
     pins: batch.pins ?? {},
     profiles: latest.map((item) => ({
       profileId: item.profileId,
-      revision: item.id,
       name: item.profileName || "Default",
       base: JSON.parse(detectionFingerprint(item, batch.sources)) as unknown,
     })),
@@ -707,7 +706,7 @@ export function materializeBoundaries(
     enabled: true,
     policy: "required",
   });
-  const rest = set.found.filter((item) => item.quad && (!primary.quad || cornerMove(item.quad, primary.quad) > 12));
+  const rest = set.found.filter((item) => item.status === "direct" && item.quad && (!primary.quad || cornerMove(item.quad, primary.quad) > 12));
   let number = 2;
   for (const item of rest) {
     const prev = normalizeBoundary(previous.get(`b${number}`), number);
@@ -1088,7 +1087,7 @@ export async function analyzeBatch(
         const built=buildCandidate({source,raster,revision:p,corners:q,userAdjusted:!!anchor?.userAdjusted,userConfirmed:!!anchor?.confirmed,pass:passesRun,detection:null,boundary:b});
         candidates.push(built.candidate); evidence.push(built.evidence); if(q&&built.candidate.gates.some(g=>g.id==='geometry-valid'&&g.pass))count++;
       }
-      const countPass=expectation.mode==='discover'||(expectation.mode==='minimum'?count>=expectation.count:count===expectation.count&&set.extras===0);
+      const countPass=expectation.mode==='discover'||(expectation.mode==='minimum'?count>=expectation.count:count===expectation.count);
       const note=`${source.filename}: ${count} assigned of ${expectation.count} expected. ${set.note}`;
       const gated=withCountGate(candidates[ix],evidence[ex],countPass,note); candidates[ix]=gated.candidate;evidence[ex]=gated.evidence;
       reports.push(note);

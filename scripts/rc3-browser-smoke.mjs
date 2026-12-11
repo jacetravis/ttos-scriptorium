@@ -33,13 +33,19 @@ try{
   const stage=async name=>page.getByRole('navigation',{name:'Stages'}).getByRole('button',{name,exact:true}).click();
   const button=name=>page.getByRole('button',{name,exact:true});const idle=async()=>page.waitForFunction(()=>document.querySelectorAll('[role="progressbar"]').length===0,{},{timeout:120000});
   await page.goto(url,{waitUntil:'domcontentloaded'});
+  const hydrated=()=>page.waitForFunction(()=>{
+    const el=document.querySelector('nav[aria-label="Stages"] button');
+    return !!el && Object.keys(el).some((key)=>key.startsWith('__reactProps$'));
+  });
   await page.getByRole('navigation',{name:'Stages'}).waitFor({timeout:args.includes('--headed')?180000:30000});
+  await hydrated();
   record('Application workbench reached (authorized host access)');
   const capabilities=await page.evaluate(async()=>({secureContext:isSecureContext,worker:typeof Worker!=='undefined',compression:typeof CompressionStream!=='undefined',decompression:typeof DecompressionStream!=='undefined',opfsAPI:typeof navigator.storage?.getDirectory==='function'}));result.capabilities=capabilities;
   await stage('Import');const consent=page.getByLabel('Allow Grok to receive a reduced thumbnail for geometric proposals (optional)');await consent.uncheck();
   await page.getByLabel('Import images').setInputFiles(paths);
   await page.getByRole('heading',{name:'Calibrate',exact:true}).waitFor();await idle();record('Originals imported and automatic detection completed with Vision disabled');
   if(multi){await page.getByLabel('Expected boundary count').fill('2');await button('Auto calibrate all').click();await idle();}
+  await page.getByText('Advanced calibration',{exact:true}).click();
   await page.getByLabel('Ratio width').fill('2');await page.getByLabel('Ratio height').fill('3');await button('Use ratio').click();await idle();
   // Do not manually fabricate coordinates or lower thresholds. Strict output must be demonstrably correct.
   await stage('Analyze');const passes=page.locator('input[type=range]').first();await passes.focus();await passes.press('Home');if(multi){await passes.press('ArrowRight');await passes.press('ArrowRight');}await button('Run analysis').click();
@@ -54,9 +60,9 @@ try{
   const verification=spawnSync('python3',['scripts/rc3_verify_archive.py',archive,'--expect-sources',String(paths.length),'--require-originals','--fixture-truth',join(dir,'fixture-truth.json'),...(multi?['--require-partition']:[]),...(opfs?['--require-opfs']:[])],{encoding:'utf8',timeout:120000});
   writeFileSync(join(dir,'archive-verification.json'),verification.stdout||'{}');assert.equal(verification.status,0,verification.stdout||verification.stderr);record('Independent archive, mask, original SHA-256 and ground-truth corner verification');
   const release=button('Release staging file after download');if(await release.isVisible())await release.click();
-  await page.reload({waitUntil:'domcontentloaded'});await page.getByRole('navigation',{name:'Stages'}).waitFor();await stage('Import');for(const t of truth)await page.getByText(t.filename,{exact:true}).waitFor();record('Session restoration');
+  await page.reload({waitUntil:'domcontentloaded'});await page.getByRole('navigation',{name:'Stages'}).waitFor();await hydrated();await stage('Import');for(const t of truth)await page.getByText(t.filename,{exact:true}).waitFor();record('Session restoration');
   await button('Start over').click();await button('Clear workspace').click();await page.getByRole('heading',{name:'Originals',exact:true}).waitFor();await idle();
-  await page.reload({waitUntil:'domcontentloaded'});await page.getByRole('heading',{name:'Originals',exact:true}).waitFor();for(const t of truth)assert.equal(await page.getByText(t.filename,{exact:true}).count(),0);record('Full workspace reset and reload');
+  await page.reload({waitUntil:'domcontentloaded'});await hydrated();await page.getByRole('heading',{name:'Originals',exact:true}).waitFor();for(const t of truth)assert.equal(await page.getByText(t.filename,{exact:true}).count(),0);record('Full workspace reset and reload');
   assert.deepEqual(errors,[],'Unexpected uncaught browser errors');result.status='pass';
 }catch(e){result.reason=String(e.message).slice(0,1000);process.exitCode=1;}
 finally{if(page)await page.screenshot({path:join(dir,'final-screen.png'),fullPage:false}).catch(()=>{});await browser.close();writeFileSync(join(dir,'browser-smoke.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));}

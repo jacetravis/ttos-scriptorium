@@ -30,6 +30,7 @@
  * a verified id via `@/lib/auth/middleware`.
  */
 import { betterAuth } from "better-auth";
+import { createAuthEndpoint, callbackOAuth } from "better-auth/api";
 import { bearer, genericOAuth } from "better-auth/plugins";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { getCookie } from "@tanstack/react-start/server";
@@ -162,6 +163,8 @@ const grokOAuthPlugin = authConfigured
         tokenUrl: grokTokenUrl,
         userInfoUrl: grokUserInfoUrl,
         scopes: ["openid", "profile", "email"],
+        // 1.7 turns PKCE on by default. The broker client was registered without it.
+        pkce: false,
         // `prompt: "login"` forces the broker to re-authenticate against the
         // upstream on every sign-in instead of silently reusing an existing
         // broker session. Combined with the broker sending Google
@@ -171,6 +174,31 @@ const grokOAuthPlugin = authConfigured
       })),
     })
   : null;
+
+/** Keep the broker's registered redirect URI. 1.7 otherwise moves it to `/callback/:id`. */
+function brokerCallbackPath() {
+  return {
+    id: "grok-broker-callback",
+    init(ctx: { socialProviders: Array<{ id: string; callbackPath?: string }> }) {
+      return {
+        context: {
+          socialProviders: ctx.socialProviders.map((provider) =>
+            provider.id.startsWith("grok-")
+              ? { ...provider, callbackPath: `/oauth2/callback/${provider.id}` }
+              : provider,
+          ),
+        },
+      };
+    },
+    endpoints: {
+      brokerOAuthCallback: createAuthEndpoint(
+        "/oauth2/callback/:id",
+        { method: ["GET", "POST"] },
+        async (ctx) => callbackOAuth(ctx as never),
+      ),
+    },
+  };
+}
 
 export const auth = betterAuth({
   baseURL,
@@ -236,7 +264,7 @@ export const auth = betterAuth({
 
     // One genericOAuth provider per upstream (when auth is on), all federating
     // to the broker with the SAME client and differing only by the `idp` hint.
-    ...(grokOAuthPlugin ? [grokOAuthPlugin] : []),
+    ...(grokOAuthPlugin ? [grokOAuthPlugin, brokerCallbackPath()] : []),
 
     // Accept `Authorization: Bearer <session-token>` as an alternative to the
     // cookie. Needed for the LIVE PREVIEW: the app runs in an embedded iframe
