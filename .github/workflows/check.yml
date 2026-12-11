@@ -13,7 +13,7 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm test
-      - run: npm run check:auth
+      # The live probe needs a dev server on port 8080. Its unit tests already run inside npm test.
       - run: node --experimental-strip-types --test test/rc1-stream.test.ts test/rc1-export.test.ts test/rc2-core.test.ts test/rc2-integration.test.ts
       - run: python3 -m unittest discover -s test -p "rc3_*_test.py" -v
       - run: npm run build

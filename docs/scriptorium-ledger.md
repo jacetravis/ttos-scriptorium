@@ -18,15 +18,16 @@ Corrections after the installers:
 
 - `npx tsc --noEmit` passed.
 - `node --experimental-strip-types --test` on the original suite plus `rc1-stream`, `rc1-export`, `rc2-core`, and `rc2-integration`: 98/98.
-- `npm test`: 197, 59, and 73 passed, zero failures.
-- `npm run check:auth`: dev and build agree, sign-in off in this workspace.
+- `npm test`: 197, 59, and 73 passed, zero failures, in this workspace.
+- `npm run check:auth` in this workspace: dev and build agree, sign-in off, because a dev server was reachable and `.grok/app-env.json` turns sign-in off.
 - `python3 -m unittest discover -s test -p 'rc3_*_test.py'`: 21/21.
 - `npm run build` succeeded. Database migration skipped because `DATABASE_URL` is not set.
 - Codec bench only, Node 22, synthetic 4000×3000 raw RGBA, not photographs and not the UI. One image: 1656 ms total, 1376 ms codec, exact round trip, sampled RSS 294,789,120 bytes. Ten images: 14,448 ms total, 12,581 ms codec, sampled RSS 311,062,528 bytes, max RSS 350,620 KiB. Twenty-five images: 34,835 ms total, 30,575 ms codec, sampled RSS 324,739,072 bytes, max RSS 364,036 KiB. All round trips exact.
 
 ## Not verified, and not a v1.0 release
 
-- `node scripts/rc3-security.mjs` fails. Runtime audit: 1 critical, 2 low, 0 high. The critical advisory is `better-auth`, pinned to `~1.6.30`. The reported fix is 1.7.30, outside that range. It was not force-upgraded. This blocks public release.
+- GitHub Actions on `377b005` failed in `npm test` because those checks read gitignored `.grok` files. That was corrected in `748a804`. [Run 48720493958](https://github.com/jacetravis/ttos-scriptorium/actions/runs/48720493958) then passed `npm test` and failed `npm run check:auth` with exit 2: no dev server is listening, so the probe is indeterminate, not a sign-in mismatch. The comparison is covered by `scripts/check-auth-invariant.test.mjs` inside `npm test`. The live probe stays a local check.
+- `node scripts/rc3-security.mjs` fails locally. Runtime audit: 1 critical, 2 low, 0 high. The critical advisory is `better-auth`, pinned to `~1.6.30`. The reported fix is 1.7.30, outside that range. It was not force-upgraded. This blocks public release.
 - No browser smoke, no production preview click-through, no physical phone, no downloaded archive from the app, no independent verifier run on an app-produced ZIP.
 - No 50, 78, or 100 photograph application run. The codec numbers above are not that.
 - Not deployed. `https://ttos-scriptorium.grok.me/` was not updated by this session.
@@ -34,6 +35,6 @@ Corrections after the installers:
 
 ## Next
 
-1. Confirm GitHub Actions on this commit.
+1. Confirm GitHub Actions on the commit that stops requiring a live auth probe.
 2. Decide whether `better-auth` 1.7.30 is acceptable. Do not publish while the critical advisory remains.
 3. Run `scripts/rc3-browser-smoke.mjs` against the local preview, then a real export through the independent verifier.
