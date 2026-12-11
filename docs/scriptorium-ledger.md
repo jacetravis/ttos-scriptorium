@@ -19,7 +19,7 @@ Dependency audit on this workspace, not fixed in this checkpoint:
 
 Not verified, and not claimed:
 
-- GitHub Actions for this commit has not been observed yet.
+- GitHub Actions run [48709844524](https://github.com/jacetravis/ttos-scriptorium/actions/runs/48709844524) passed: `npm ci`, `tsc --noEmit`, 73 tests, and `npm run build`. The only annotation is that `actions/checkout` and `actions/setup-node` still target Node 20.
 - No worker. No timed 1/10/25/50/100 full-resolution run.
 - The ZIP still holds encoded PNG bytes until the download is built.
 - No profile import/export and no automatic profile proposal.
