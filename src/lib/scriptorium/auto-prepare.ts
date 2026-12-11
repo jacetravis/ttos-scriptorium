@@ -59,6 +59,14 @@ export type AutoMetrics = {
   ready: boolean;
   skipRecover: boolean;
   exportFraction: number;
+  /** Unique photographs that have had an observation. Never reset when a later stage starts. */
+  examined: number;
+  /** Measurement attempts, including recovery passes. Not the same as unique photographs. */
+  attempts: number;
+  /** 1-based cursor inside the current stage. 0 before the first photograph of that stage. */
+  sourceCursor: number;
+  exportIndex: number;
+  exportTotal: number;
 };
 
 export type AutomaticStop = "continue" | "stop-resolved" | "stop-limit" | "stop-cancelled" | "stop-no-improvement";
@@ -96,6 +104,11 @@ export function emptyAuto(phase: AutoPhase = "not-started"): AutoMetrics {
     ready: false,
     skipRecover: false,
     exportFraction: 0,
+    examined: 0,
+    attempts: 0,
+    sourceCursor: 0,
+    exportIndex: 0,
+    exportTotal: 0,
   };
 }
 
@@ -113,6 +126,16 @@ export function restoreAutoPhase(mode: OperatingMode, phase?: AutoPhase | null):
   if (mode !== "automatic") return "not-started";
   if (phase === "processing" || phase === "exporting" || phase == null) return "interrupted";
   return phase;
+}
+
+export function retainObservationCounts(
+  previous: { analyzed: number; resolved: number; examined: number },
+  live: { analyzed: number; resolved: number },
+): { analyzed: number; resolved: number; examined: number } {
+  const examined = Math.max(previous.examined, previous.analyzed, live.analyzed);
+  const analyzed = Math.max(previous.analyzed, live.analyzed);
+  const resolved = live.analyzed === 0 && previous.analyzed > 0 ? Math.max(previous.resolved, live.resolved) : live.resolved;
+  return { analyzed, resolved, examined };
 }
 
 export function shouldApplyAutomaticResult(
@@ -349,10 +372,13 @@ export async function prepareAutomatically(args: {
     const tally = counted(next);
     metrics.phase = phase;
     metrics.stage = phase === "ready" ? "Ready to export" : phase === "cancelled" ? "Cancelled" : "Needs attention";
-    metrics.resolved = tally.disposition.resolved;
     metrics.unresolved = tally.unresolvedIds.length;
     metrics.recovering = [];
-    metrics.analyzed = next.sources.filter((source) => !next.exclusions.includes(source.id) && !!latestCandidate(next, source.id)?.corners).length;
+    const observed = next.sources.filter((source) => !next.exclusions.includes(source.id) && !!latestCandidate(next, source.id)?.corners).length;
+    const kept = retainObservationCounts(metrics, { analyzed: observed, resolved: tally.disposition.resolved });
+    metrics.analyzed = kept.analyzed;
+    metrics.examined = kept.examined;
+    metrics.resolved = phase === "ready" ? tally.disposition.resolved : kept.resolved;
     metrics.finishedAt = new Date().toISOString();
     metrics.durationMs = Date.now() - started;
     metrics.termination = termination;
@@ -383,9 +409,16 @@ export async function prepareAutomatically(args: {
     metrics.stage = stage;
     metrics.manualCorrections = manualCorrections(batch);
     const tally = counted(batch);
-    metrics.resolved = tally.disposition.resolved;
+    const observed = batch.sources.filter((source) => !batch.exclusions.includes(source.id) && !!latestCandidate(batch, source.id)?.corners).length;
+    const kept = retainObservationCounts(metrics, { analyzed: observed, resolved: tally.disposition.resolved });
+    metrics.analyzed = kept.analyzed;
+    metrics.examined = kept.examined;
+    metrics.resolved = kept.resolved;
     metrics.unresolved = tally.unresolvedIds.length;
-    metrics.analyzed = batch.sources.filter((source) => !batch.exclusions.includes(source.id) && !!latestCandidate(batch, source.id)?.corners).length;
+    if (prep && metrics.imported > 0) {
+      metrics.sourceCursor = Math.min(metrics.imported, Math.max(metrics.sourceCursor, Math.round(prep.fraction * metrics.imported)));
+      metrics.attempts = Math.max(metrics.attempts, metrics.passesCompleted * metrics.imported + metrics.sourceCursor);
+    }
     if (!args.onProgress) return;
     const now = Date.now();
     if (!force && now - lastPublish < 120) return;

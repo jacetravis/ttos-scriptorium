@@ -1349,12 +1349,12 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           return { id: source.id, filename: source.filename, sha256: source.sha256, profileId: revision?.profileId ?? null, profileRevisionId: revision?.id ?? null, profileName: revision?.profileName ?? null };
         });
         result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: state.outputPolicy.package === "deck" ? false : !!options?.includeOriginals, packageMode: state.outputPolicy.package, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
-          progress: (done, total) => {
+          progress: (done, total, detail) => {
             assertCurrent();
             const fraction = total ? done / total : 0;
             set({
-              busy: `Staging verified archive ${done} of ${total}`,
-              auto: get().mode === "automatic" ? { ...get().auto, phase: "exporting", exportFraction: fraction, stage: "Staging verified archive" } : get().auto,
+              busy: detail,
+              auto: get().mode === "automatic" ? { ...get().auto, phase: "exporting", exportFraction: fraction, exportIndex: done, exportTotal: total, stage: detail } : get().auto,
             });
           },
         });
@@ -1405,7 +1405,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       } catch (err) {
         if (gen === workspaceGeneration) set({
           busy: null,
-          error: err instanceof Error ? err.message : "Execution failed.",
+          error: `${err instanceof Error ? err.message : "Execution failed."} The prepared plan was kept. Create export can be tried again without repeating boundary analysis.`,
           auto: get().mode === "automatic" && get().auto.phase === "exporting" ? { ...get().auto, phase: "ready", ready: !!get().batch.frozen, stage: "Export was not completed", exportFraction: 0 } : get().auto,
         });
       } finally {

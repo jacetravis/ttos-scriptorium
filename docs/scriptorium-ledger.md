@@ -186,5 +186,35 @@ Checked on this workspace, synthetic images only:
 
 Not verified: physical Android, the original phone photographs, a real TToS import of a deck archive, WebP compatibility, a browser save-picker round trip, or the deployed site. JPEG was verified by this studio’s own decoder plus an independent SOF0 size read, not by The Threshold of Solace. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
 
+## Vector Observatory, UX06
+
+Reviewed checkpoint: `3d87a524ef9d2348a1a1bd06ec4c505ea5c583f6`.
+
+A physical Android export of 20 Threshold Standard photographs, planned at 1474×2560, failed with `Maximum call stack size exceeded`. The cause was `encodeBaselineJpeg` spreading the whole scan into `Array.push`. A 500,000-byte spread throws `RangeError` here. The scan is now copied into a `Uint8Array` with the header and the end-of-image marker. Huffman and quant marker tables stay small and are copied in a loop. Threshold Standard resolution, the fidelity ladder, collection size, and acceptance thresholds were not lowered to avoid the defect.
+
+Deck deliveries keep filename, dimensions, checksum, encoder setting, byte length, and budget relation after the bytes are staged. They do not keep a second copy of the encoded buffer. Unpacked-byte accounting stays incremental. A failed export disposes the incomplete stage, keeps the frozen plan and the uploaded originals, and names the image, for example `JPEG encoding failed while preparing image 3 of 20`. Create export can be tried again without another boundary search. A partial zip is not reported as success.
+
+In the browser, JPEG budget search runs in a worker and can be terminated on cancel. Node tests call the same encoder directly. Candidates still come from the one resampled raster. The chosen file is not decoded a second time after the fidelity check. Spreads of evidence and candidate lists are small records, not image buffers, and were left alone.
+
+The ready summary for a JPEG profile now states planned dimensions, image count, the preferred per-image range, and a collection target labeled as an estimate. Twenty Standard images therefore read as about 5–10 MB before archive overhead, not as the uncompressed RGBA workload. That workload moved under Advanced size diagnostics. After export, the note reports the actual encoded byte count and whether files landed inside the range, under it without padding, or over it to keep detail.
+
+Examined and resolved counts no longer drop to zero when recovery starts if the active revision does not yet own the earlier observations. The processing screen is a recessed optical instrument: perspective grid, reticle, correspondence, convergence, a green lock only after real validation, and archive assembly tied to export progress. Telemetry uses the live counts. Reduced motion and a hidden document stop the animation. It is not a photograph and not a copy of an existing display.
+
+Checked on this workspace:
+
+- `npx tsc --noEmit` passed.
+- `npm test` passed: 197 script tests, 59 app tests, 124 Scriptorium tests including export reliability. Zero failures.
+- The reliability tests assemble a 500,000-byte scan, encode and decode 640, 1600, 1474×2560, and a 3840 long edge, and produce grain payloads above 500 KB and above 1 MB without changing dimensions. Fidelity stayed within the existing mean-absolute-error gate. Deck metadata records for 1, 20, and 78 images do not retain the buffers.
+- RC01–RC02 tests: 25 passed. Python RC03 tests: 21 passed.
+- Runtime audit: no actionable advisories. `@tanstack/react-start` 1.168.60.
+- `npm run build` succeeded. Database migration skipped because `DATABASE_URL` is not set.
+- Playwright, local preview, synthetic card, Vision left off:
+  - Fully Automated desktop and 390×844, default PNG archive: pass. Independent verifier still strict, one resample, corner error 2.121 px. Not a physical phone.
+  - Advanced desktop single-source strict: pass, including ZIP, verifier, reload, and reset.
+  - Fully Automated mobile-width Threshold Standard deck import of one synthetic card: one `001-card.jpg`, one `threshold-edition.json`, JPEG signature, actual encoded size 5298 bytes reported as under the preferred range without padding. No uncaught page error.
+
+Not verified: the original 20 photographs on a physical Android device, a 20-image or 78-image browser export at 1474×2560, a full 3840×2160 frame (the 3840 case is a 3840×640 gradient), a browser save-picker round trip, or the deployed site. This is not a v1.0 claim. `https://ttos-scriptorium.grok.me/` was not updated.
+
+
 
 

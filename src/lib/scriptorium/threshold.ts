@@ -1,5 +1,6 @@
 import { encodeStraightPng } from "./png-straight.ts";
-import { contrastEnergy, decodeBaselineJpeg, encodeJpegForBudget, jpegFrameSize, jpegSignature, meanAbsRgb } from "./jpeg-baseline.ts";
+import { jpegFrameSize, jpegSignature } from "./jpeg-baseline.ts";
+import { encodeJpegOffThread } from "./jpeg-worker-client.ts";
 import { sha256Hex } from "./io.ts";
 import type { Raster } from "./types.ts";
 
@@ -223,7 +224,7 @@ export type DeckDelivery = {
 };
 
 /** Encodes the already resampled raster. It does not scale, sharpen, or resample again. */
-export async function encodeDeckRaster(raster: Raster, profile: ThresholdProfile, filename: string): Promise<DeckDelivery> {
+export async function encodeDeckRaster(raster: Raster, profile: ThresholdProfile, filename: string, signal?: AbortSignal): Promise<DeckDelivery> {
   const transparent = rasterHasTransparency(raster);
   if (profile.encoding === "png" || transparent) {
     const bytes = await encodeStraightPng(raster);
@@ -243,18 +244,12 @@ export async function encodeDeckRaster(raster: Raster, profile: ThresholdProfile
         : "Archival PNG. The corrected raster was not reduced to meet a byte target.",
     };
   }
-  const encoded = encodeJpegForBudget(raster, profile.budget ? { min: profile.budget[0], max: profile.budget[1] } : null);
+  const encoded = await encodeJpegOffThread(raster, profile.budget ? { min: profile.budget[0], max: profile.budget[1] } : null, signal);
   const frame = jpegFrameSize(encoded.bytes);
   if (!jpegSignature(encoded.bytes) || frame.width !== raster.width || frame.height !== raster.height) {
     throw new Error("JPEG verification failed. The file was not packaged.");
   }
-  const decoded = decodeBaselineJpeg(encoded.bytes);
-  const meanAbs = meanAbsRgb(raster, decoded);
-  if (meanAbs > 8) throw new Error("JPEG moved too far from the corrected raster. It was not packaged.");
-  const sourceEnergy = contrastEnergy(raster);
-  if (sourceEnergy >= 24 && contrastEnergy(decoded) < sourceEnergy * 0.7) {
-    throw new Error("JPEG lost the contrast of the corrected raster. It was not packaged.");
-  }
+  if (encoded.meanAbs > 8) throw new Error("JPEG moved too far from the corrected raster. It was not packaged.");
   return {
     filename,
     bytes: encoded.bytes,
@@ -265,7 +260,7 @@ export async function encodeDeckRaster(raster: Raster, profile: ThresholdProfile
     encoderSetting: encoded.setting,
     chroma: encoded.chroma,
     withinPreferredBudget: encoded.withinPreferredBudget,
-    meanAbs,
+    meanAbs: encoded.meanAbs,
     note: encoded.note,
   };
 }

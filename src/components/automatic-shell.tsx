@@ -93,6 +93,7 @@ export function AutomaticShell() {
               <p>{proportionsDisclosure(batch)}</p>
               <p>{fidelityLine(state.outputPolicy)} {dimensionLine(state.outputPolicy)}</p>
               <p>{sizeLine(batch, state.outputPolicy)}</p>
+              <details className="ss-disclosure"><summary>Advanced size diagnostics</summary><p>{diagnosticLine(batch, state.outputPolicy)}</p></details>
               <p>{formatLine(state.outputPolicy)}</p>
               {omittedNames.length ? <p>Omitted: {omittedNames.join(", ")}.</p> : null}
               <p>{auto.passesCompleted} analysis pass{auto.passesCompleted === 1 ? "" : "es"}. {auto.populations} calibration population{auto.populations === 1 ? "" : "s"}.</p>
@@ -159,7 +160,6 @@ function ProgressStep() {
   return (
     <section className="ss-choice">
       <h1>Preparing your collection</h1>
-      <p>The original photographs are not being changed. This is measurement, not the final export.</p>
       <ProcessingInstrument
         stage={auto.prepStage}
         fraction={auto.stageFraction}
@@ -168,17 +168,28 @@ function ProgressStep() {
         verified={verified}
         recovered={auto.recovered > 0}
         exporting={false}
+        examined={auto.examined || auto.analyzed}
+        resolved={auto.resolved}
+        recovery={auto.recovering.length}
+        pass={auto.passesCompleted}
+        sourceIndex={auto.sourceCursor || auto.analyzed}
+        sourceTotal={auto.imported}
+        attempts={auto.attempts}
       />
-      <ul className="ss-metrics">
-        <li>Photographs imported: {auto.imported}</li>
-        <li>Photographs analyzed: {auto.analyzed}</li>
-        <li>Boundaries resolved: {auto.resolved}</li>
-        <li>Undergoing recovery: {auto.recovering.length}</li>
-        <li>Current stage: {auto.stage || "Working"}</li>
-        <li>Completed analysis passes: {auto.passesCompleted}</li>
-        <li>Still unresolved: {auto.unresolved}</li>
-      </ul>
-      <details className="ss-disclosure"><summary>Progress details</summary><p>{auto.termination || auto.stage}</p>{auto.representativeReason ? <p>{auto.representativeReason}</p> : null}</details>
+      <details className="ss-disclosure"><summary>Progress details</summary>
+        <ul className="ss-metrics">
+          <li>Photographs imported: {auto.imported}</li>
+          <li>Photographs examined: {auto.examined || auto.analyzed}</li>
+          <li>Measurement attempts: {auto.attempts}</li>
+          <li>Boundaries resolved: {auto.resolved}</li>
+          <li>Undergoing recovery: {auto.recovering.length}</li>
+          <li>Current stage: {auto.stage || "Working"}</li>
+          <li>Completed analysis passes: {auto.passesCompleted}</li>
+          <li>Still unresolved: {auto.unresolved}</li>
+        </ul>
+        <p>{auto.termination || "Counts are completed work. The picture is not a photograph and not a fabricated measurement."}</p>
+        {auto.representativeReason ? <p>{auto.representativeReason}</p> : null}
+      </details>
     </section>
   );
 }
@@ -189,7 +200,22 @@ function ExportStep() {
     <section className="ss-choice">
       <h1>Creating the archive</h1>
       <p>This is the final sampling and verification. It is not another boundary search.</p>
-      <ProcessingInstrument stage="finished" fraction={auto.exportFraction} overall={auto.exportFraction} label={auto.stage || "Staging verified archive"} verified exporting recovered={false} />
+      <ProcessingInstrument
+        stage="finished"
+        fraction={auto.exportFraction}
+        overall={auto.exportFraction}
+        label={auto.stage || "Staging verified archive"}
+        verified
+        exporting
+        recovered={false}
+        examined={auto.imported}
+        resolved={auto.resolved}
+        recovery={0}
+        pass={auto.passesCompleted}
+        sourceIndex={auto.exportIndex}
+        sourceTotal={auto.exportTotal || auto.imported}
+        attempts={auto.attempts}
+      />
     </section>
   );
 }
@@ -240,6 +266,7 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
         )}
         {estimate ? <p>Pre-crop estimate from the photograph {photo?.width}×{photo?.height}: about {estimate.width}×{estimate.height}. {estimate.note}</p> : policy.fidelity === "threshold" ? <ThresholdEstimate batch={batch} policy={policy} /> : <p>Import a photograph to see a pre-crop estimate. Final size follows the measured object, not the full frame.</p>}
         <p>{sizeLine(batch, policy)}</p>
+        <details className="ss-disclosure"><summary>Advanced size diagnostics</summary><p>{diagnosticLine(batch, policy)}</p></details>
         <p>{policy.fidelity === "threshold" ? "The Scriptorium archive stays verified PNG. Deck import encodes opaque images as JPEG after that one resample. WebP is not offered. An encoder setting is not a visual-quality percentage." : "Lossless PNG only. An unsupported format is refused and nothing is encoded."}</p>
         <div className="ss-policy-row" role="group" aria-label="Archive package">
           <button type="button" className="ss-secondary" aria-pressed={policy.package === "studio"} onClick={() => setPolicy({ package: "studio" })}>Scriptorium archive</button>
@@ -324,26 +351,52 @@ function DeckMark() {
 }
 
 function sizeLine(batch: ReturnType<typeof useScriptorium.getState>["batch"], policy: OutputPolicy): string {
-  const frozen = batch.frozen?.sources ?? [];
-  if (frozen.length) {
-    const widths = frozen.map((source) => source.canvas.width);
-    const heights = frozen.map((source) => source.canvas.height);
-    const same = widths.every((width) => width === widths[0]) && heights.every((height) => height === heights[0]);
-    const range = same ? `${widths[0]}×${heights[0]}` : `${Math.min(...widths)}×${Math.min(...heights)} to ${Math.max(...widths)}×${Math.max(...heights)}`;
-    return `Planned output ${range}. ${uncompressedRasterNote(frozen.map((source) => ({ canvas: source.canvas })))}`;
+  const planned = plannedCanvases(batch, policy);
+  if (!planned) return "Planned output size appears after the object is measured. Nothing is capped at 2048 or 4096.";
+  if (!planned.count) return planned.range;
+  const range = planned.range;
+  const count = planned.count;
+  if (policy.fidelity === "threshold") {
+    const profile = thresholdProfile(policy.thresholdProfile);
+    if (!profile.budget || profile.encoding === "png") return `Planned output ${range}. ${count} archival image${count === 1 ? "" : "s"} at the measured size. Lossless PNG. No byte-target reduction. The encoded size is known only after export.`;
+    const low = profile.budget[0] * count;
+    const high = profile.budget[1] * count;
+    const unit = policy.package === "deck" ? "JPEG" : "prepared";
+    return `Planned output ${range}. ${count} ${unit} image${count === 1 ? "" : "s"}. Preferred ${Math.round(profile.budget[0] / 1000)}–${Math.round(profile.budget[1] / 1000)} KB each, about ${formatBytes(low)}–${formatBytes(high)} before archive overhead. Target estimate, not a promised size.`;
   }
-  const natives = batch.sources.flatMap((source) => {
-    const canvas = latestCandidate(batch, source.id)?.canvas;
-    return canvas ? [{ sourceId: source.id, width: canvas.width, height: canvas.height }] : [];
-  });
-  if (!natives.length) return "Planned output size appears after the object is measured. Nothing is capped at 2048 or 4096.";
-  const planned = planOutputs(natives, policy);
-  if (!planned.ok) return `${planned.reason} ${planned.alternative}`;
-  const widths = planned.outputs.map((item) => item.canvas.width);
-  const heights = planned.outputs.map((item) => item.canvas.height);
-  const same = new Set(planned.outputs.map((item) => `${item.canvas.width}x${item.canvas.height}`)).size === 1;
+  return `Planned output ${range}. ${count} verified PNG master${count === 1 ? "" : "s"}. The encoded size is known after export.`;
+}
+
+function diagnosticLine(batch: ReturnType<typeof useScriptorium.getState>["batch"], policy: OutputPolicy): string {
+  const planned = plannedCanvases(batch, policy);
+  if (!planned?.canvases.length) return "Uncompressed raster size is not known until the object is measured. It is an intermediate RGBA workload, not the encoded archive.";
+  return `${uncompressedRasterNote(planned.canvases)} This is the intermediate straight-alpha workload, not the encoded JPEG or PNG archive size.`;
+}
+
+function plannedCanvases(batch: ReturnType<typeof useScriptorium.getState>["batch"], policy: OutputPolicy): { range: string; count: number; canvases: Array<{ canvas: { width: number; height: number } }> } | null {
+  const frozen = batch.frozen?.sources ?? [];
+  let refusal = "";
+  const canvases = frozen.length
+    ? frozen.map((source) => ({ canvas: source.canvas }))
+    : (() => {
+        const natives = batch.sources.flatMap((source) => {
+          const canvas = latestCandidate(batch, source.id)?.canvas;
+          return canvas ? [{ sourceId: source.id, width: canvas.width, height: canvas.height }] : [];
+        });
+        if (!natives.length) return [];
+        const planned = planOutputs(natives, policy);
+        if (!planned.ok) {
+          refusal = `${planned.reason} ${planned.alternative}`;
+          return [];
+        }
+        return planned.outputs;
+      })();
+  if (!canvases.length) return refusal ? { range: refusal, count: 0, canvases: [] } : null;
+  const widths = canvases.map((item) => item.canvas.width);
+  const heights = canvases.map((item) => item.canvas.height);
+  const same = widths.every((width) => width === widths[0]) && heights.every((height) => height === heights[0]);
   const range = same ? `${widths[0]}×${heights[0]}` : `${Math.min(...widths)}×${Math.min(...heights)} to ${Math.max(...widths)}×${Math.max(...heights)}`;
-  return `Planned output ${range}. ${planned.note} ${uncompressedRasterNote(planned.outputs)}`;
+  return { range, count: canvases.length, canvases };
 }
 
 function StoppedStep() {

@@ -104,7 +104,16 @@ function amplitude(value: number, length: number): number {
 class Bits {
   private acc = 0;
   private n = 0;
-  readonly bytes: number[] = [];
+  private buf = new Uint8Array(4096);
+  private len = 0;
+  private pushByte(byte: number) {
+    if (this.len === this.buf.length) {
+      const next = new Uint8Array(this.buf.length * 2);
+      next.set(this.buf);
+      this.buf = next;
+    }
+    this.buf[this.len++] = byte;
+  }
   put(code: number, len: number) {
     if (!len) return;
     this.acc = this.acc * 2 ** len + (code & (2 ** len - 1));
@@ -113,18 +122,22 @@ class Bits {
       this.n -= 8;
       const byte = Math.floor(this.acc / 2 ** this.n) & 255;
       this.acc %= 2 ** this.n;
-      this.bytes.push(byte);
-      if (byte === 0xff) this.bytes.push(0);
+      this.pushByte(byte);
+      if (byte === 0xff) this.pushByte(0);
     }
   }
   flush() {
     if (!this.n) return;
     const pad = 2 ** (8 - this.n) - 1;
     const byte = (this.acc * 2 ** (8 - this.n) + pad) & 255;
-    this.bytes.push(byte);
-    if (byte === 0xff) this.bytes.push(0);
+    this.pushByte(byte);
+    if (byte === 0xff) this.pushByte(0);
     this.n = 0;
     this.acc = 0;
+  }
+  /** Filled scan bytes only. Not a growing number list. */
+  scan(): Uint8Array {
+    return this.buf.subarray(0, this.len);
   }
 }
 
@@ -200,7 +213,18 @@ function writeBlock(bits: Bits, spatial: Float64Array, quant: number[], dc: Map<
 }
 
 function marker(bytes: number[], type: number, data: number[]) {
-  bytes.push(0xff, type, (data.length + 2) >> 8, (data.length + 2) & 255, ...data);
+  bytes.push(0xff, type, (data.length + 2) >> 8, (data.length + 2) & 255);
+  for (let index = 0; index < data.length; index++) bytes.push(data[index]);
+}
+
+/** Header plus scan plus EOI. Large scans are copied. They are never spread into call arguments. */
+export function concatJpeg(header: Uint8Array, scan: Uint8Array): Uint8Array {
+  const result = new Uint8Array(header.length + scan.length + 2);
+  result.set(header, 0);
+  result.set(scan, header.length);
+  result[result.length - 2] = 0xff;
+  result[result.length - 1] = 0xd9;
+  return result;
 }
 
 function quantBytes(table: number[], id: number): number[] {
@@ -294,8 +318,9 @@ export function encodeBaselineJpeg(raster: Raster, quality: number): Uint8Array 
     ...dhtBytes(AC_C_BITS, AC_C_VALS, 0x11),
   ]);
   marker(out, 0xda, [3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
-  out.push(...bits.bytes, 0xff, 0xd9);
-  return Uint8Array.from(out);
+  const header = new Uint8Array(out.length);
+  for (let index = 0; index < out.length; index++) header[index] = out[index];
+  return concatJpeg(header, bits.scan());
 }
 
 class Reader {
@@ -525,7 +550,7 @@ export function encodeJpegForBudget(raster: Raster, budget: { min: number; max: 
         : over
           ? `Preferred byte range was exceeded at setting ${setting} so detail would not be crushed. 4:4:4. Not a visual-quality percentage.`
           : `Encoder setting ${setting}, 4:4:4, inside the preferred byte range. Not a visual-quality percentage.`;
-    const current: JpegEncoding = { bytes, setting, chroma: "4:4:4", withinPreferredBudget: !budget || (bytes.length <= budget.max && bytes.length >= 0), meanAbs, note };
+    const current: JpegEncoding = { bytes, setting, chroma: "4:4:4", withinPreferredBudget: !budget || bytes.length <= budget.max, meanAbs, note };
     if (!held) break;
     chosen = current;
     if (!over) break;
