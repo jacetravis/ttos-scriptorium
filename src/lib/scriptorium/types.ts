@@ -285,6 +285,9 @@ export type FrozenPlan = {
     filename: string;
     thresholdProfile?: "legacy" | "compact" | "standard" | "collector" | "archival" | null;
     package?: "studio" | "deck";
+    /** Encode-time deck fill. Absent on older plans means neutral white for artificial padding only. */
+    thresholdPadding?: "neutral" | "color" | "preserve";
+    thresholdPaddingColor?: string;
   } | null;
 };
 

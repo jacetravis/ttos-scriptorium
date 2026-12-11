@@ -223,6 +223,19 @@ The processing picture is now a smoked phosphor chamber in the Scriptorium housi
 
 Checked on this workspace for the chamber only: the component renders the six scenes with live counts, green appears only on a verified validation lock and a finished archive seal, and the idle state keeps an indeterminate bar. The 20-photograph Android export was not run again. The site was not updated.
 
+## Threshold padding, UX06.1
+
+An inspected Threshold Standard deck of 20 photographs, all 1474×2560, decoded and matched its checksums. Fifteen files were JPEG, together 9.57 MB. Five were PNG, together 28.17 MB. The archive was 37.76 MB. Each PNG had exactly 2,948 transparent pixels, and those pixels were only the first and last rows. The frozen placement was x=0, y=1, content 1474×2558. That is artificial canvas padding from uniform rounding, not transparency inside the photograph. The PNG choice was the existing safeguard doing what it was told.
+
+Deck import can now tell those cases apart. Fully transparent pixels whose centers lie outside the placed photograph are artificial padding. Partial alpha inside the photograph is extracted-content transparency. A preserved contour, a missing source sample, and an advanced layer are separate and are not filled. The recommended deck policy is disclosed neutral white, `#ffffff`. A chosen `#rrggbb` is the other opaque choice. Keeping transparency leaves the PNG. The fill is a copy of the already resampled raster. It does not resample, crop, stretch, or repaint the photograph. The Scriptorium PNG master is still transparent. Complementary layers still refuse the deck package. The JPEG ladder is unchanged, so a file above 500 KB is still kept rather than crushed. Preferred ranges are described as targets. If measured byte lengths for the same images are supplied, the estimate uses those instead of the target band. The inspected 20-image result is quoted as an observation, not as this collection's size.
+
+The in-repo encoder still uses the baseline standard Huffman tables. A custom table would be a different bitstream and was not added. The 3.12 MB figure came from a separate encoder on the five real PNGs. This workspace did not re-encode those photographs, so that size is not claimed for this encoder.
+
+Checked here: census of a 1474×2560 raster with content 1474×2558 reports 2,948 artificial pixels and leaves an interior hole unfilled. Authorized neutral padding produces a verified 1474×2560 JPEG, checksummed, 4:4:4, mean absolute error at or under 8, without mutating the source buffer. Content transparency, contour preservation, layers, missing samples, an invalid color, and an explicit preserve policy stay PNG. Changing the padding policy does not change the resample key. `npx tsc --noEmit` passed. `@tanstack/react-start` 1.168.60.
+
+Not verified: the original 20 photographs through this encoder, a physical Android export, or the deployed site. `https://ttos-scriptorium.grok.me/` was not updated.
+
+
 
 
 

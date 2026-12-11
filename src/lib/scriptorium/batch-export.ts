@@ -3,7 +3,8 @@ import { runSource } from './source-worker-client.ts';
 import { claimArchivePath, sha256Hex } from './io.ts';
 import { decodeOriginal } from './decode.ts';
 import { decodeStraightPng } from './png-straight.ts';
-import { compatibilityNote, deckFilename, encodeDeckRaster, rasterHasTransparency, refuseDeckPackage, thresholdProfile, TTOS_CURRENT, type DeckDelivery } from './threshold.ts';
+import { compatibilityNote, deckFilename, encodeDeckRaster, refuseDeckPackage, thresholdProfile, TTOS_CURRENT, type DeckDelivery } from './threshold.ts';
+import { NEUTRAL_PADDING_HEX } from './canvas-padding.ts';
 import type { ExportResult, FrozenPlan } from './types.ts';
 
 export type ExportSourceInfo={id:string;filename:string;sha256:string;profileId:string|null;profileRevisionId:string|null;profileName:string|null};
@@ -80,12 +81,18 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       const refused=refuseDeckPackage(req.plan.sources.length,0,unpacked);
       if(!refused.ok)throw new Error(`${refused.reason} ${refused.alternative}`);
       const profile=thresholdProfile(req.plan.outputPolicy?.fidelity==='threshold'?req.plan.outputPolicy.thresholdProfile:'standard');
+      const paddingPolicy=req.plan.outputPolicy?.thresholdPadding==='color'||req.plan.outputPolicy?.thresholdPadding==='preserve'?req.plan.outputPolicy.thresholdPadding:'neutral';
       await json('threshold-edition.json',{
         schema:'threshold-edition/1',
         application:'The Threshold of Solace',
         studio:'The Scriptorium',
         profile,
         package:'deck',
+        canvasPadding:{
+          policy:paddingPolicy,
+          color:paddingPolicy==='color'?req.plan.outputPolicy?.thresholdPaddingColor??NEUTRAL_PADDING_HEX:paddingPolicy==='neutral'?NEUTRAL_PADDING_HEX:null,
+          disclosure:'Opaque padding is applied only to fully transparent pixels outside the placed photograph, and only for a Threshold deck JPEG. It is not a second resample. Interior transparency, preserved contours, missing source samples, and advanced layers are not filled. The Scriptorium archive keeps the transparent master.',
+        },
         compatibilityNote:req.plan.outputPolicy?.fidelity==='threshold'?compatibilityNote(profile.id):'This deck archive is one corrected image per source. It is not a claim that the current importer preserves a larger Scriptorium master.',
         currentImporter:TTOS_CURRENT,
         images:deliveries.map((item,index)=>{
@@ -102,7 +109,9 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         else if(item.byteLength<low)under+=1;
         else inside+=1;
       }
-      deliveryNote=`${deliveries.length} image${deliveries.length===1?'':'s'}. Actual encoded size ${unpacked} bytes. ${inside} inside the preferred range, ${under} under it without padding${over?`, ${over} kept larger so detail would not be crushed`:''}.`;
+      const pngs=deliveries.filter(item=>item.format==='png').length;
+      const jpegs=deliveries.length-pngs;
+      deliveryNote=`${deliveries.length} image${deliveries.length===1?'':'s'}. ${jpegs} JPEG, ${pngs} PNG. Actual encoded size ${unpacked} bytes. ${inside} inside the preferred range, ${under} under the minimum and left as encoded${over?`, ${over} kept larger so detail would not be crushed`:''}. Preferred ranges are targets, not limits.`;
     }else{
       const details=outputs.map(out=>({...out,...Object.fromEntries(Object.entries(sourceInfo.get(out.sourceId)??{}).filter(([k])=>k.startsWith('profile')))}));
       const proportions=req.plan.sources.map(s=>({sourceId:s.sourceId,aspectProvenance:s.aspectProvenance??'unset',geometricallyUncertain:s.uncertain}));
@@ -124,8 +133,13 @@ async function deckDelivery(plan:FrozenPlan,png:Uint8Array,metadata:ExportResult
     return {filename,bytes:png,format:'png',width:metadata.width,height:metadata.height,sha256:metadata.sha256,encoderSetting:null,chroma:null,withinPreferredBudget:null,meanAbs:0,note:profile?'Archival PNG. The corrected raster was not reduced to meet a byte target.':'Deck import keeps the verified PNG for this fidelity. It was not lossy-encoded.'};
   }
   const raster=await decodeStraightPng(png);
-  if(rasterHasTransparency(raster)){
-    return {filename:deckFilename(order,sourceFilename,'png'),bytes:png,format:'png',width:metadata.width,height:metadata.height,sha256:metadata.sha256,encoderSetting:null,chroma:null,withinPreferredBudget:null,meanAbs:0,note:'Transparent pixels are present, so this image stayed lossless PNG. A JPEG background was not invented. Complementary layers are not lossy-encoded.'};
-  }
-  return encodeDeckRaster(raster,profile,deckFilename(order,sourceFilename,'jpg'),signal);
+  const source=plan.sources.find(item=>item.sourceId===metadata.sourceId);
+  const paddingPolicy=policy?.thresholdPadding==='color'||policy?.thresholdPadding==='preserve'?policy.thresholdPadding:'neutral';
+  return encodeDeckRaster(raster,profile,deckFilename(order,sourceFilename,'jpg'),signal,{
+    policy:paddingPolicy,
+    color:policy?.thresholdPaddingColor??null,
+    placement:source?.outputPlacement??null,
+    contourPolicy:source?.contourPolicy??null,
+    layerCount:source?.layers?.length??0,
+  });
 }

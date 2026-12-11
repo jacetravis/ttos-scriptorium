@@ -379,6 +379,7 @@
 .ss-policy-row button[aria-pressed="true"] { border-color: var(--ss-brass-deep); color: var(--ss-brass); }
 .ss-slider { width: 100%; accent-color: #d7b57a; }
 .ss-filename { width: 100%; min-height: 44px; border-radius: 10px; border: 1px solid var(--ss-line); background: #121416; color: var(--ss-text); padding: 8px 10px; }
+.ss-color { width: 48px; height: 44px; padding: 4px; border-radius: 10px; border: 1px solid var(--ss-line); background: #121416; }
 @media (prefers-reduced-motion: reduce) {
   .ss-instrument .ss-move,
   .ss-instrument .ss-move * { animation: none !important; }

@@ -1512,6 +1512,9 @@ export function tryFreeze(batch: BatchState, decision: "strict" | "best-effort",
         const placed = retargetSource(source, item);
         const notes = [...placed.warnings];
         if (item.padded) notes.push("Shared canvas padding is transparent. It is not photographed content and was not sampled from invented pixels.");
+        if (item.padded && policy.fidelity === "threshold" && policy.format === "jpeg" && policy.thresholdPadding !== "preserve") {
+          notes.push("Deck import may fill only this artificial padding. It does not resample or fill pixels inside the photograph.");
+        }
         if (policy.fidelity === "optimized") notes.push(`Output linear retention is ${Math.round(linearRetention(policy.strength) * 100)}%. This is not a quality percentage. Detection was not changed.`);
         if (thresholdNote) notes.push(thresholdNote);
         next.push({ ...placed, nativeExtent: native.get(source.sourceId) ?? null, warnings: notes });

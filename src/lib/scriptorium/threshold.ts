@@ -2,6 +2,7 @@ import { encodeStraightPng } from "./png-straight.ts";
 import { jpegFrameSize, jpegSignature } from "./jpeg-baseline.ts";
 import { encodeJpegOffThread } from "./jpeg-worker-client.ts";
 import { sha256Hex } from "./io.ts";
+import { INSPECTED_STANDARD_EXPORT, inspectedStandardNote, prepareOpaquePadding, type ContentPlacement, type ThresholdCanvasPadding } from "./canvas-padding.ts";
 import type { Raster } from "./types.ts";
 
 /** Declarative Threshold Edition profiles. These are output settings, not a second extractor. */
@@ -136,7 +137,21 @@ export function compatibilityNote(id: ThresholdProfileId): string {
   return `${FUTURE_KEEP_NOTE} This profile is larger than today's ordinary ${TTOS_CURRENT.ordinaryCardLongEdge}-pixel card face. Do not expect the current importer to preserve it.`;
 }
 
-export function estimateCollectionSize(items: Array<{ width: number; height: number }>, id: ThresholdProfileId): { bytes: number; perImage: number[]; estimate: true; note: string } {
+export function estimateCollectionSize(
+  items: Array<{ width: number; height: number }>,
+  id: ThresholdProfileId,
+  observedBytes?: number[] | null,
+): { bytes: number; perImage: number[]; estimate: boolean; observed: boolean; note: string } {
+  if (observedBytes && observedBytes.length === items.length && observedBytes.every((value) => Number.isFinite(value) && value > 0)) {
+    const perImage = observedBytes.map((value) => Math.round(value));
+    return {
+      bytes: perImage.reduce((sum, value) => sum + value, 0),
+      perImage,
+      estimate: false,
+      observed: true,
+      note: "Measured from encoded files already produced for these images. Not a new resample and not a preferred-range guess.",
+    };
+  }
   const profile = THRESHOLD_PROFILES[id];
   const perImage = items.map((item) => {
     if (!profile.budget || !profile.longEdge) {
@@ -149,13 +164,15 @@ export function estimateCollectionSize(items: Array<{ width: number; height: num
     return Math.max(1, Math.round(mid * Math.sqrt(Math.max(factor, 0.02))));
   });
   const bytes = perImage.reduce((sum, value) => sum + value, 0);
+  const target = profile.budget
+    ? `Estimate only, as a target from the preferred ${Math.round(profile.budget[0] / 1000)}–${Math.round(profile.budget[1] / 1000)} KB range and the planned pixel count. It is not a measured file size and not a quality percentage. Preferred ranges are targets, not limits. Detailed photographs may be kept larger so detail is not crushed.`
+    : "Estimate only. Archival PNG size is not known until the lossless file is encoded.";
   return {
     bytes,
     perImage,
     estimate: true,
-    note: profile.budget
-      ? `Estimate only, from the preferred ${Math.round(profile.budget[0] / 1000)}–${Math.round(profile.budget[1] / 1000)} KB range and the planned pixel count. It is not a measured file size and not a quality percentage.`
-      : "Estimate only. Archival PNG size is not known until the lossless file is encoded.",
+    observed: false,
+    note: id === "standard" ? `${target} ${inspectedStandardNote()}` : target,
   };
 }
 
@@ -224,9 +241,20 @@ export type DeckDelivery = {
 };
 
 /** Encodes the already resampled raster. It does not scale, sharpen, or resample again. */
-export async function encodeDeckRaster(raster: Raster, profile: ThresholdProfile, filename: string, signal?: AbortSignal): Promise<DeckDelivery> {
-  const transparent = rasterHasTransparency(raster);
-  if (profile.encoding === "png" || transparent) {
+export async function encodeDeckRaster(
+  raster: Raster,
+  profile: ThresholdProfile,
+  filename: string,
+  signal?: AbortSignal,
+  padding?: {
+    policy?: ThresholdCanvasPadding | null;
+    color?: string | null;
+    placement?: ContentPlacement | null;
+    contourPolicy?: string | null;
+    layerCount?: number;
+  } | null,
+): Promise<DeckDelivery> {
+  if (profile.encoding === "png") {
     const bytes = await encodeStraightPng(raster);
     return {
       filename,
@@ -239,17 +267,33 @@ export async function encodeDeckRaster(raster: Raster, profile: ThresholdProfile
       chroma: null,
       withinPreferredBudget: null,
       meanAbs: 0,
-      note: transparent
-        ? "Transparent pixels are present, so this image stayed lossless PNG. A JPEG background was not invented. Complementary layers are not lossy-encoded."
-        : "Archival PNG. The corrected raster was not reduced to meet a byte target.",
+      note: "Archival PNG. The corrected raster was not reduced to meet a byte target.",
     };
   }
-  const encoded = await encodeJpegOffThread(raster, profile.budget ? { min: profile.budget[0], max: profile.budget[1] } : null, signal);
+  const prepared = prepareOpaquePadding(raster, padding);
+  if (prepared.encode === "png") {
+    const bytes = await encodeStraightPng(raster);
+    return {
+      filename: filename.replace(/\.jpe?g$/i, ".png"),
+      bytes,
+      format: "png",
+      width: raster.width,
+      height: raster.height,
+      sha256: await sha256Hex(bytes),
+      encoderSetting: null,
+      chroma: null,
+      withinPreferredBudget: null,
+      meanAbs: 0,
+      note: prepared.note,
+    };
+  }
+  const encoded = await encodeJpegOffThread(prepared.raster, profile.budget ? { min: profile.budget[0], max: profile.budget[1] } : null, signal);
   const frame = jpegFrameSize(encoded.bytes);
-  if (!jpegSignature(encoded.bytes) || frame.width !== raster.width || frame.height !== raster.height) {
+  if (!jpegSignature(encoded.bytes) || frame.width !== prepared.raster.width || frame.height !== prepared.raster.height) {
     throw new Error("JPEG verification failed. The file was not packaged.");
   }
   if (encoded.meanAbs > 8) throw new Error("JPEG moved too far from the corrected raster. It was not packaged.");
+  const disclosed = prepared.note ? `${prepared.note} ${encoded.note}` : encoded.note;
   return {
     filename,
     bytes: encoded.bytes,
@@ -261,6 +305,8 @@ export async function encodeDeckRaster(raster: Raster, profile: ThresholdProfile
     chroma: encoded.chroma,
     withinPreferredBudget: encoded.withinPreferredBudget,
     meanAbs: encoded.meanAbs,
-    note: encoded.note,
+    note: disclosed,
   };
 }
+
+export { INSPECTED_STANDARD_EXPORT };

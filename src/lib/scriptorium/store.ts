@@ -510,7 +510,13 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     let error: string | null = get().error;
     let note: string | null = null;
     if (!pixelChanged) {
-      set({ outputPolicy: next, note: patch.filename ? "Archive name updated. The measurements were not repeated." : null });
+      const paddingChanged = prev.thresholdPadding !== next.thresholdPadding || prev.thresholdPaddingColor !== next.thresholdPaddingColor;
+      const unchanged = patch.filename
+        ? "Archive name updated. The measurements were not repeated."
+        : paddingChanged
+          ? "Deck padding was updated. The photograph was not resampled."
+          : null;
+      set({ outputPolicy: next, note: unchanged });
       void persist(get());
       return;
     }

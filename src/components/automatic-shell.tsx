@@ -6,6 +6,7 @@ import { proportionsDisclosure } from "@/lib/scriptorium/auto-prepare.ts";
 import { exceptionGroups, latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { detailLabel, linearRetention, planOutputs, preCropEstimate, uncompressedRasterNote, type OutputPolicy } from "@/lib/scriptorium/output-policy.ts";
 import { compatibilityNote, estimateCollectionSize, FUTURE_KEEP_NOTE, THRESHOLD_PROFILES, THRESHOLD_TAGLINE, thresholdProfile, TTOS_CURRENT, type ThresholdProfileId } from "@/lib/scriptorium/threshold.ts";
+import { NEUTRAL_PADDING_HEX } from "@/lib/scriptorium/canvas-padding.ts";
 import { useScriptorium } from "@/lib/scriptorium/store.ts";
 import "./studio-shell.css";
 
@@ -256,13 +257,29 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
           <button type="button" className="ss-secondary" aria-pressed={policy.dimensions === "uniform"} onClick={() => setPolicy({ dimensions: "uniform" })}>Uniform</button>
           <button type="button" className="ss-secondary" aria-pressed={policy.dimensions === "grouped"} onClick={() => setPolicy({ dimensions: "grouped" })}>Grouped</button>
         </div>
-        <p>{policy.dimensions === "uniform" ? "Similar proportions share one size by reducing to the smallest. Different proportions are not stretched. Padding, when needed, is transparent." : policy.dimensions === "grouped" ? "Each compatible proportion group shares one size. Groups are not stretched onto each other." : "Each photograph keeps the size of its own measured object."}</p>
+        <p>{dimensionCopy(policy)}</p>
         {policy.fidelity === "optimized" && (
           <label>
             <span>More detail ← → Smaller files</span>
             <input className="ss-slider" type="range" min={0} max={100} value={policy.strength} aria-valuetext={`${detailLabel(policy.strength)} · linear retention ${Math.round(linearRetention(policy.strength) * 100)} percent · not a quality percentage`} onChange={(event) => setPolicy({ strength: Number(event.target.value) })} />
             <small>{detailLabel(policy.strength)}. Linear retention {Math.round(linearRetention(policy.strength) * 100)}%. Pixel retention {Math.round(linearRetention(policy.strength) ** 2 * 100)}%. These are not a quality percentage.</small>
           </label>
+        )}
+        {policy.fidelity === "threshold" && thresholdProfile(policy.thresholdProfile).encoding === "jpeg" && (
+          <div className="ss-policy" role="group" aria-label="Canvas padding">
+            <p>A shared size can leave a thin transparent edge. That edge is not part of the photograph. Ordinary deck import fills only that edge so the image can be JPEG. Nothing inside the photograph is filled, and the image is not resampled again.</p>
+            <div className="ss-policy-row">
+              <button type="button" className="ss-secondary" aria-pressed={policy.thresholdPadding === "neutral"} onClick={() => setPolicy({ thresholdPadding: "neutral" })}>Neutral white<small className="ss-profile-mark"> Recommended</small></button>
+              <button type="button" className="ss-secondary" aria-pressed={policy.thresholdPadding === "color"} onClick={() => setPolicy({ thresholdPadding: "color", thresholdPaddingColor: policy.thresholdPaddingColor || NEUTRAL_PADDING_HEX })}>Chosen color</button>
+              <button type="button" className="ss-secondary" aria-pressed={policy.thresholdPadding === "preserve"} onClick={() => setPolicy({ thresholdPadding: "preserve" })}>Keep transparency</button>
+            </div>
+            {policy.thresholdPadding === "color" ? (
+              <label className="ss-check">Padding color
+                <input className="ss-color" type="color" aria-label="Padding color" value={policy.thresholdPaddingColor || NEUTRAL_PADDING_HEX} onChange={(event) => setPolicy({ thresholdPadding: "color", thresholdPaddingColor: event.target.value })} />
+              </label>
+            ) : null}
+            <p>{policy.thresholdPadding === "preserve" ? "Transparent edges stay in the deck image, so that image remains lossless PNG." : policy.thresholdPadding === "color" ? `Chosen color ${policy.thresholdPaddingColor} is painted only on empty padding. The Scriptorium archive still keeps the transparent master.` : `Neutral white (${NEUTRAL_PADDING_HEX}) is painted only on empty padding. The Scriptorium archive still keeps the transparent master.`}</p>
+          </div>
         )}
         {estimate ? <p>Pre-crop estimate from the photograph {photo?.width}×{photo?.height}: about {estimate.width}×{estimate.height}. {estimate.note}</p> : policy.fidelity === "threshold" ? <ThresholdEstimate batch={batch} policy={policy} /> : <p>Import a photograph to see a pre-crop estimate. Final size follows the measured object, not the full frame.</p>}
         <p>{sizeLine(batch, policy)}</p>
@@ -283,6 +300,16 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
   );
 }
 
+function dimensionCopy(policy: OutputPolicy): string {
+  const base = policy.dimensions === "uniform"
+    ? "Similar proportions share one size by reducing to the smallest. Different proportions are not stretched."
+    : policy.dimensions === "grouped"
+      ? "Each compatible proportion group shares one size. Groups are not stretched onto each other."
+      : "Each photograph keeps the size of its own measured object.";
+  if (policy.dimensions === "individual") return base;
+  return `${base} Padding, when needed, is not photographed content.`;
+}
+
 function fidelityLine(policy: OutputPolicy): string {
   if (policy.fidelity === "threshold") return `Threshold Edition, ${thresholdProfile(policy.thresholdProfile).label}.`;
   return policy.fidelity === "original" ? "Original Fidelity." : `${detailLabel(policy.strength, "optimized")} at strength ${policy.strength}.`;
@@ -298,7 +325,14 @@ function formatLine(policy: OutputPolicy): string {
   if (policy.fidelity !== "threshold") return "Lossless PNG, relative to the final sampled raster. JPEG and WebP are not offered.";
   const profile = thresholdProfile(policy.thresholdProfile);
   if (profile.encoding === "png") return "Archival stays lossless PNG at the measured size. WebP is not offered.";
-  if (policy.package === "deck") return "Deck import uses JPEG for opaque images after the single resample. Transparent images stay PNG. WebP is not offered.";
+  if (policy.package === "deck") {
+    const padding = policy.thresholdPadding === "preserve"
+      ? "Artificial padding stays transparent, so those images remain PNG."
+      : policy.thresholdPadding === "color"
+        ? `Artificial padding may be filled with ${policy.thresholdPaddingColor} before JPEG.`
+        : "Artificial padding may be filled with neutral white before JPEG.";
+    return `Deck import uses JPEG after the single resample. ${padding} Transparency inside the photograph stays PNG. WebP is not offered.`;
+  }
   return `Threshold Edition sizes the master first. The Scriptorium archive keeps a verified PNG. ${FUTURE_KEEP_NOTE}`;
 }
 
@@ -330,7 +364,7 @@ function ThresholdEstimate({ batch, policy }: { batch: ReturnType<typeof useScri
     <>
       <p>{profile.summary} Preferred per image: {budget}. Ceiling {profile.longEdge ? `${profile.longEdge} px` : "measured size"}. Current importer: ordinary faces {TTOS_CURRENT.ordinaryCardLongEdge} px, backs {TTOS_CURRENT.cardBackLongEdge} px, table backgrounds {TTOS_CURRENT.tableBackgroundLongEdge} px, JPEG, {TTOS_CURRENT.maxCards} cards, {TTOS_CURRENT.maxUnpackedBytes} unpacked bytes. Backs and table backgrounds were not modified.</p>
       <p>{compatibilityNote(profile.id)}</p>
-      {estimate ? <p>Estimated collection size about {formatBytes(estimate.bytes)} for {dims.length} image{dims.length === 1 ? "" : "s"}. {estimate.note} {plannedNote} Actual encoded sizes appear after Create export.</p> : <p>Estimated collection size appears after a photograph is imported. It will be labeled as an estimate, not a measured file. {plannedNote}</p>}
+      {estimate ? <p>{estimate.observed ? "Measured encoded size" : "Estimated collection size"} about {formatBytes(estimate.bytes)} for {dims.length} image{dims.length === 1 ? "" : "s"}. {estimate.note} {plannedNote} {estimate.observed ? "Those bytes were already encoded." : "Actual encoded sizes appear after Create export."}</p> : <p>Estimated collection size appears after a photograph is imported. It will be labeled as an estimate, not a measured file. {plannedNote}</p>}
     </>
   );
 }
@@ -362,7 +396,10 @@ function sizeLine(batch: ReturnType<typeof useScriptorium.getState>["batch"], po
     const low = profile.budget[0] * count;
     const high = profile.budget[1] * count;
     const unit = policy.package === "deck" ? "JPEG" : "prepared";
-    return `Planned output ${range}. ${count} ${unit} image${count === 1 ? "" : "s"}. Preferred ${Math.round(profile.budget[0] / 1000)}–${Math.round(profile.budget[1] / 1000)} KB each, about ${formatBytes(low)}–${formatBytes(high)} before archive overhead. Target estimate, not a promised size.`;
+    const observed = profile.id === "standard"
+      ? " One inspected 20-image Standard set was about 12.7 MB of JPEG after artificial padding was made opaque, and 37.8 MB when five thin transparent edges stayed PNG."
+      : "";
+    return `Planned output ${range}. ${count} ${unit} image${count === 1 ? "" : "s"}. Preferred ${Math.round(profile.budget[0] / 1000)}–${Math.round(profile.budget[1] / 1000)} KB each is a target, not a limit, about ${formatBytes(low)}–${formatBytes(high)} if every image lands in that band. Detailed photographs may be kept larger.${observed} This collection is measured after export.`;
   }
   return `Planned output ${range}. ${count} verified PNG master${count === 1 ? "" : "s"}. The encoded size is known after export.`;
 }

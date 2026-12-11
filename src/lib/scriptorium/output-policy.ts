@@ -1,5 +1,6 @@
 import type { FrozenSource, Quad } from "./types.ts";
 import { capToLongEdge, FUTURE_KEEP_NOTE, isThresholdProfile, thresholdProfile, webpSupport, type ThresholdProfileId } from "./threshold.ts";
+import { NEUTRAL_PADDING_HEX, parsePaddingColor, type ThresholdCanvasPadding } from "./canvas-padding.ts";
 
 /** Masters above this edge are refused. They are not silently clamped to 1024, 2048, or 4096. */
 export const OUTPUT_EDGE_LIMIT = 8192;
@@ -18,10 +19,15 @@ export type OutputPolicy = {
   /** Deck-import encoding. The Scriptorium archive's verified master stays PNG. */
   format: OutputFormat;
   includeOriginals: boolean;
+  /** Geometric masters stay transparent. This is not the deck fill. */
   padding: "transparent";
   filename: string;
   thresholdProfile: ThresholdProfileId | null;
   package: ArchivePackage;
+  /** Deck-import fill for artificial canvas padding. Does not resample. */
+  thresholdPadding: ThresholdCanvasPadding;
+  /** #rrggbb. Used only when thresholdPadding is color. */
+  thresholdPaddingColor: string;
 };
 
 export type PlannedOutput = {
@@ -55,6 +61,8 @@ export function defaultOutputPolicy(): OutputPolicy {
     filename: "scriptorium-collection.zip",
     thresholdProfile: null,
     package: "studio",
+    thresholdPadding: "neutral",
+    thresholdPaddingColor: NEUTRAL_PADDING_HEX,
   };
 }
 
@@ -67,6 +75,9 @@ export function normalizeOutputPolicy(value: Partial<OutputPolicy> | null | unde
   const filename = safeArchiveName(value.filename || base.filename);
   const profile = fidelity === "threshold" ? (isThresholdProfile(value.thresholdProfile) ? value.thresholdProfile : "standard") : null;
   const format = fidelity === "threshold" && profile !== "archival" ? "jpeg" : "png";
+  const thresholdPadding: ThresholdCanvasPadding = value.thresholdPadding === "color" || value.thresholdPadding === "preserve" ? value.thresholdPadding : "neutral";
+  const parsedColor = parsePaddingColor(value.thresholdPaddingColor);
+  const colorMode = thresholdPadding === "color" && parsedColor ? "color" : thresholdPadding === "color" ? "neutral" : thresholdPadding;
   return {
     version: 1,
     fidelity,
@@ -78,6 +89,8 @@ export function normalizeOutputPolicy(value: Partial<OutputPolicy> | null | unde
     filename,
     thresholdProfile: profile,
     package: value.package === "deck" ? "deck" : "studio",
+    thresholdPadding: colorMode,
+    thresholdPaddingColor: parsedColor ? value.thresholdPaddingColor!.trim().toLowerCase() : NEUTRAL_PADDING_HEX,
   };
 }
 
