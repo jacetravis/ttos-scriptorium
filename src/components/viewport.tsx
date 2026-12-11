@@ -298,7 +298,8 @@ export function Viewport() {
     : null;
 
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1 items-center bg-bg">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
+      <div className="relative flex min-h-0 min-w-0 flex-1 items-center">
       {activeId ? (
       <canvas
         ref={canvasRef}
@@ -399,21 +400,6 @@ export function Viewport() {
           <WorkMeter busy={busy} />
         </div>
       ) : null}
-      {finding ? (
-        <div className="finding-plate pointer-events-none absolute inset-x-3 bottom-16 z-10 max-h-[40%] overflow-hidden px-3 py-2">
-          <p className="font-display text-lg leading-none">{finding.title}</p>
-          {finding.edges.length ? (
-            <div className="mt-2 flex flex-wrap gap-1">
-              {finding.edges.map((edge) => (
-                <span key={edge.id} className={edge.weak ? "edge-chip edge-chip-weak" : "edge-chip"}>
-                  {edge.label}
-                </span>
-              ))}
-            </div>
-          ) : null}
-          <p className="mt-1 text-xs leading-snug text-muted">{finding.note}</p>
-        </div>
-      ) : null}
       {activeId ? (
       <div className="absolute right-3 bottom-3 flex gap-2">
         <button type="button" className="work-button" onClick={() => setTool(tool === "pan" ? "corners" : "pan")}>
@@ -435,6 +421,22 @@ export function Viewport() {
           Fit
         </button>
       </div>
+      ) : null}
+      </div>
+      {finding ? (
+        <div className="finding-plate shrink-0 border-x-0 border-b-0 px-3 py-2">
+          <p className="font-display text-lg leading-none">{finding.title}</p>
+          {finding.edges.length ? (
+            <div className="mt-2 flex flex-wrap gap-1">
+              {finding.edges.map((edge) => (
+                <span key={edge.id} className={edge.weak ? "edge-chip edge-chip-weak" : "edge-chip"}>
+                  {edge.label}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          <p className="mt-1 line-clamp-2 text-xs leading-snug text-muted">{finding.note}</p>
+        </div>
       ) : null}
     </div>
   );
