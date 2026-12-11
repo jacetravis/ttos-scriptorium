@@ -48,14 +48,23 @@ function u32(n: number): Uint8Array {
   return new Uint8Array([n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255]);
 }
 
-/** Store-only ZIP. Paths are sanitized to a single relative segment. */
-export function zipStore(files: Array<{ name: string; data: Uint8Array }>): Uint8Array {
+/** Store-only ZIP. Pass finalized: true only after every path was claimed. A finalized name that is unsafe or duplicated is rejected instead of renamed. */
+export function zipStore(files: Array<{ name: string; data: Uint8Array }>, options?: { finalized?: boolean }): Uint8Array {
   const parts: Uint8Array[] = [];
   const central: Uint8Array[] = [];
   let offset = 0;
   const used = new Set<string>();
   for (const file of files) {
-    const name = claimArchivePath(used, file.name);
+    let name: string;
+    if (options?.finalized) {
+      if (sanitizeZipName(file.name) !== file.name) throw new Error(`Unsafe archive path: ${file.name}`);
+      const key = file.name.toLowerCase();
+      if (used.has(key)) throw new Error(`Duplicate archive path: ${file.name}`);
+      used.add(key);
+      name = file.name;
+    } else {
+      name = claimArchivePath(used, file.name);
+    }
     const nameBytes = new TextEncoder().encode(name);
     const crc = crc32(file.data);
     const local = concat([

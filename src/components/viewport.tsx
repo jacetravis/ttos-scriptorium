@@ -83,7 +83,7 @@ export function Viewport() {
     if (!wrap) return;
     const fit = () => {
       const original = activeId ? getOriginal(activeId) : undefined;
-      if (!original || userNavigated.current) return;
+      if (!original?.raster || userNavigated.current) return;
       const size = viewDimensions(original.raster.width, original.raster.height, viewTurns);
       viewRef.current = fitView(size.width, size.height, wrap.clientWidth, wrap.clientHeight);
       draw();
@@ -117,22 +117,23 @@ export function Viewport() {
     ctx.fillStyle = cssVar("--color-bg", "#12110e");
     ctx.fillRect(0, 0, width, height);
     const original = activeId ? getOriginal(activeId) : undefined;
-    if (!original) {
+    if (!original?.raster) {
       ctx.fillStyle = cssVar("--color-muted", "#9c9384");
       ctx.font = "16px Figtree, sans-serif";
-      ctx.fillText("Import a photograph to begin.", 24, 40);
+      ctx.fillText(original ? "Opening the photograph." : "Import a photograph to begin.", 24, 40);
       return;
     }
+    const photo = original.raster;
     const view = viewRef.current;
-    const bitmap = bitmapFor(activeId!, original.raster);
+    const bitmap = bitmapFor(activeId!, photo);
     ctx.imageSmoothingEnabled = view.scale < 1.2;
-    drawPhotograph(ctx, bitmap, view, viewTurns, original.raster.width, original.raster.height);
+    drawPhotograph(ctx, bitmap, view, viewTurns, photo.width, photo.height);
     const evidence = batch.evidence.filter((item) => item.sourceId === activeId).at(-1);
     const quad = useScriptorium.getState().liveQuad;
     const brass = cssVar("--color-brass", "#d4a574");
     const paper = cssVar("--color-fg", "#ebe4d6");
     const muted = cssVar("--color-muted", "#9c9384");
-    const toScreen = (point: Point) => sourceToScreen(canonicalToView(point, original.raster.width, original.raster.height, viewTurns), view);
+    const toScreen = (point: Point) => sourceToScreen(canonicalToView(point, photo.width, photo.height, viewTurns), view);
     if (quad) {
       ctx.save();
       ctx.fillStyle = "#12110e";
@@ -413,7 +414,7 @@ export function Viewport() {
           onClick={() => {
             const wrap = canvasRef.current?.parentElement;
             const original = activeId ? getOriginal(activeId) : undefined;
-            if (!wrap || !original) return;
+            if (!wrap || !original?.raster) return;
             const size = viewDimensions(original.raster.width, original.raster.height, useScriptorium.getState().batch.sources.find((source) => source.id === activeId)?.viewTurns ?? 0);
             userNavigated.current = false;
             viewRef.current = fitView(size.width, size.height, wrap.clientWidth, wrap.clientHeight);
@@ -468,7 +469,7 @@ function canonicalScreen(point: Point, view: View): Point {
   const state = useScriptorium.getState();
   const original = state.activeId ? getOriginal(state.activeId) : undefined;
   const turns = state.batch.sources.find((source) => source.id === state.activeId)?.viewTurns ?? 0;
-  const viewPoint = original ? canonicalToView(point, original.raster.width, original.raster.height, turns) : point;
+  const viewPoint = original?.raster ? canonicalToView(point, original.raster.width, original.raster.height, turns) : point;
   return sourceToScreen(viewPoint, view);
 }
 
@@ -477,7 +478,7 @@ function pointerCanonical(point: Point, view: View): Point {
   const original = state.activeId ? getOriginal(state.activeId) : undefined;
   const viewPoint = screenToSource(point.x, point.y, view);
   const turns = state.batch.sources.find((source) => source.id === state.activeId)?.viewTurns ?? 0;
-  if (!original) return viewPoint;
+  if (!original?.raster) return viewPoint;
   return viewToCanonical(viewPoint, original.raster.width, original.raster.height, turns);
 }
 

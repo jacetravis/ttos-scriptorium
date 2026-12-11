@@ -38,7 +38,7 @@ import type {
   Raster,
   SourceRecord,
 } from "./types.ts";
-import { COVERAGE_PASS, EDGE_IDS, EVIDENCE_THRESHOLD, EVIDENCE_VERSION } from "./types.ts";
+import { COVERAGE_PASS, defaultAcceptance, EDGE_IDS, EVIDENCE_THRESHOLD, EVIDENCE_VERSION } from "./types.ts";
 
 const IMPROVEMENT_SUPPORT = 0.02;
 const EARLY_STOP_SUPPORT = 0.01;
@@ -104,6 +104,7 @@ export function createRevision(sourceReferenceId: string | null, parent: Calibra
     layers: parent?.layers?.map((layer) => ({ ...layer })) ?? [],
     profileId: parent?.profileId ?? "profile-default",
     profileName: parent?.profileName ?? "Default",
+    acceptance: parent?.acceptance ? { ...parent.acceptance } : defaultAcceptance(),
     createdAt: new Date().toISOString(),
   };
 }
@@ -177,6 +178,7 @@ export function revisionDependency(revision: CalibrationRevision): string {
       offsetGlobal: boundary.offsetGlobal,
       offsetPerEdge: boundary.offsetPerEdge,
     })),
+    acceptance: revision.acceptance ?? defaultAcceptance(),
   });
 }
 
@@ -264,6 +266,7 @@ export function normalizeRevision(rev: CalibrationRevision): CalibrationRevision
     })),
     profileId: rev.profileId || (rev.profileName && rev.profileName !== "Default" ? `profile-${rev.profileName}` : "profile-default"),
     profileName: rev.profileName || "Default",
+    acceptance: { ...defaultAcceptance(), ...(rev.acceptance ?? {}) },
   };
 }
 
@@ -303,6 +306,7 @@ export function detectionFingerprint(rev: CalibrationRevision, sources?: Array<{
     })),
     turns: rev.orientationTurns,
     views: (sources ?? []).map((source) => [source.id, source.viewTurns ?? 0]),
+    acceptance: rev.acceptance ?? defaultAcceptance(),
     boundaryId: b.id,
   });
 }
@@ -405,6 +409,7 @@ export function buildCandidate(input: {
   boundary?: BoundaryDef;
 }): { evidence: Evidence; candidate: Candidate } {
   const boundary = input.boundary ?? primaryBoundary(input.revision);
+  const acceptance = { ...defaultAcceptance(), ...(input.revision.acceptance ?? {}) };
   const corners = input.corners ? cloneQuad(input.corners) : null;
   const issues = quadIssues(corners);
   const measured = corners ? measureEdges(input.raster, corners, boundary.sensitivity) : null;
@@ -422,11 +427,11 @@ export function buildCandidate(input: {
     EDGE_IDS.map((id) => {
       const supportValue = support[id];
       const residual = residualPx[id];
-      const weak = supportValue < 0.34 || residual > 6;
+      const weak = supportValue < acceptance.minEdgeSupport || residual > acceptance.maxResidualPx;
       return [id, weak ? `${id} support ${supportValue.toFixed(2)} residual ${residual.toFixed(1)} px` : `${id} support ${supportValue.toFixed(2)}`];
     }),
   ) as Record<EdgeId, string>;
-  const weakEdges = EDGE_IDS.filter((id) => support[id] < 0.34 || residualPx[id] > 6);
+  const weakEdges = EDGE_IDS.filter((id) => support[id] < acceptance.minEdgeSupport || residualPx[id] > acceptance.maxResidualPx);
   const consistency =
     measured && Math.max(...measured.support) > 0.05
       ? Math.min(...measured.support) / Math.max(...measured.support)
@@ -476,7 +481,7 @@ export function buildCandidate(input: {
   const score = scoreFrom({
     edgeSupport: meanSupport,
     sampleSeparation: separation,
-    residual: meanResidual == null ? null : 1 - Math.max(0, Math.min(1, meanResidual / 6)),
+    residual: meanResidual == null ? null : 1 - Math.max(0, Math.min(1, meanResidual / acceptance.maxResidualPx)),
     coverage,
     consistency,
   });
@@ -507,7 +512,7 @@ export function buildCandidate(input: {
       ? `${aspect.mode === "known" ? "Known" : "Estimated"} ratio ${aspect.widthOverHeight?.toFixed(4)}. ${aspect.note}`
       : "Set a known aspect ratio or explicitly accept an estimate before this can be resolved.",
   });
-  const covered = coverage != null && coverage >= COVERAGE_PASS;
+  const covered = coverage != null && coverage >= acceptance.minCoverage;
   gates.push({
     id: "coverage",
     level: "review",
@@ -519,7 +524,7 @@ export function buildCandidate(input: {
   });
   const evidencePass =
     score.aggregate != null &&
-    (score.aggregate >= EVIDENCE_THRESHOLD || (input.userConfirmed && score.aggregate >= 0));
+    (score.aggregate >= acceptance.evidenceThreshold || (input.userConfirmed && score.aggregate >= 0));
   gates.push({
     id: "evidence",
     level: "review",
@@ -528,8 +533,8 @@ export function buildCandidate(input: {
       score.aggregate == null
         ? "No evidence score could be computed."
         : input.userConfirmed
-          ? `User confirmed these corners. Evidence aggregate ${score.aggregate.toFixed(3)} (threshold ${EVIDENCE_THRESHOLD}). Confirmation does not raise the score.`
-          : `Evidence aggregate ${score.aggregate.toFixed(3)} against review threshold ${EVIDENCE_THRESHOLD}. This is not a probability.`,
+          ? `User confirmed these corners. Evidence aggregate ${score.aggregate.toFixed(3)} (threshold ${acceptance.evidenceThreshold}). Confirmation does not raise the score.`
+          : `Evidence aggregate ${score.aggregate.toFixed(3)} against review threshold ${acceptance.evidenceThreshold}. This is not a probability.`,
   });
   const edgeHoldWaived = input.userConfirmed && weakEdges.length > 0;
   gates.push({
@@ -864,9 +869,23 @@ function mapDetection(detection: Detection, width: number, height: number, turns
  * A later pass may look near a rectified inset from other photographs.
  * That inset is a place to search, not an observation, and a worse measurement is not kept.
  */
+export type RasterPool = {
+  acquire(id: string): Promise<Raster | null> | Raster | null;
+  release?(id: string): void;
+};
+
+async function borrowRaster(
+  rasters: Map<string, Raster> | RasterPool,
+  id: string,
+): Promise<{ raster: Raster | null; done: () => void }> {
+  if (rasters instanceof Map) return { raster: rasters.get(id) ?? null, done: () => {} };
+  const raster = await rasters.acquire(id);
+  return { raster, done: () => rasters.release?.(id) };
+}
+
 export async function analyzeBatch(
   batch: BatchState,
-  rasters: Map<string, Raster>,
+  rasters: Map<string, Raster> | RasterPool,
   passes: number,
   earlyStop: boolean,
   proposals?: ReadonlyMap<string, Quad | null>,
@@ -885,7 +904,7 @@ export async function analyzeBatch(
   const referenceId = revision.sourceReferenceId ?? batch.sources[0]?.id ?? null;
   const planned = Math.max(
     1,
-    batch.sources.filter((source) => !batch.exclusions.includes(source.id) && rasters.has(source.id)).length * requested,
+    batch.sources.filter((source) => !batch.exclusions.includes(source.id) && (rasters instanceof Map ? rasters.has(source.id) : true)).length * requested,
   );
   const totalUnits = planned * 100;
   let completed = 0;
@@ -911,8 +930,12 @@ export async function analyzeBatch(
     const passEvidence: Evidence[] = [];
     for (const source of batch.sources) {
       if (batch.exclusions.includes(source.id)) continue;
-      const raster = rasters.get(source.id);
-      if (!raster) throw new Error(`Original pixels for ${source.filename} are not in memory.`);
+      const borrowed = await borrowRaster(rasters, source.id);
+      const raster = borrowed.raster;
+      if (!raster) {
+        borrowed.done();
+        throw new Error(`Original pixels for ${source.filename} are not in memory.`);
+      }
       const profile = profileFor(source.id);
       const primaryId = primaryBoundary(profile).id;
       const guide = pass > 1 ? guides.get(profile.id) : undefined;
@@ -963,6 +986,7 @@ export async function analyzeBatch(
         referenceLocked = locked;
       }
       completed += 1;
+      borrowed.done();
       if (onProgress) await onProgress(Math.min(totalUnits, completed * 100), totalUnits);
     }
     evidence.push(...passEvidence);
@@ -981,9 +1005,13 @@ export async function analyzeBatch(
       for (const source of batch.sources) {
         if (batch.exclusions.includes(source.id)) continue;
         const detection = seen.get(source.id);
-        const raster = rasters.get(source.id);
+        const borrowed = await borrowRaster(rasters, source.id);
+        const raster = borrowed.raster;
         const profile = profileFor(source.id);
-        if (!detection || !raster || (profile.expectation?.count ?? 1) <= 1) continue;
+        if (!detection || !raster || (profile.expectation?.count ?? 1) <= 1) {
+          borrowed.done();
+          continue;
+        }
         const set = selectBoundarySet(detection.ranked ?? [], profile.expectation, raster.width, raster.height);
         const direct = set.found.filter((item) => item.quad && item.status === "direct");
         const inner = direct[1]?.quad ?? null;
@@ -1005,6 +1033,7 @@ export async function analyzeBatch(
           list.push({ sourceId: source.id, slot: String(index), margins: fractions });
           grouped.set(profile.id, list);
         }
+        borrowed.done();
       }
       const notes: string[] = [];
       guides.clear();
@@ -1029,7 +1058,8 @@ export async function analyzeBatch(
   }
 
   const expectation = revision.expectation ?? { mode: "exact" as const, count: 1 };
-  const referenceRaster = referenceId ? rasters.get(referenceId) : undefined;
+  const borrowedReference = referenceId ? await borrowRaster(rasters, referenceId) : null;
+  const referenceRaster = borrowedReference?.raster ?? undefined;
   let working = revision;
   let report =
     expectation.mode === "exact" && expectation.count === 1
@@ -1073,15 +1103,20 @@ export async function analyzeBatch(
       }
     }
   }
+  borrowedReference?.done();
 
   if (!(expectation.mode === "exact" && expectation.count === 1)) {
     for (const source of batch.sources) {
       if (batch.exclusions.includes(source.id) || source.id === referenceId) continue;
       const detection = seen.get(source.id);
-      const raster = rasters.get(source.id);
+      const borrowed = await borrowRaster(rasters, source.id);
+      const raster = borrowed.raster;
       const profile = profileFor(source.id);
       const expected = profile.expectation ?? expectation;
-      if (!detection || !raster || (expected.mode === "exact" && expected.count === 1)) continue;
+      if (!detection || !raster || (expected.mode === "exact" && expected.count === 1)) {
+        borrowed.done();
+        continue;
+      }
       const set = selectBoundarySet(detection.ranked ?? [], expected, raster.width, raster.height);
       const countPass = set.unresolved === 0 && (expected.mode !== "exact" || set.extras === 0);
       const detail = `${source.filename}: ${set.note}`;
@@ -1113,6 +1148,7 @@ export async function analyzeBatch(
         candidates.push(built.candidate);
         evidence.push(built.evidence);
       });
+      borrowed.done();
     }
   }
 

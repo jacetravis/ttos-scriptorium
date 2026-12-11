@@ -106,24 +106,29 @@ export async function executeFrozenPlan(
       });
     }
     const partition = (item.layers ?? []).filter((layer) => layer.mode === "partition");
-    if (partition.length >= 2) {
+    if (partition.length > 0) {
       const registered = outputs.filter(
         (output) =>
           output.sourceId === item.sourceId &&
           partition.some((layer) => layer.role === output.role) &&
           (output.originX ?? 0) === 0 &&
-          (output.originY ?? 0) === 0,
+          (output.originY ?? 0) === 0 &&
+          output.raster.width === raster.width &&
+          output.raster.height === raster.height,
       );
-      if (registered.length >= 2) {
-        const verdict = exactPartition(
-          raster,
-          registered.map((output) => output.raster),
+      if (registered.length !== partition.length) {
+        throw new Error(
+          `${original.filename} declares a complementary partition, but ${registered.length} of ${partition.length} layers are full-canvas registered masks. A tight crop cannot complete a partition. The archive was not released.`,
         );
-        if (!verdict.exact) {
-          throw new Error(
-            `${original.filename} is a complementary partition, but ${verdict.overlap} pixels overlap, ${verdict.missing} are missing, and ${verdict.outside} sit outside the master. The archive was not released. An independent mask is not checked this way.`,
-          );
-        }
+      }
+      const verdict = exactPartition(
+        raster,
+        registered.map((output) => output.raster),
+      );
+      if (!verdict.exact) {
+        throw new Error(
+          `${original.filename} is a complementary partition, but ${verdict.overlap} pixels overlap, ${verdict.missing} are missing, and ${verdict.outside} sit outside the master. The archive was not released. An independent mask is not checked this way.`,
+        );
       }
     }
   }

@@ -159,6 +159,7 @@ function CalibratePanel() {
   const opacity = useScriptorium((s) => s.opacity);
   const tool = useScriptorium((s) => s.tool);
   const patchBoundary = useScriptorium((s) => s.patchBoundary);
+  const setAcceptance = useScriptorium((s) => s.setAcceptance);
   const setOpacity = useScriptorium((s) => s.setOpacity);
   const setTool = useScriptorium((s) => s.setTool);
   const setKnownRatio = useScriptorium((s) => s.setKnownRatio);
@@ -311,6 +312,22 @@ function CalibratePanel() {
         Dots are gradients. The solid line is the selected boundary. A dashed side lacks support. Faint quads are other candidates. Dragging an anchor is a manual adjustment and is kept until you detect again.
       </p>
       <Slider label="Edge sensitivity" min={0} max={100} value={boundary.sensitivity} onChange={(value) => patchBoundary({ sensitivity: value })} />
+      <label className="block text-sm">
+        Minimum edge support
+        <input className="field mt-1" type="number" min={0} max={1} step={0.01} value={draft.acceptance?.minEdgeSupport ?? 0.34} onChange={(event) => setAcceptance({ minEdgeSupport: Number(event.target.value) })} />
+      </label>
+      <label className="block text-sm">
+        Maximum residual, px
+        <input className="field mt-1" type="number" min={0.1} max={50} step={0.1} value={draft.acceptance?.maxResidualPx ?? 6} onChange={(event) => setAcceptance({ maxResidualPx: Number(event.target.value) })} />
+      </label>
+      <label className="block text-sm">
+        Evidence threshold
+        <input className="field mt-1" type="number" min={0} max={1} step={0.01} value={draft.acceptance?.evidenceThreshold ?? 0.45} onChange={(event) => setAcceptance({ evidenceThreshold: Number(event.target.value) })} />
+      </label>
+      <label className="block text-sm">
+        Minimum coverage
+        <input className="field mt-1" type="number" min={0} max={1} step={0.001} value={draft.acceptance?.minCoverage ?? 0.995} onChange={(event) => setAcceptance({ minCoverage: Number(event.target.value) })} />
+      </label>
       <Slider label="Color tolerance" min={0} max={100} value={boundary.colorTolerance} onChange={(value) => patchBoundary({ colorTolerance: value })} />
       <Slider label="Search radius" min={2} max={24} value={boundary.searchRadius} onChange={(value) => patchBoundary({ searchRadius: value })} />
       <div className="flex flex-wrap gap-2 text-sm">

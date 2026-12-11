@@ -125,6 +125,8 @@ export type CalibrationRevision = {
   profileId: string;
   /** Stable name for this calibration population. Not a detection result. */
   profileName: string;
+  /** Review bands for this profile. Defaults match the original fixed thresholds. */
+  acceptance: AcceptancePolicy;
   createdAt: string;
 };
 
@@ -313,6 +315,21 @@ export type BatchState = {
 export const EVIDENCE_VERSION = "scriptorium-evidence-1" as const;
 export const EVIDENCE_THRESHOLD = 0.45;
 export const COVERAGE_PASS = 0.995;
+
+export type AcceptancePolicy = {
+  /** Review fails an edge below this support. Not a probability. */
+  minEdgeSupport: number;
+  /** Review fails an edge above this residual, in source pixels. */
+  maxResidualPx: number;
+  /** Review threshold for the aggregate evidence score. Not a probability. */
+  evidenceThreshold: number;
+  /** Fraction of the canvas that must have a real source sample. */
+  minCoverage: number;
+};
+
+export function defaultAcceptance(): AcceptancePolicy {
+  return { minEdgeSupport: 0.34, maxResidualPx: 6, evidenceThreshold: EVIDENCE_THRESHOLD, minCoverage: COVERAGE_PASS };
+}
 export const PROMPT_VERSION = "scriptorium-boundary-v2";
 export const VISION_MODEL = "grok-4.5";
 /** Host-tested practical maximum. Requests above this are rejected, not clamped. */

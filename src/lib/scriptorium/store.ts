@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { thumbnailJpeg, decodeOriginal, rasterToPng, verifyPng } from "./decode.ts";
-import { attachExports, executeFrozenPlan } from "./execute.ts";
-import { applyOrientation, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeometryIsStale, sanitizeZipName, sha256Hex, sourceId, zipStore } from "./io.ts";
+import { attachExports, executeFrozenPlan, type ExecutedOutput } from "./execute.ts";
+import { applyOrientation, claimArchivePath, exifForViewTurns, ORIENTATION_PIPELINE, restoredGeometryIsStale, sanitizeZipName, sha256Hex, sourceId, zipStore } from "./io.ts";
 import { viewToCanonical } from "./geometry.ts";
 import { defaultQuad, judgeSnap } from "./detect.ts";
 import { clearBitmapCache } from "./caches.ts";
@@ -37,13 +37,16 @@ import type { Anchor, BatchState, BoundaryDef, BoundaryLocks, CalibrationRevisio
 import { PROMPT_VERSION, VISION_MODEL } from "./types.ts";
 import { proposeBoundary, visionAvailability } from "./vision.ts";
 import { visionRequestPlan } from "./vision-plan.ts";
+import { DECODED_BUDGET_BYTES, evictRasters, rasterBytes } from "./cache.ts";
 import { parseVisionProposal } from "./vision-validate.ts";
 
 export type Stage = "import" | "calibrate" | "analyze" | "review" | "finalize" | "export";
 
-type Original = { bytes: ArrayBuffer; raster: Raster; filename: string };
+type Original = { bytes: ArrayBuffer; raster: Raster | null; filename: string };
 
 const originals = new Map<string, Original>();
+const decodedOrder: string[] = [];
+let activePhotoId: string | null = null;
 const visionCache = new Map<string, string>();
 let previewRaster: Raster | null = null;
 let workspaceGeneration = 1;
@@ -62,6 +65,54 @@ export function workspaceGenerationNow(): number {
 
 export function getOriginal(id: string): Original | undefined {
   return originals.get(id);
+}
+
+export function decodedRasterBytes(): number {
+  let total = 0;
+  for (const item of originals.values()) total += rasterBytes(item.raster);
+  return total;
+}
+
+function touchDecoded(id: string) {
+  const index = decodedOrder.indexOf(id);
+  if (index >= 0) decodedOrder.splice(index, 1);
+  decodedOrder.push(id);
+}
+
+function evictDecoded(keep: Set<string>) {
+  const order = evictRasters(decodedOrder, originals, DECODED_BUDGET_BYTES, keep);
+  decodedOrder.length = 0;
+  decodedOrder.push(...order);
+}
+
+async function ensureDecoded(id: string): Promise<Raster | null> {
+  const item = originals.get(id);
+  if (!item) return null;
+  if (!item.raster) {
+    const decoded = await decodeOriginal(item.bytes);
+    item.raster = decoded.raster;
+  }
+  touchDecoded(id);
+  const keep = new Set<string>([id]);
+  if (activePhotoId) keep.add(activePhotoId);
+  evictDecoded(keep);
+  return item.raster;
+}
+
+function analysisPool() {
+  return {
+    acquire(id: string) {
+      return ensureDecoded(id);
+    },
+    release(id: string) {
+      if (id === activePhotoId) return;
+      const item = originals.get(id);
+      if (!item) return;
+      item.raster = null;
+      const index = decodedOrder.indexOf(id);
+      if (index >= 0) decodedOrder.splice(index, 1);
+    },
+  };
 }
 
 export function getPreviewRaster(): Raster | null {
@@ -99,6 +150,7 @@ type WorkState = {
   selectSource: (id: string) => void;
   importFiles: (files: File[]) => Promise<void>;
   patchBoundary: (partial: Partial<BoundaryDef>) => void;
+  setAcceptance: (patch: Partial<import("./types.ts").AcceptancePolicy>) => void;
   setKnownRatio: (width: number, height: number) => void;
   acceptEstimate: () => void;
   setLongEdge: (px: number) => void;
@@ -186,7 +238,9 @@ async function rememberBytes(gen: number, id: string, bytes: ArrayBuffer) {
 }
 
 function rasters(): Map<string, Raster> {
-  return new Map([...originals.entries()].map(([id, value]) => [id, value.raster]));
+  return new Map(
+    [...originals.entries()].flatMap(([id, value]) => (value.raster ? [[id, value.raster] as const] : [])),
+  );
 }
 
 async function localizeExtent(
@@ -195,7 +249,11 @@ async function localizeExtent(
   expectationKey: string,
 ): Promise<{ quad: Quad | null; detail: string | null; attempt: boolean; success: boolean; error: boolean; cacheHit: boolean }> {
   const turns = source.viewTurns ?? 0;
-  const raster = turns ? applyOrientation(original.raster, exifForViewTurns(turns)).raster : original.raster;
+  if (!original.raster) {
+    return { quad: null, detail: "That photograph is not decoded.", attempt: false, success: false, error: false, cacheHit: false };
+  }
+  const sourceRaster = original.raster;
+  const raster = turns ? applyOrientation(sourceRaster, exifForViewTurns(turns)).raster : sourceRaster;
   const cacheKey = `${source.sha256}|${PROMPT_VERSION}|${VISION_MODEL}|turns:${turns}|${expectationKey}`;
   const cached = visionCache.get(cacheKey);
   try {
@@ -217,7 +275,7 @@ async function localizeExtent(
     const parsed = parseVisionProposal(text, raster.width, raster.height);
     if (!parsed.ok) return { quad: null, detail: parsed.reason, attempt, success, error: false, cacheHit };
     const quad = turns
-      ? (parsed.corners.map((point) => viewToCanonical(point, original.raster.width, original.raster.height, turns)) as Quad)
+      ? (parsed.corners.map((point) => viewToCanonical(point, sourceRaster.width, sourceRaster.height, turns)) as Quad)
       : parsed.corners;
     return { quad, detail: null, attempt, success: success || cacheHit, error: false, cacheHit };
   } catch (err) {
@@ -349,6 +407,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const anchor = draft && boundaryId && primaryId ? anchorFor(batch.anchors, id, boundaryId, primaryId) : undefined;
     const candidate = boundaryId ? latestCandidate(batch, id, boundaryId) : latestCandidate(batch, id);
     set({ activeId: id, liveQuad: anchor?.quad ?? candidate?.corners ?? null });
+    activePhotoId = id;
+    void ensureDecoded(id);
   },
   importFiles: async (files) => {
     const gen = workspaceGeneration;
@@ -367,6 +427,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         const decoded = await decodeOriginal(bytes);
         const id = sourceId(sha, batch.sources.length + 1);
         originals.set(id, { bytes, raster: decoded.raster, filename: file.name });
+        activePhotoId = id;
+        evictDecoded(new Set([id]));
         await rememberBytes(gen, id, bytes);
         if (gen !== workspaceGeneration) return;
         batch = {
@@ -435,7 +497,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     if (gen !== workspaceGeneration) return;
     const analyzed = await analyzeBatch(
       visionBatch,
-      rasters(),
+      analysisPool(),
       visionBatch.passesRequested || 1,
       visionBatch.earlyStop,
       proposals,
@@ -491,6 +553,15 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       },
     });
   },
+  setAcceptance: (patch) => {
+    const draft = get().draft;
+    if (!draft) return;
+    set({
+      draft: { ...draft, acceptance: { ...draft.acceptance, ...patch } },
+      batch: { ...get().batch, frozen: null, exports: [], detectionFingerprint: null },
+      note: "Review thresholds changed. Run analysis again. This is not a probability.",
+    });
+  },
   setKnownRatio: (width, height) => {
     const draft = get().draft;
     if (!draft) return;
@@ -503,7 +574,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const original = originals.get(activeId);
     const boundary = boundaryById(draft, get().activeBoundaryId);
     const corners = anchorFor(batch.anchors, activeId, boundary.id, primaryBoundary(draft).id)?.quad ?? latestCandidate(batch, activeId)?.corners ?? null;
-    if (!draft || !original || !corners) {
+    if (!draft || !original?.raster || !corners) {
       set({ error: "Estimate needs a quadrilateral on the current image." });
       return;
     }
@@ -576,7 +647,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       nextBatch = countVision(get().batch, located);
     }
     if (gen !== workspaceGeneration) return;
-    const analyzed = await analyzeBatch(nextBatch, rasters(), 1, false, proposals, boundaryProgress("Detecting the boundary again", set, gen));
+    const analyzed = await analyzeBatch(nextBatch, analysisPool(), 1, false, proposals, boundaryProgress("Detecting the boundary again", set, gen));
     if (gen !== workspaceGeneration) return;
     const corners = latestCandidate(analyzed.batch, state.activeId)?.corners ?? null;
     const evidence = analyzed.batch.evidence.filter((item) => item.sourceId === state.activeId).at(-1);
@@ -595,7 +666,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   placeQuad: () => {
     const { activeId, draft } = get();
     const original = activeId ? originals.get(activeId) : undefined;
-    if (!activeId || !original || !draft) return;
+    if (!activeId || !original?.raster || !draft) return;
     const quad = defaultQuad(original.raster.width, original.raster.height, draft.orientationTurns);
     const boundary = boundaryById(draft, get().activeBoundaryId);
     const anchors = { ...get().batch.anchors, [anchorKey(activeId, boundary.id)]: { quad, confirmed: false, userAdjusted: true } satisfies Anchor };
@@ -650,7 +721,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   snapToEdges: () => {
     const { activeId, draft, liveQuad, batch } = get();
     const original = activeId ? originals.get(activeId) : undefined;
-    if (!activeId || !original || !draft) return;
+    if (!activeId || !original?.raster || !draft) return;
     const boundary = boundaryById(draft, get().activeBoundaryId);
     const quad = liveQuad ?? latestCandidate(batch, activeId, boundary.id)?.corners ?? null;
     if (!quad) return;
@@ -673,7 +744,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   addSample: (which, point) => {
     const { activeId, draft } = get();
     const original = activeId ? originals.get(activeId) : undefined;
-    if (!original || !draft) return;
+    if (!original?.raster || !draft) return;
     const patch = sampleMean(original.raster, point.x, point.y, 2);
     if (!patch) return;
     const boundary = boundaryById(draft, get().activeBoundaryId);
@@ -704,7 +775,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     if (gen !== workspaceGeneration) return;
     const analyzed = await analyzeBatch(
       committed.batch,
-      rasters(),
+      analysisPool(),
       committed.batch.passesRequested || 1,
       committed.batch.earlyStop,
       undefined,
@@ -738,7 +809,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const { activeId, draft } = get();
     const original = activeId ? originals.get(activeId) : undefined;
     const source = get().batch.sources.find((item) => item.id === activeId);
-    if (!activeId || !original || !draft || !source) return;
+    if (!activeId || !original?.raster || !draft || !source) return;
     const plan = visionRequestPlan({ consent: get().visionConsent, configured: get().visionConfigured, sourcePresent: true });
     if (!plan.call) {
       set({ error: plan.reason });
@@ -937,17 +1008,25 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       return;
     }
     set({ busy: "Executing from originals", error: null });
-    const map = new Map(
-      [...originals.entries()].map(([id, value]) => [id, { raster: value.raster, filename: value.filename, sha256: get().batch.sources.find((s) => s.id === id)?.sha256 ?? "" }]),
-    );
     try {
-      const executed = await executeFrozenPlan(plan, map, rasterToPng);
-      if (gen !== workspaceGeneration) return;
-      const verified = [];
-      for (const output of executed.outputs) {
-        const problem = await verifyPng(output.pngBytes, output.raster);
+      const verified: Array<Omit<ExecutedOutput, "raster"> & { status: "verified" | "failed" }> = [];
+      for (const item of plan.sources) {
         if (gen !== workspaceGeneration) return;
-        verified.push({ ...output, status: problem ? ("failed" as const) : output.status, warnings: problem ? [...output.warnings, problem] : output.warnings });
+        const raster = await ensureDecoded(item.sourceId);
+        const record = originals.get(item.sourceId);
+        if (!raster || !record) throw new Error(`Missing original for ${item.sourceId}.`);
+        const one = new Map([[item.sourceId, { raster, filename: record.filename, sha256: get().batch.sources.find((source) => source.id === item.sourceId)?.sha256 ?? "" }]]);
+        const executed = await executeFrozenPlan({ ...plan, sources: [item] }, one, rasterToPng);
+        for (const output of executed.outputs) {
+          const problem = await verifyPng(output.pngBytes, output.raster);
+          if (gen !== workspaceGeneration) return;
+          const { raster: _raster, ...rest } = output;
+          verified.push({ ...rest, status: problem ? "failed" : output.status, warnings: problem ? [...output.warnings, problem] : output.warnings });
+        }
+        if (item.sourceId !== activePhotoId) {
+          const held = originals.get(item.sourceId);
+          if (held) held.raster = null;
+        }
       }
       if (gen !== workspaceGeneration) return;
       if (verified.some((item) => item.status === "failed")) {
@@ -961,6 +1040,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         });
         return;
       }
+      const usedNames = new Set<string>();
+      for (const item of verified) item.filename = claimArchivePath(usedNames, item.filename);
       const files = verified.map((item) => ({ name: item.filename, data: item.pngBytes }));
       const manifest = {
         application: "The Scriptorium",
@@ -968,34 +1049,37 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         decision: plan.decision,
         fullyValidated: plan.decision === "strict" && verified.every((item) => !item.uncertain),
         note: "Each master was sampled once from the immutable original. Missing source pixels are transparent. Content was not regenerated.",
-        outputs: verified.map(({ pngBytes: _png, raster: _raster, ...rest }) => rest),
+        outputs: verified.map(({ pngBytes: _png, ...rest }) => rest),
       };
-      files.push({ name: "manifest.json", data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)) });
+      const manifestName = claimArchivePath(usedNames, "manifest.json");
+      files.push({ name: manifestName, data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)) });
       const quality = {
         application: "The Scriptorium",
         planId: plan.id,
         decision: plan.decision,
         waivedGates: plan.waivedGates,
-        resampling: "One geometric resampling per included master. Layers are masks of that master.",
+        resampling: "One geometric resampling per included master. Layers are masks of that master. Decoded masters are released after verification. Encoded PNG bytes stay until the ZIP is built.",
         png: "Straight alpha, filter 0. Not written through canvas premultiplication. A browser may still premultiply when it displays the file.",
-        outputs: verified.map(({ pngBytes: _png, raster: _raster, ...rest }) => {
+        outputs: verified.map(({ pngBytes: _png, ...rest }) => {
           const profile = revisionForSource(get().batch, rest.sourceId);
           return { ...rest, profileId: profile?.profileId ?? null, profileRevisionId: profile?.id ?? null, profileName: profile?.profileName ?? null };
         }),
       };
-      files.push({ name: "quality-report.json", data: new TextEncoder().encode(JSON.stringify(quality, null, 2)) });
+      const qualityName = claimArchivePath(usedNames, "quality-report.json");
+      files.push({ name: qualityName, data: new TextEncoder().encode(JSON.stringify(quality, null, 2)) });
       if (options?.includeOriginals) {
         for (const item of plan.sources) {
           const original = originals.get(item.sourceId);
           const record = get().batch.sources.find((source) => source.id === item.sourceId);
           if (!original || !record) continue;
-          files.push({ name: `originals/${sanitizeZipName(record.filename)}`, data: new Uint8Array(original.bytes) });
+          const name = claimArchivePath(usedNames, `originals/${sanitizeZipName(record.filename)}`);
+          files.push({ name, data: new Uint8Array(original.bytes) });
         }
       }
       if (gen !== workspaceGeneration) return;
-      const zip = zipStore(files);
+      const zip = zipStore(files, { finalized: true });
       downloadBlob(new Blob([Uint8Array.from(zip)], { type: "application/zip" }), `scriptorium-${plan.id}.zip`);
-      const next = attachExports(get().batch, verified.map(({ pngBytes: _p, raster: _r, ...rest }) => rest));
+      const next = attachExports(get().batch, verified.map(({ pngBytes: _p, ...rest }) => rest));
       next.instrumentation.finalResamples = telemetry.finalResamples;
       next.instrumentation.previewResamples = telemetry.previewResamples;
       set({ batch: next, busy: null, stage: "export", note: "Export verified and downloaded. Original hashes were not changed." });
@@ -1010,7 +1094,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const plan = batch.frozen;
     const original = activeId ? originals.get(activeId) : undefined;
     const item = plan?.sources.find((source) => source.sourceId === activeId);
-    if (!original || !item) {
+    if (!original?.raster || !item) {
       set({ error: "Freeze the plan, then preview. The preview is not stored and is not analyzed." });
       return;
     }
@@ -1146,7 +1230,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const gen = workspaceGeneration;
     const { draft, activeId, batch } = get();
     const referenceId = draft?.sourceReferenceId ?? batch.referenceSourceId ?? activeId;
-    const original = referenceId ? originals.get(referenceId) : undefined;
+    const original = referenceId ? await ensureDecoded(referenceId) : null;
     if (!draft || !original || !referenceId) {
       set({ error: "Import a reference image before auto calibration." });
       return;
@@ -1158,9 +1242,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         if (gen !== workspaceGeneration) return;
         set({ busy: `Calibrating ${item.label} ${index} of ${current.boundaries.length}` });
         const result = item.corners
-          ? await autoCalibrateNeighborhood(original.raster, { boundary: item, orientationTurns: current.orientationTurns }, { cancelled: () => gen !== workspaceGeneration })
+          ? await autoCalibrateNeighborhood(original, { boundary: item, orientationTurns: current.orientationTurns }, { cancelled: () => gen !== workspaceGeneration })
           : await autoCalibrateReference(
-              original.raster,
+              original,
               { boundary: item, orientationTurns: current.orientationTurns, proposal: null },
               { cancelled: () => gen !== workspaceGeneration },
             );
@@ -1176,7 +1260,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       }
       const committed = commit({ ...batch, frozen: null, exports: [], detectionFingerprint: null }, current);
       set({ busy: "Measuring the batch 0 of 100", draft: committed.draft, batch: committed.batch });
-      const analyzed = await analyzeBatch(committed.batch, rasters(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
+      const analyzed = await analyzeBatch(committed.batch, analysisPool(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
       if (gen !== workspaceGeneration) return;
       const active = current.boundaries.find((item) => item.id === get().activeBoundaryId) ?? current.boundaries[0];
       set({
@@ -1195,7 +1279,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     const local = scope === "selected" && !!boundary.corners;
     set({ busy: local ? "Measuring this boundary" : "Reading the original for calibration", error: null });
     const result = await (local ? autoCalibrateNeighborhood : autoCalibrateReference)(
-      original.raster,
+      original,
       { boundary, orientationTurns: draft.orientationTurns, proposal: null },
       {
         cancelled: () => gen !== workspaceGeneration,
@@ -1220,7 +1304,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     let analyzed: Awaited<ReturnType<typeof analyzeBatch>> | null = null;
     if (scope === "all") {
       set({ busy: "Measuring the batch 0 of 100", draft: committed.draft, batch: committed.batch });
-      analyzed = await analyzeBatch(committed.batch, rasters(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
+      analyzed = await analyzeBatch(committed.batch, analysisPool(), 1, false, undefined, boundaryProgress("Measuring the batch", set, gen));
       if (gen !== workspaceGeneration) return;
     }
     const qualityNote = `Auto calibration ran ${result.trials.length} measured trials in ${result.elapsedMs} ms. Baseline quality ${result.baselineQuality.toFixed(3)}, chosen ${result.chosenQuality.toFixed(3)}. ${result.keptBaseline ? "Previous settings scored higher and were kept." : "A measured candidate replaced the previous settings."} ${result.searched ? "Settings were searched, not preset." : "Locked parameters were not searched."}`;

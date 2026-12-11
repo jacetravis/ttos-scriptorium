@@ -11,6 +11,7 @@ import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src
 import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
 import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
+import { evictRasters, retainedRasterBytes } from "../src/lib/scriptorium/cache.ts";
 import { carveLayers, carveMask, complementaryCoverage, compositeOver, compositePartition, exactPartition, rgbaEqual, sourceLayerPolygons, tightCrop } from "../src/lib/scriptorium/layers.ts";
 import {
   applyH,
@@ -1805,6 +1806,29 @@ test("batch disposition counts invalid geometry separately from review", () => {
   assert.equal(summary.excluded, 1);
   assert.equal(summary.invalid, 1);
   assert.equal(summary.resolved, 0);
+});
+
+test("raster cache keeps the active image and drops the rest past the budget", () => {
+  const bytes = 256 * 256 * 4;
+  const items = new Map<string, { raster: { width: number; height: number; data: Uint8ClampedArray } | null }>();
+  for (let index = 0; index < 25; index++) {
+    items.set(String(index), { raster: { width: 256, height: 256, data: new Uint8ClampedArray(bytes) } });
+  }
+  const started = performance.now();
+  evictRasters([...items.keys()], items, bytes * 2, new Set(["24"]));
+  const elapsed = performance.now() - started;
+  const retained = retainedRasterBytes(items.values());
+  assert.ok(retained <= bytes * 2);
+  assert.ok(items.get("24")?.raster);
+  assert.equal([...items.values()].filter((item) => item.raster).length, 2);
+  console.log(`evict 25 images of 256x256 retained ${retained} bytes in ${elapsed.toFixed(2)} ms; full set would be ${bytes * 25} bytes`);
+});
+
+test("a review threshold is part of the detection fingerprint", () => {
+  const revision = createRevision(null, null);
+  const before = detectionFingerprint(revision);
+  revision.acceptance = { ...revision.acceptance, minEdgeSupport: 0.9 };
+  assert.notEqual(detectionFingerprint(revision), before);
 });
 
 test("the loupe stays wide while a corner travels and leans in once it is held", () => {
