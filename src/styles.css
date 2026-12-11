@@ -54,9 +54,10 @@
     white-space: nowrap;
   }
   .stage-tab {
-    min-height: 2.5rem;
-    padding: 0.35rem 0.7rem;
+    min-height: 2.75rem;
+    padding: 0.35rem 0.2rem;
     text-align: center;
+    font-size: 0.875rem;
   }
   .stage-on,
   .source-on {

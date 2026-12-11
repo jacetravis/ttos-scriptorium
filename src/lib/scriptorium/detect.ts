@@ -20,6 +20,12 @@ export type DetectParams = {
   proposal?: Quad | null;
   /** Ridge half-width in source pixels. Defaults to 8. */
   searchRadius?: number;
+  /** When set, a failed first fit may try a few other sensitivities or tolerances. */
+  lockSensitivity?: boolean;
+  lockColor?: boolean;
+  lockRadius?: boolean;
+  /** Internal: a recovery trial must not start another recovery. */
+  lockDetection?: boolean;
   /** support-area is the previous ranker, kept so accuracy can be compared. */
   rank?: "quality" | "support-area";
 };
@@ -1066,7 +1072,7 @@ export function detectOuterBoundary(raster: Raster, params: DetectParams): Detec
 }
 
 /** Same measurement, pausing at each finished stage so a caller can show real progress. */
-export async function detectReporting(
+async function detectReportingRaw(
   raster: Raster,
   params: DetectParams,
   onProgress: (fraction: number) => void | Promise<void>,
@@ -1078,6 +1084,106 @@ export async function detectReporting(
     step = steps.next();
   }
   return step.value;
+}
+
+function detectionStrength(detection: Detection): { mean: number; min: number; max: number } {
+  if (!detection.corners || !detection.support) return { mean: 0, min: 0, max: 0 };
+  const support = detection.support;
+  const mean = support.reduce((sum, value) => sum + value, 0) / 4;
+  return { mean, min: Math.min(...support), max: Math.max(...support) };
+}
+
+function detectionAcceptable(detection: Detection): boolean {
+  const strength = detectionStrength(detection);
+  return strength.mean >= 0.34 && strength.min >= 0.12;
+}
+
+function downscaleRaster(raster: Raster, maxSide: number): Raster {
+  const scale = Math.min(1, maxSide / Math.max(raster.width, raster.height));
+  if (scale >= 0.999) return raster;
+  const width = Math.max(1, Math.round(raster.width * scale));
+  const height = Math.max(1, Math.round(raster.height * scale));
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const sy = Math.min(raster.height - 1, Math.round((y + 0.5) / scale - 0.5));
+    for (let x = 0; x < width; x++) {
+      const sx = Math.min(raster.width - 1, Math.round((x + 0.5) / scale - 0.5));
+      const from = (sy * raster.width + sx) * 4;
+      const to = (y * width + x) * 4;
+      data[to] = raster.data[from];
+      data[to + 1] = raster.data[from + 1];
+      data[to + 2] = raster.data[from + 2];
+      data[to + 3] = raster.data[from + 3];
+    }
+  }
+  return { width, height, data };
+}
+
+function scalePoint(point: Point, sx: number, sy: number): Point {
+  return { x: point.x * sx, y: point.y * sy };
+}
+
+function scaleQuadBy(quad: Quad, sx: number, sy: number): Quad {
+  return quad.map((point) => scalePoint(point, sx, sy)) as Quad;
+}
+
+/** Search on a bounded raster, then accept only a candidate the original pixels still support. */
+export async function detectReporting(
+  raster: Raster,
+  params: DetectParams,
+  onProgress: (fraction: number) => void | Promise<void>,
+): Promise<Detection> {
+  const long = Math.max(raster.width, raster.height);
+  const working = long <= 1200 ? raster : downscaleRaster(raster, 1200);
+  let found = await detectReportingRaw(working, params, onProgress);
+  if (!params.lockDetection && !detectionAcceptable(found)) {
+    const trials: Array<Partial<DetectParams>> = [];
+    if (!params.lockSensitivity) {
+      trials.push({ sensitivity: clamp(params.sensitivity - 16, 0, 100) });
+      trials.push({ sensitivity: clamp(params.sensitivity + 20, 0, 100) });
+    }
+    if (!params.lockColor) trials.push({ colorTolerance: clamp(params.colorTolerance + 28, 0, 100) });
+    if (!params.lockRadius) trials.push({ searchRadius: clamp((params.searchRadius ?? 8) + 10, 2, 28) });
+    let tried = 0;
+    for (const patch of trials) {
+      if (tried >= 4 || detectionAcceptable(found)) break;
+      const sensitivity = patch.sensitivity ?? params.sensitivity;
+      const colorTolerance = patch.colorTolerance ?? params.colorTolerance;
+      const searchRadius = patch.searchRadius ?? params.searchRadius;
+      if (sensitivity === params.sensitivity && colorTolerance === params.colorTolerance && searchRadius === params.searchRadius) continue;
+      tried += 1;
+      const next = await detectReportingRaw(working, { ...params, ...patch, lockDetection: true }, async () => {});
+      if (detectionStrength(next).mean > detectionStrength(found).mean) found = next;
+    }
+  }
+  if (working === raster) return found;
+  if (!found.corners) return found;
+  const sx = raster.width / working.width;
+  const sy = raster.height / working.height;
+  const quad = scaleQuadBy(found.corners, sx, sy);
+  const reach = clamp(Math.round((params.searchRadius ?? 8) * Math.max(sx, sy)), 4, 80);
+  const snapped = snapQuadToRidges(raster, quad, params.sensitivity, reach) ?? quad;
+  if (quadIssues(snapped).length) {
+    return { ...found, corners: null, warnings: [...found.warnings, "The scaled candidate was not a usable quadrilateral on the original."] };
+  }
+  const measured = measureEdges(raster, snapped, params.sensitivity, reach);
+  if (Math.max(...measured.support) < 0.08) {
+    return {
+      ...found,
+      corners: null,
+      support: measured.support,
+      residualPx: measured.residualPx,
+      warnings: [...found.warnings, "Full-resolution edges did not support that candidate. It was not kept."],
+    };
+  }
+  return {
+    ...found,
+    corners: snapped,
+    support: measured.support,
+    residualPx: measured.residualPx,
+    alternateQuads: (found.alternateQuads ?? []).map((item) => scaleQuadBy(item, sx, sy)),
+    overlayPoints: found.overlayPoints.map((point) => scalePoint(point, sx, sy)),
+  };
 }
 
 function rankBySupportArea(usable: Array<{ quad: Quad; lines: LineEq[]; support: number; area: number }>, sensitivity: number) {

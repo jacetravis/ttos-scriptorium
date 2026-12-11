@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { decodeStraightPng, encodeStraightPng } from "../src/lib/scriptorium/png-straight.ts";
 import { detectOuterBoundary, detectReporting, judgeSnap, measureEdges, snapQuadToRidges } from "../src/lib/scriptorium/detect.ts";
+import { detectInWorker } from "../src/lib/scriptorium/detect-worker-client.ts";
 import { parseBoundaryCount, selectBoundarySet } from "../src/lib/scriptorium/boundaries.ts";
 import { augmentDetection, cohortScales, collectiveBaseline, marginFractions, measuredCohortRows, predictInset, relateQuads } from "../src/lib/scriptorium/cooperate.ts";
 import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
@@ -1903,6 +1904,123 @@ test("the loupe stays wide while a corner travels and leans in once it is held",
   assert.equal(tight.size, wide.size * 2);
   assert.ok(tight.sourceSpan < wide.sourceSpan);
 });
+
+function fabricCard(width: number, height: number): { raster: Raster; quad: Quad } {
+  const data = new Uint8ClampedArray(width * height * 4);
+  const x0 = Math.round(width * 0.16);
+  const y0 = Math.round(height * 0.1);
+  const x1 = Math.round(width * 0.84);
+  const y1 = Math.round(height * 0.9);
+  const margin = Math.max(8, Math.round(width * 0.035));
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const weave = ((x * 17 + y * 11) % 19) - 9;
+      const inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+      const border = inside && (x < x0 + margin || y < y0 + margin || x >= x1 - margin || y >= y1 - margin);
+      const ink = inside && !border && (x + y) % 7 < 3;
+      let r = 26 + weave;
+      let g = 30 + weave;
+      let b = 38 + weave;
+      if (inside && border) {
+        r = 238;
+        g = 234;
+        b = 226;
+      } else if (ink) {
+        r = 18;
+        g = 18;
+        b = 18;
+      } else if (inside) {
+        r = 246;
+        g = 244;
+        b = 238;
+      }
+      if (!inside && x >= x1 && x < x1 + 14) {
+        r -= 12;
+        g -= 12;
+        b -= 12;
+      }
+      const offset = (y * width + x) * 4;
+      data[offset] = r;
+      data[offset + 1] = g;
+      data[offset + 2] = b;
+      data[offset + 3] = 255;
+    }
+  }
+  return {
+    raster: { width, height, data },
+    quad: [
+      { x: x0, y: y0 },
+      { x: x1 - 1, y: y0 },
+      { x: x1 - 1, y: y1 - 1 },
+      { x: x0, y: y1 - 1 },
+    ],
+  };
+}
+
+test("a missing quadrilateral is not scored as a zero residual or a shared color sample", () => {
+  const raster = { width: 40, height: 60, data: new Uint8ClampedArray(40 * 60 * 4) };
+  const { batch } = batchFor("missing.png", raster, null, blankAspect());
+  const revision = batch.revisions[0];
+  revision.boundaries[0].insideSamples = [{ id: "in", x: 1, y: 1, r: 20, g: 20, b: 20, patch: 2 }];
+  revision.boundaries[0].outsideSamples = [{ id: "out", x: 2, y: 2, r: 42, g: 31, b: 28, patch: 2 }];
+  const built = buildCandidate({
+    source: batch.sources[0],
+    raster,
+    revision,
+    corners: null,
+    userAdjusted: false,
+    userConfirmed: false,
+    pass: 1,
+    detection: null,
+  });
+  assert.equal(built.candidate.score.aggregate, null);
+  assert.equal(built.candidate.score.components.edgeSupport, null);
+  assert.equal(built.candidate.score.components.residual, null);
+  assert.match(built.evidence.edgeReasons.top, /not measured/);
+  assert.doesNotMatch(built.evidence.edgeReasons.top, /0\.0 px/);
+  const geometry = built.candidate.gates.find((gate) => gate.id === "geometry-valid");
+  assert.match(geometry?.detail ?? "", /No quadrilateral was measured/);
+  assert.equal(geometry?.detail.includes("self-intersecting"), false);
+  const finding = findingModel({
+    boundaries: revision.boundaries,
+    activeBoundaryId: revision.boundaries[0].id,
+    expectation: revision.expectation,
+    confirmed: false,
+    hasQuad: false,
+    evidence: built.evidence,
+  });
+  assert.match(finding.edges[0]?.label ?? "", /not measured/);
+});
+
+test("a white-bordered card on textured cloth is found without a known aspect ratio", async () => {
+  const { raster, quad } = fabricCard(720, 960);
+  const params = { sensitivity: 28, colorTolerance: 24, insideSamples: [], outsideSamples: [], orientationTurns: 0 as const };
+  const found = await detectReporting(raster, params, async () => {});
+  assert.ok(found.corners, found.warnings.join(" "));
+  const error = quadMeanError(found.corners, quad);
+  assert.ok(error.median <= 12, `median ${error.median} max ${error.max}`);
+  const sameThread = found.corners;
+  const worker = await detectInWorker(raster, params, async () => {});
+  assert.ok(worker.corners, worker.warnings.join(" "));
+  const drift = quadMeanError(worker.corners, sameThread);
+  assert.ok(drift.median <= 1.5, `worker drifted ${drift.median}`);
+});
+
+test("camera-scale search still lands on the card after downscaling", async () => {
+  const { raster, quad } = fabricCard(1400, 1860);
+  const found = await detectReporting(raster, {
+    sensitivity: 28,
+    colorTolerance: 24,
+    insideSamples: [],
+    outsideSamples: [],
+    orientationTurns: 0,
+  }, async () => {});
+  assert.ok(found.corners, found.warnings.join(" "));
+  const error = quadMeanError(found.corners, quad);
+  assert.ok(error.median <= 24, `median ${error.median} max ${error.max}`);
+  assert.ok(Math.max(...(found.support ?? [0])) > 0.2);
+});
+
 
 
 

@@ -437,13 +437,16 @@ export function buildCandidate(input: {
   const meanResidual = measured ? measured.residualPx.reduce((s, v) => s + v, 0) / 4 : null;
   const edgeReasons = Object.fromEntries(
     EDGE_IDS.map((id) => {
+      if (!measured) return [id, `${id} was not measured. No quadrilateral was found on this photograph.`];
       const supportValue = support[id];
       const residual = residualPx[id];
       const weak = supportValue < acceptance.minEdgeSupport || residual > acceptance.maxResidualPx;
       return [id, weak ? `${id} support ${supportValue.toFixed(2)} residual ${residual.toFixed(1)} px` : `${id} support ${supportValue.toFixed(2)}`];
     }),
   ) as Record<EdgeId, string>;
-  const weakEdges = EDGE_IDS.filter((id) => support[id] < acceptance.minEdgeSupport || residualPx[id] > acceptance.maxResidualPx);
+  const weakEdges = measured
+    ? EDGE_IDS.filter((id) => support[id] < acceptance.minEdgeSupport || residualPx[id] > acceptance.maxResidualPx)
+    : [];
   const consistency =
     measured && Math.max(...measured.support) > 0.05
       ? Math.min(...measured.support) / Math.max(...measured.support)
@@ -489,7 +492,7 @@ export function buildCandidate(input: {
     }
   }
 
-  const separation = sampleSeparation(boundary);
+  const separation = measured ? sampleSeparation(boundary) : null;
   const score = scoreFrom({
     edgeSupport: meanSupport,
     sampleSeparation: separation,
@@ -503,7 +506,7 @@ export function buildCandidate(input: {
     id: "geometry-valid",
     level: "mandatory",
     pass: issues.length === 0,
-    detail: issues.length ? issues.join(" ") : "Quadrilateral is finite, simple, and non-degenerate.",
+    detail: !corners ? "No quadrilateral was measured on this photograph." : issues.length ? issues.join(" ") : "Quadrilateral is finite, simple, and non-degenerate.",
   });
   const mappingOk = !!homography && !!inverse && roundtrip < 1.5 && !!canvas;
   gates.push({
@@ -552,8 +555,10 @@ export function buildCandidate(input: {
   gates.push({
     id: "edge-support",
     level: "review",
-    pass: weakEdges.length === 0 || input.userConfirmed,
-    detail: weakEdges.length
+    pass: measured ? weakEdges.length === 0 || input.userConfirmed : false,
+    detail: !measured
+      ? "Edges were not measured because no quadrilateral was found. A missing edge is not a residual of 0."
+      : weakEdges.length
       ? `${edgeHoldWaived ? "Explicit confirmation waives this review hold only. " : ""}Weak required edges: ${weakEdges.join(", ")}. ${weakEdges.map((id) => edgeReasons[id]).join("; ")}. The aggregate score does not waive this.`
       : "Each required edge is inside the review band for support and residual.",
   });
@@ -626,6 +631,9 @@ function detectParams(rev: CalibrationRevision): DetectParams {
     outsideSamples: b.outsideSamples,
     searchRadius: b.searchRadius ?? 8,
     orientationTurns: rev.orientationTurns,
+    lockSensitivity: b.locks.sensitivity,
+    lockColor: b.locks.colorTolerance,
+    lockRadius: b.locks.searchRadius,
   };
 }
 
@@ -977,6 +985,61 @@ export async function analyzeBatch(
       } finally { borrowed.done(); }
       if (onProgress) await onProgress(Math.min(totalUnits, completed * 100), totalUnits);
     }
+    const exemplars = batch.sources.flatMap((source) => {
+      if (batch.exclusions.includes(source.id)) return [];
+      const detection = seen.get(source.id);
+      if (!detection?.corners || edgeMean(detection) < 0.45) return [];
+      return [{ quad: detection.corners, width: source.width, height: source.height }];
+    });
+    const fraction = cohortFraction(exemplars);
+    if (fraction) {
+      for (let index = 0; index < passCandidates.length; index++) {
+        const current = passCandidates[index];
+        const source = batch.sources.find((item) => item.id === current.sourceId);
+        if (!source || edgeMean(seen.get(source.id)) >= 0.34) continue;
+        const profile = profileFor(source.id);
+        const primaryId = primaryBoundary(profile).id;
+        if (anchorFor(batch.anchors, source.id, primaryId, primaryId)?.userAdjusted) continue;
+        const borrowed = await borrowRaster(rasters, source.id);
+        try {
+          const raster = borrowed.raster;
+          if (!raster) continue;
+          const turns = source.viewTurns ?? 0;
+          const absolute = fraction.map((point) => ({ x: point.x * raster.width, y: point.y * raster.height })) as Quad;
+          if (quadIssues(absolute).length) continue;
+          const view = viewRaster(raster, turns);
+          const raw = await detectInWorker(
+            view,
+            {
+              ...detectParams(profile),
+              proposal: mapQuad(absolute, raster.width, raster.height, turns, "to-view"),
+            },
+            async () => {},
+            rasters instanceof Map ? undefined : rasters.signal,
+          );
+          const detection = mapDetection(raw, raster.width, raster.height, turns);
+          if (!detection.corners || edgeMean(detection) < 0.34) continue;
+          const built = buildCandidate({
+            source,
+            raster,
+            revision: profile,
+            corners: detection.corners,
+            userAdjusted: false,
+            userConfirmed: false,
+            pass,
+            detection,
+          });
+          if ((built.candidate.score.components.edgeSupport ?? 0) < 0.34) continue;
+          passCandidates[index] = built.candidate;
+          passEvidence[index] = built.evidence;
+          seen.set(source.id, detection);
+          bestEvidence.set(source.id, built.evidence);
+          bestDetection.set(source.id, detection);
+        } finally {
+          borrowed.done();
+        }
+      }
+    }
     evidence.push(...passEvidence);
     const moves: number[] = [];
     const supportDelta: number[] = [];
@@ -1134,6 +1197,23 @@ function refreshRelationGates(batch:BatchState):void {
   for(const source of batch.sources){const rev=revisionForSource(batch,source.id);if(!rev)continue;const gates=relationGates(rev,id=>latestCandidate(batch,source.id,id));batch.candidates=batch.candidates.map(c=>{if(c.sourceId!==source.id)return c;const next=[...c.gates.filter(g=>g.id!=="independent-angle"&&!g.id.startsWith("margin:")&&!g.id.startsWith("aspect-relation:")&&!g.id.startsWith("angle:")),...gates];return {...c,gates:next,resolved:next.every(g=>g.pass)};});}
 }
 
+function edgeMean(detection: Detection | undefined): number {
+  if (!detection?.corners || !detection.support?.length) return 0;
+  return detection.support.reduce((sum, value) => sum + value, 0) / detection.support.length;
+}
+
+function cohortFraction(items: Array<{ quad: Quad; width: number; height: number }>): Quad | null {
+  if (!items.length) return null;
+  const points = [0, 1, 2, 3].map((index) => {
+    const xs = items.map((item) => item.quad[index].x / Math.max(1, item.width)).sort((a, b) => a - b);
+    const ys = items.map((item) => item.quad[index].y / Math.max(1, item.height)).sort((a, b) => a - b);
+    const mid = Math.floor(xs.length / 2);
+    return { x: xs[mid], y: ys[mid] };
+  });
+  const quad = points as Quad;
+  return quadIssues(quad.map((point) => ({ x: point.x * 200, y: point.y * 280 })) as Quad).length ? null : quad;
+}
+
 export function regressionNotes(
   before: Array<{ sourceId: string; boundaryId: string; resolved: boolean }>,
   after: Array<{ sourceId: string; boundaryId: string; resolved: boolean }>,
@@ -1158,8 +1238,14 @@ export function exceptionGroups(batch: BatchState): Array<{ gate: string; source
     const rev=revisionForSource(batch,source.id);
     const candidate=latestCandidate(batch,source.id);
     const issues=rev?inspectRelease(rev,id=>latestCandidate(batch,source.id,id),outputLayers(batch,rev),cropBoundary(rev).id,source.id,batch.evidence,'strict').issues:[];
-    if(rev?!issues.length:!!candidate?.resolved)continue;
-    const gate=candidate?.gates.find(item=>!item.pass)?.id??issues[0]?.kind??'unresolved';
+    const failing = candidate?.gates.filter((item) => !item.pass) ?? [];
+    const shapeOnly =
+      !!rev &&
+      !aspectIsUsable(rev.aspect) &&
+      failing.length > 0 &&
+      failing.every((item) => item.id === "aspect-set" || item.id === "mapping-valid" || item.id === "coverage");
+    if (rev ? !issues.length : !!candidate?.resolved) continue;
+    const gate = shapeOnly ? "card-shape" : candidate?.gates.find((item) => !item.pass)?.id ?? issues[0]?.kind ?? "unresolved";
     const group = groups.get(gate) ?? { sourceIds: [], filenames: [] };
     group.sourceIds.push(source.id);
     group.filenames.push(source.filename);

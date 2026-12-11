@@ -168,8 +168,7 @@ export function Viewport() {
       const primaryId = draft ? primaryBoundary(draft).id : boundary.id;
       const observed =
         (activeId && draft ? anchorFor(batch.anchors, activeId, boundary.id, primaryId)?.quad : undefined) ??
-        (activeId ? latestCandidate(batch, activeId, boundary.id)?.corners : null) ??
-        boundary.corners;
+        (activeId ? latestCandidate(batch, activeId, boundary.id)?.corners : null);
       if (!observed || !boundary.enabled || boundary.visible === false) continue;
       const same = quad && observed.every((point, index) => Math.abs(point.x - quad[index].x) < 0.5 && Math.abs(point.y - quad[index].y) < 0.5);
       if (same) continue;
@@ -399,9 +398,23 @@ export function Viewport() {
           Import a photograph. Corners, samples, and scores stay numerical until you execute.
         </p>
       )}
-      {activeId && busy ? (
-        <div className="pointer-events-none absolute inset-x-3 top-3 z-10">
-          <WorkMeter busy={busy} />
+      {activeId && (busy || finding) ? (
+        <div className="pointer-events-none absolute inset-x-3 top-3 z-10 flex flex-col gap-2">
+          {busy ? <WorkMeter busy={busy} /> : null}
+          {finding ? (
+            <div className="finding-plate w-fit max-w-full px-2 py-1.5">
+              <p className="font-display text-sm leading-none">{finding.title}</p>
+              {finding.edges.length ? (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {finding.edges.map((edge) => (
+                    <span key={edge.id} className={edge.weak ? "edge-chip edge-chip-weak" : "edge-chip"}>
+                      {edge.label}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
       {activeId ? (
@@ -427,21 +440,6 @@ export function Viewport() {
       </div>
       ) : null}
       </div>
-      {finding ? (
-        <div className="finding-plate shrink-0 border-x-0 border-b-0 px-3 py-2">
-          <p className="font-display text-lg leading-none">{finding.title}</p>
-          {finding.edges.length ? (
-            <div className="mt-2 flex flex-wrap gap-1">
-              {finding.edges.map((edge) => (
-                <span key={edge.id} className={edge.weak ? "edge-chip edge-chip-weak" : "edge-chip"}>
-                  {edge.label}
-                </span>
-              ))}
-            </div>
-          ) : null}
-          <p className="mt-1 line-clamp-2 text-xs leading-snug text-muted">{finding.note}</p>
-        </div>
-      ) : null}
     </div>
   );
 

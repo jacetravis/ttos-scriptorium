@@ -53,6 +53,9 @@ export function findingModel(input: {
         : `${active?.label ?? "Boundary"} · ${STATUS_LABEL[status]}`;
   const edges: FindingEdge[] = input.evidence
     ? EDGE_IDS.map((edge) => {
+        if (input.evidence?.score.components.edgeSupport == null) {
+          return { id: edge, label: `${edge} not measured`, weak: true };
+        }
         const support = input.evidence?.support[edge] ?? 0;
         const weak = support < 0.34;
         return { id: edge, label: `${edge} ${support.toFixed(2)}${weak ? " weak" : ""}`, weak };

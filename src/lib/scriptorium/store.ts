@@ -421,16 +421,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       return;
     }
     const working = availability.working === true;
-    const current = get().note;
-    set({
-      visionConfigured: working,
-      note:
-        availability.configured && !working
-          ? current
-            ? `${current} ${availability.detail}`
-            : availability.detail
-          : current,
-    });
+    set({ visionConfigured: working });
   },
   setStage: (stage) => set({ stage }),
   setOpacity: (opacity) => set({ opacity }),
@@ -614,7 +605,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   setKnownRatio: (width, height) => {
     const draft = get().draft;
     if (!draft) return;
-    set({ draft: { ...draft, aspect: { ...knownAspect(width, height), longEdgePx: draft.aspect.longEdgePx } } });
+    set({ draft: { ...draft, aspect: { ...knownAspect(width, height), longEdgePx: draft.aspect.longEdgePx } }, error: null, note: "Card shape saved. Remeasuring every photo on this calibration." });
     remeasureNow(set, get);
   },
   acceptEstimate: () => {
@@ -629,7 +620,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     }
     const aspect = suggestAspect(original.raster, corners);
     aspect.longEdgePx = draft.aspect.longEdgePx;
-    set({ draft: { ...draft, aspect } });
+    set({ draft: { ...draft, aspect }, error: null, note: "Using the proportion estimated from this photo. Remeasuring every photo on this calibration." });
     remeasureNow(set, get);
   },
   setLongEdge: (px) => {
@@ -841,8 +832,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       stage: "review",
       busy: null,
       note: [
-        analyzed.stopReport ?? `Completed ${analyzed.passesRun} analysis pass${analyzed.passesRun === 1 ? "" : "es"}. No output image was written.`,
-        "Later passes may use supported collective geometry as a search guide; no intermediate extraction is performed.",
+        analyzed.stopReport ?? `Measured ${analyzed.passesRun} pass${analyzed.passesRun === 1 ? "" : "es"}. No image was written.`,
         analyzed.batch.boundaryReport,
       ]
         .filter(Boolean)
@@ -1019,7 +1009,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     set({
       draft: { ...draft, layers },
       batch: { ...get().batch, composition: layers, frozen: null, exports: [] },
-      note: "Layer added as an independent mask. It is not a complementary partition unless you set that kind.",
+      note: "Added as its own mask. It does not split the card unless you choose that.",
     });
   },
   patchLayer: (id, patch) => {

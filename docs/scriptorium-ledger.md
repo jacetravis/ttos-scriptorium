@@ -40,3 +40,17 @@ GitHub Actions [run 48727374780](https://github.com/jacetravis/ttos-scriptorium/
 - `scripts/rc3-release-decision.py` still requires those manual gates plus a confirmed Actions run on this SHA. They are not marked passed.
 - Not deployed. `https://ttos-scriptorium.grok.me/` was not updated.
 - Vision stayed off. No photograph was sent to a model.
+
+## Workflow, after the closure candidate
+
+The phone flow no longer starts from six scrolling stage tabs. The steps are Photos, Fit, Check, Save, and Reset. When corners exist and no card proportion is set, the first control is **Choose the card shape**: 70×120 mm, 2.75×4.75 in, this photo, or a custom ratio. That choice remeasures the batch. Check speaks in plain holds instead of gate ids. Save records the plan and downloads from the same step. A failed Grok vision probe is not written into the main note.
+
+The physical-phone session that showed Photos / Fit / Check / Save / Reset was this unpublished workspace, not GitHub `ef06104`. That commit does not contain those labels.
+
+Identical 0.00 edge scores and an identical 0.179 aggregate were not four measured edges. A photograph with no quadrilateral stored support and residual as 0, and the only real number left in the average was a color sample shared by the calibration. Missing edges now stay unmeasured. The aggregate is null. The geometry note says no quadrilateral was measured, not that the outline crosses itself.
+
+Another photograph's profile corners are no longer drawn on a photo that has no observation of its own.
+
+Detection for the production path searches a raster no longer than 1200 pixels on the long side, then snaps and remeasures on the original. The search distance scales with that reduction. If the first fit is weak, up to four unlocked sensitivity, tolerance, or radius trials run. Locked settings are not varied. A later pass may offer the fractional position of a supported photograph as a search proposal. It is kept only when the target photograph's own edges measure at least 0.34 mean support. Absolute corners are not copied.
+
+Checked here: the clear, rounded, and low-contrast fixtures still pass; a synthetic white-bordered card on textured cloth at 720×960 and at 1400×1860 is found without a known aspect ratio; worker and same-thread results on the smaller card stay within 1.5 px; `node --experimental-strip-types --test` on the Scriptorium, RC1, and RC2 files passed 101 tests. The original phone JPEGs were not in this workspace, so those files were not remeasured. This is not deployed.
