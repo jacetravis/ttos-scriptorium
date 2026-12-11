@@ -235,6 +235,11 @@ Checked here: census of a 1474×2560 raster with content 1474×2558 reports 2,94
 
 Not verified: the original 20 photographs through this encoder, a physical Android export, or the deployed site. `https://ttos-scriptorium.grok.me/` was not updated.
 
+## Charge rail
+
+The segmented capsule was hard to read on a phone, and “Recommended” sat on top of Threshold Standard. The capsule is now a phosphor charge rail: the image count and percent are plain figures, the ticks fill to the real overall percent, and a glint travels only along the finished portion. While an image is encoding, the count is that image, and the rail stays on the completed fraction. The plates no longer bounce. Reduced motion still stops the glint. The site was not updated.
+
+
 
 
 

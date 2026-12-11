@@ -129,7 +129,7 @@ export function ProcessingInstrument({
             {scene === "validate" && <Validate verified={verified} fraction={fraction} />}
             {scene === "export" && <Archive fraction={fraction} verified={verified} />}
           </g>
-          <Capsule sourceIndex={sourceIndex} sourceTotal={sourceTotal} percent={percent} indeterminate={indeterminate} />
+          <ChargeRail sourceIndex={sourceIndex} sourceTotal={sourceTotal} percent={percent} indeterminate={indeterminate} exporting={exporting} />
         </svg>
       </div>
       <div className="ss-readout" aria-label="Preparation telemetry">
@@ -344,79 +344,39 @@ function Archive({ fraction, verified }: { fraction: number; verified: boolean }
   );
 }
 
-const SEGMENT_MASK: Record<string, number> = {
-  "0": 0b1111110,
-  "1": 0b0110000,
-  "2": 0b1101101,
-  "3": 0b1111001,
-  "4": 0b0110011,
-  "5": 0b1011011,
-  "6": 0b1011111,
-  "7": 0b1110000,
-  "8": 0b1111111,
-  "9": 0b1111011,
-  "-": 0b0000001,
-};
-
-function Digit({ char, x, y, w, h }: { char: string; x: number; y: number; w: number; h: number }) {
-  const mask = SEGMENT_MASK[char] ?? 0;
-  const t = Math.max(1.7, w * 0.2);
-  const mid = h / 2;
-  const horiz = (yy: number) => {
-    const inset = t * 0.65;
-    return `M ${x + inset} ${yy} L ${x + w - inset} ${yy} L ${x + w} ${yy + t / 2} L ${x + w - inset} ${yy + t} L ${x + inset} ${yy + t} L ${x} ${yy + t / 2} Z`;
-  };
-  const vert = (xx: number, yy: number, len: number) => {
-    const inset = t * 0.55;
-    return `M ${xx + t / 2} ${yy} L ${xx + t} ${yy + inset} L ${xx + t} ${yy + len - inset} L ${xx + t / 2} ${yy + len} L ${xx} ${yy + len - inset} L ${xx} ${yy + inset} Z`;
-  };
-  const shapes = [
-    horiz(y),
-    vert(x + w - t, y + t * 0.15, mid - t * 0.2),
-    vert(x + w - t, y + mid + t * 0.15, mid - t * 0.35),
-    horiz(y + h - t),
-    vert(x, y + mid + t * 0.15, mid - t * 0.35),
-    vert(x, y + t * 0.15, mid - t * 0.2),
-    horiz(y + mid - t / 2),
-  ];
+function ChargeRail({ sourceIndex, sourceTotal, percent, indeterminate, exporting }: { sourceIndex: number; sourceTotal: number; percent: number; indeterminate: boolean; exporting: boolean }) {
+  const ticks = 24;
+  const x0 = 56;
+  const x1 = 304;
+  const baseline = 206;
+  const span = x1 - x0;
+  const done = Number.isFinite(sourceIndex) ? Math.max(0, Math.round(sourceIndex)) : 0;
+  const total = Number.isFinite(sourceTotal) ? Math.max(0, Math.round(sourceTotal)) : 0;
+  const working = exporting && total > 0 && done < total ? done + 1 : done;
+  const ratio = indeterminate ? 0 : Math.min(1, Math.max(0, percent / 100));
+  const caret = x0 + span * ratio;
+  const count = total > 0 ? `${working} / ${total}` : "Waiting";
   return (
-    <g>
-      {shapes.map((d, index) => (
-        <path key={index} d={d} className={(mask & (1 << (6 - index))) !== 0 ? "ss-seg" : "ss-seg-off"} />
-      ))}
-    </g>
-  );
-}
-
-function Segments({ text, x, y }: { text: string; x: number; y: number }) {
-  const w = 11;
-  const h = 20;
-  const advance = 15;
-  return (
-    <g>
-      {text.split("").map((char, index) => <Digit key={index} char={char} x={x + index * advance} y={y} w={w} h={h} />)}
-    </g>
-  );
-}
-
-function Capsule({ sourceIndex, sourceTotal, percent, indeterminate }: { sourceIndex: number; sourceTotal: number; percent: number; indeterminate: boolean }) {
-  const y = 186;
-  const group = 15 * 2 + 11;
-  const srcX = 54;
-  const totalX = srcX + group + 18;
-  const ovrX = totalX + group + 26;
-  const colonX = srcX + group + 9;
-  return (
-    <g className="ss-capsule-wrap">
+    <g className="ss-charge">
       <rect className="ss-capsule" x="40" y="164" width="280" height="52" rx="12" />
-      <text className="ss-cap-label" x={srcX} y="178">SOURCE</text>
-      <Segments text={pad(sourceIndex)} x={srcX} y={y} />
-      <circle className="ss-seg" cx={colonX} cy={y + 6} r="1.15" />
-      <circle className="ss-seg" cx={colonX} cy={y + 14} r="1.15" />
-      <Segments text={pad(sourceTotal)} x={totalX} y={y} />
-      <text className="ss-cap-label" x={ovrX} y="178">OVERALL</text>
-      <Segments text={indeterminate ? "---" : String(percent).padStart(3, "0")} x={ovrX} y={y} />
-      {!indeterminate && <text className="ss-cap-unit" x={ovrX + group + 5} y="204">%</text>}
+      <text className="ss-cap-read" x="52" y="179">{count}</text>
+      <text className="ss-cap-read" x="308" y="179" textAnchor="end">{indeterminate ? "—" : `${percent}%`}</text>
+      <line className="ss-charge-base" x1={x0} y1={baseline} x2={x1} y2={baseline} />
+      {Array.from({ length: ticks }, (_, index) => {
+        const t = index / (ticks - 1);
+        const x = x0 + span * t;
+        const on = !indeterminate && t <= ratio + 0.0001;
+        const major = index % 4 === 0;
+        const height = major ? 14 : 8;
+        return <line key={index} className={indeterminate ? "ss-charge-wave" : on ? "ss-charge-on" : "ss-charge-off"} x1={x} y1={baseline - height} x2={x} y2={baseline} style={indeterminate ? { animationDelay: `${index * 70}ms` } : undefined} />;
+      })}
+      {!indeterminate && ratio > 0 && (
+        <g className="ss-move">
+          <line className="ss-charge-glint" x1={x0} y1={baseline - 16} x2={Math.max(x0 + 8, caret)} y2={baseline - 16} />
+        </g>
+      )}
+      {!indeterminate && <polygon className="ss-charge-bead" points={`${caret},${baseline - 18} ${caret + 4.5},${baseline - 12} ${caret},${baseline - 6} ${caret - 4.5},${baseline - 12}`} />}
     </g>
   );
 }
+

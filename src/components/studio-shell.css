@@ -360,12 +360,16 @@
 .ss-instrument .ss-screw circle { fill: #1a1814; stroke: #b89a62; stroke-width: 0.8; }
 .ss-instrument .ss-screw line { stroke: #e7d7a4; stroke-width: 0.7; }
 .ss-instrument .ss-capsule { fill: #100e0b; stroke: #efe25a; stroke-width: 1.45; }
-.ss-instrument .ss-seg { fill: #ff4b3a; stroke: none; }
-.ss-instrument .ss-seg-off { fill: #3a221c; stroke: none; }
+.ss-instrument .ss-charge-base { stroke-opacity: 0.35; stroke-width: 1; }
+.ss-instrument .ss-charge-off { stroke-opacity: 0.2; stroke-width: 1.5; }
+.ss-instrument .ss-charge-on,
+.ss-instrument .ss-charge-wave { stroke: #fff6c2; stroke-width: 2.1; }
+.ss-instrument .ss-charge-glint { stroke: #fffce8; stroke-width: 2.4; stroke-dasharray: 16 90; stroke-linecap: round; }
+.ss-instrument .ss-charge-bead { fill: #fff6c2; stroke: #fff; stroke-width: 0.6; }
+.ss-instrument .ss-cap-read { font-size: 12px; letter-spacing: 0.06em; }
 .ss-instrument text { fill: #efe25a; stroke: none; font-family: ui-monospace, "IBM Plex Mono", monospace; }
 .ss-instrument .ss-mode { font-size: 8px; letter-spacing: 0.22em; }
 .ss-instrument .ss-cap-label { font-size: 6.5px; letter-spacing: 0.14em; }
-.ss-instrument .ss-cap-unit { font-size: 9px; letter-spacing: 0; }
 .ss-readout { display: flex; flex-wrap: wrap; gap: 3px 10px; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.68rem; letter-spacing: 0.08em; color: #cbb98a; }
 .ss-readout span:last-child { color: #efe25a; }
 .ss-progress { height: 4px; border-radius: 99px; background: #14110c; overflow: hidden; border: 1px solid #3d3424; box-shadow: inset 0 0 6px #000; }
@@ -375,14 +379,17 @@
 .ss-stage-fraction { letter-spacing: 0.06em; text-transform: lowercase; color: #c6b15a; }
 .ss-policy { display: flex; flex-direction: column; gap: 10px; }
 .ss-policy-row { display: flex; flex-wrap: wrap; gap: 8px; }
-.ss-policy-row button { flex: 1; min-width: 120px; }
+.ss-policy-row button { flex: 1 1 calc(50% - 8px); min-width: 0; min-height: 52px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; line-height: 1.15; padding: 8px; }
+.ss-policy-row button.ss-threshold { flex-direction: row; flex-basis: 100%; }
 .ss-policy-row button[aria-pressed="true"] { border-color: var(--ss-brass-deep); color: var(--ss-brass); }
 .ss-slider { width: 100%; accent-color: #d7b57a; }
 .ss-filename { width: 100%; min-height: 44px; border-radius: 10px; border: 1px solid var(--ss-line); background: #121416; color: var(--ss-text); padding: 8px 10px; }
 .ss-color { width: 48px; height: 44px; padding: 4px; border-radius: 10px; border: 1px solid var(--ss-line); background: #121416; }
 @media (prefers-reduced-motion: reduce) {
   .ss-instrument .ss-move,
-  .ss-instrument .ss-move * { animation: none !important; }
+  .ss-instrument .ss-move *,
+  .ss-instrument .ss-charge-wave,
+  .ss-instrument .ss-charge-glint { animation: none !important; }
   .ss-indeterminate span { animation: none !important; }
 }
 .ss-instrument[data-motion="static"] .ss-move { animation: none !important; }
@@ -391,14 +398,15 @@
 .ss-instrument[data-motion="animated"] .ss-lattice .ss-lamp { animation: ss-pulse 2.6s ease-in-out infinite; }
 .ss-instrument[data-motion="animated"] .ss-constellation .ss-link { stroke-dasharray: 80; stroke-dashoffset: 80; animation: ss-draw 2.4s ease forwards; }
 .ss-instrument[data-motion="animated"] .ss-recover .ss-proposal { animation: ss-pulse 2.2s ease-in-out infinite; }
-.ss-instrument[data-motion="animated"] .ss-archive polygon { animation: ss-stack 2.6s ease-in-out infinite; }
+.ss-instrument[data-motion="animated"] .ss-charge-glint { animation: ss-glint 2.4s linear infinite; }
+.ss-instrument[data-motion="animated"] .ss-charge-wave { animation: ss-pulse 1.3s ease-in-out infinite; }
 @keyframes ss-glow { 50% { stroke-opacity: 0.35; } }
 @keyframes ss-pulse { 50% { opacity: 0.35; } }
 @keyframes ss-draw { to { stroke-dashoffset: 0; } }
-@keyframes ss-stack { 50% { transform: translateY(-1.5px); } }
+@keyframes ss-glint { to { stroke-dashoffset: -106; } }
 @keyframes ss-indet { 0% { transform: translateX(-120%); } 100% { transform: translateX(320%); } }
 .ss-threshold { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
 .ss-deck-mark { flex: none; display: block; }
 .ss-deck-mark rect, .ss-deck-mark path { fill: none; stroke: currentColor; stroke-width: 1.3; }
-.ss-profile-mark { color: var(--ss-brass); letter-spacing: 0.04em; }
+.ss-profile-mark { display: block; margin-top: 3px; color: var(--ss-brass); font-size: 0.62rem; letter-spacing: 0.14em; text-transform: uppercase; line-height: 1; }
 
