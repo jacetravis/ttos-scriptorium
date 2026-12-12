@@ -8,6 +8,7 @@ import { primaryBoundary, latestCandidate, batchDisposition, exceptionGroups, la
 import { detectionStale, geometryStale, useScriptorium } from "@/lib/scriptorium/store.ts";
 import type { EdgeId } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
+import { releaseLabel } from "@/lib/scriptorium/release.ts";
 
 const GATE_NAME: Record<string, string> = {
   "geometry-valid": "Boundary",
@@ -23,7 +24,7 @@ export function Workbench() {
   const restored = useScriptorium((state) => state.restored);
   const boot = useScriptorium((state) => state.boot);
   useEffect(() => { if (!restored) void boot(); }, [restored, boot]);
-  if (!restored) return <main className="ss-shell" data-busy="true"><p role="status">Opening workspace…</p></main>;
+  if (!restored) return <main className="ss-shell" data-busy="true"><p role="status">Opening workspace…</p><p className="ss-version">{releaseLabel()}</p></main>;
   if (mode === "automatic") return <AutomaticShell />;
   if (mode === "choose") return <ModeChoice />;
   return <StudioShell slots={{collect:<ImportPanel/>,calibrate:<CalibratePanel/>,analyze:<AnalyzePanel/>,review:<ReviewPanel/>,prepare:<FinalizePanel/>,download:<ExportPanel/>}}/>;

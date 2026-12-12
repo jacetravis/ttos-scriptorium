@@ -9,6 +9,7 @@ import { exceptionGroups, latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { detailLabel, linearRetention, planOutputs, preCropEstimate, uncompressedRasterNote, type OutputPolicy } from "@/lib/scriptorium/output-policy.ts";
 import { deckTitleFromFilename, partitionCollection, type StridePreview } from "@/lib/scriptorium/reliquary.ts";
 import { getSourcePreview, requestSourcePreview, useScriptorium } from "@/lib/scriptorium/store.ts";
+import { releaseLabel } from "@/lib/scriptorium/release.ts";
 import "./studio-shell.css";
 
 export function ModeChoice() {
@@ -31,6 +32,7 @@ export function ModeChoice() {
           <span>Control every stage of the geometric extraction process.</span>
         </button>
       </section>
+      <p className="ss-version">{releaseLabel()}</p>
     </main>
   );
 }
@@ -56,7 +58,7 @@ export function AutomaticShell() {
         <section className="ss-tools" aria-label="Workspace settings">
           <button className="ss-secondary" onClick={() => state.openAdvanced()}>Open in Advanced</button>
           <button className="ss-secondary" onClick={state.requestReset}>Start over</button>
-          <small>Build: {String(import.meta.env.VITE_SCRIPTORIUM_BUILD_SHA ?? "unknown").slice(0, 12)}</small>
+          <small>{releaseLabel()}</small>
         </section>
       )}
       <div className="ss-auto-body">
@@ -114,6 +116,7 @@ export function AutomaticShell() {
         {auto.representativeReason && batch.sources.length ? <details className="ss-disclosure"><summary>Why this representative</summary><p>{auto.representativeReason}</p></details> : null}
       </div>
       <footer className="ss-footer">
+        <p className="ss-version">{releaseLabel()}</p>
         <div className="ss-footer-text"><small>{busy || auto.stage || "Fully automated"}</small><span>Originals remain unchanged</span></div>
         <div className="ss-actions">
           {!!batch.sources.length && auto.phase === "processing" && <button className="ss-secondary" onClick={state.cancelAutomatic}>Cancel</button>}
