@@ -314,6 +314,39 @@ function largestComponent(mask: Uint8Array, w: number, h: number): Uint8Array {
   return out;
 }
 
+/** Bright foil spill is not part of the card. Interior highlights are enclosed, so they come back. */
+function withoutExteriorSpecular(mask: Uint8Array, raster: Raster): Uint8Array {
+  const w = raster.width;
+  const h = raster.height;
+  const luma = lumaOf(raster);
+  let sum = 0;
+  let n = 0;
+  for (let i = 0; i < mask.length; i++) {
+    if (!mask[i]) continue;
+    sum += luma[i];
+    n++;
+  }
+  if (n < 32) return mask;
+  const mean = sum / n;
+  const data = raster.data;
+  const next = mask.slice();
+  let punched = 0;
+  for (let i = 0; i < next.length; i++) {
+    if (!next[i] || luma[i] <= mean + 35) continue;
+    const o = i * 4;
+    const chroma = Math.max(data[o], data[o + 1], data[o + 2]) - Math.min(data[o], data[o + 1], data[o + 2]);
+    if (luma[i] < 242 && chroma < 48) continue;
+    next[i] = 0;
+    punched++;
+  }
+  if (punched < n * 0.004) return mask;
+  const filled = largestComponent(fillEnclosedHoles(next, w, h), w, h);
+  let kept = 0;
+  for (let i = 0; i < filled.length; i++) if (filled[i]) kept++;
+  if (kept < n * 0.35) return mask;
+  return filled;
+}
+
 function boundaryPoints(mask: Uint8Array, w: number, h: number): Point[] {
   const pts: Point[] = [];
   for (let y = 1; y < h - 1; y++) {
@@ -955,6 +988,15 @@ function* detectionSteps(raster: Raster, params: DetectParams): Generator<number
     if (fromEdges) candidates.push(fromEdges);
   }
   if (params.proposal && quadIssues(params.proposal).length === 0) candidates.unshift(params.proposal);
+  const solid = withoutExteriorSpecular(built.mask, raster);
+  if (solid !== built.mask) {
+    const solidPoints = boundaryPoints(solid, raster.width, raster.height);
+    if (solidPoints.length >= 40) {
+      for (const quad of houghQuads(solidPoints, raster.width, raster.height)) candidates.push(quad);
+      const fromSolid = hullQuad(solidPoints, raster.width, raster.height);
+      if (fromSolid) candidates.push(fromSolid);
+    }
+  }
   yield 0.62;
   const overlayFallback = subsample(edges.length ? edges : points, 500);
   const reach = clamp(params.searchRadius ?? 8, 2, 28);
@@ -971,6 +1013,8 @@ function* detectionSteps(raster: Raster, params: DetectParams): Generator<number
     residual: number;
     area: number;
     quality: number;
+    coverage: number;
+    precision: number;
   };
   const choices: Choice[] = [];
   const seen = new Set<string>();
@@ -998,6 +1042,11 @@ function* detectionSteps(raster: Raster, params: DetectParams): Generator<number
     const frac = area / (raster.width * raster.height);
     if (frac < 0.035) quality *= 0.45;
     if (frac > 0.93) quality *= 0.8;
+    const objectLike = built.fraction >= 0.02 && built.fraction <= 0.85;
+    const agreement = objectLike
+      ? maskAgreement(solid, raster.width, raster.height, turned)
+      : { coverage: 1, precision: 1 };
+    quality = penalizeObjectMismatch(quality, agreement.coverage, agreement.precision, objectLike);
     choices.push({
       quad: turned,
       lines: refined.lines.length === 4 ? refined.lines : [],
@@ -1006,11 +1055,16 @@ function* detectionSteps(raster: Raster, params: DetectParams): Generator<number
       residual,
       area,
       quality,
+      coverage: agreement.coverage,
+      precision: agreement.precision,
     });
     yield 0.62 + 0.3 * ((index + 1) / candidates.length);
   }
-  const supported = choices.filter((c) => c.support >= 0.45 && c.residual <= 4.5);
-  const pool = supported.length ? supported : choices.filter((c) => c.minSupport >= 0.18 || c.support >= 0.22);
+  const objectLike = built.fraction >= 0.02 && built.fraction <= 0.85;
+  const agrees = (choice: { coverage: number; precision: number }) =>
+    objectLike && choice.coverage >= 0.55 && choice.precision >= 0.42;
+  const supported = choices.filter((c) => (c.support >= 0.45 && c.residual <= 4.5) || agrees(c));
+  const pool = supported.length ? supported : choices.filter((c) => c.minSupport >= 0.18 || c.support >= 0.22 || agrees(c));
   const usable = (pool.length ? pool : choices).slice();
   if (!usable.length) {
     warnings.push("No stable four-edge fit. Place the anchors yourself.");
@@ -1162,7 +1216,17 @@ export async function detectReporting(
   const sy = raster.height / working.height;
   const quad = scaleQuadBy(found.corners, sx, sy);
   const reach = clamp(Math.round((params.searchRadius ?? 8) * Math.max(sx, sy)), 4, 80);
-  const snapped = snapQuadToRidges(raster, quad, params.sensitivity, reach) ?? quad;
+  const snappedRaw = snapQuadToRidges(raster, quad, params.sensitivity, reach);
+  let snapped = snappedRaw ?? quad;
+  if (snappedRaw) {
+    const full = buildMask(raster, params);
+    const solidFull = withoutExteriorSpecular(full.mask, raster);
+    if (full.fraction >= 0.02 && full.fraction <= 0.85) {
+      const before = maskAgreement(solidFull, raster.width, raster.height, quad);
+      const after = maskAgreement(solidFull, raster.width, raster.height, snappedRaw);
+      if (after.coverage < before.coverage - 0.08 || after.precision < before.precision - 0.08) snapped = quad;
+    }
+  }
   if (quadIssues(snapped).length) {
     return { ...found, corners: null, warnings: [...found.warnings, "The scaled candidate was not a usable quadrilateral on the original."] };
   }
@@ -1186,6 +1250,37 @@ export async function detectReporting(
   };
 }
 
+/** Share of the separated object a quad covers, and how little bare surround it includes. */
+function maskAgreement(mask: Uint8Array, w: number, h: number, quad: Quad): { coverage: number; precision: number } {
+  const stride = Math.max(1, Math.round(Math.sqrt((w * h) / 24000)));
+  let object = 0;
+  let inside = 0;
+  let both = 0;
+  for (let y = 0; y < h; y += stride) {
+    for (let x = 0; x < w; x += stride) {
+      const on = mask[y * w + x] === 1;
+      const inn = pointInPoly(x + 0.5, y + 0.5, quad);
+      if (on) object++;
+      if (inn) inside++;
+      if (on && inn) both++;
+    }
+  }
+  return { coverage: object ? both / object : 0, precision: inside ? both / inside : 0 };
+}
+
+/**
+ * A foil streak or a patch of interior ink can outscore the card on contrast alone.
+ * When a real object was separated from the surround, a quad that misses it or is
+ * mostly background is not a better boundary.
+ */
+function penalizeObjectMismatch(quality: number, coverage: number, precision: number, objectLike: boolean): number {
+  if (!objectLike) return quality;
+  let next = quality;
+  if (coverage < 0.55) next *= 0.35 * (coverage / 0.55) ** 2;
+  if (precision < 0.42) next *= 0.35 * (precision / 0.42) ** 2;
+  return next;
+}
+
 function rankBySupportArea(usable: Array<{ quad: Quad; lines: LineEq[]; support: number; area: number }>, sensitivity: number) {
   const ranked = usable.slice().sort((a, b) => b.support - a.support);
   const slack = Math.max(0.05, 0.26 - sensitivity * 0.0045);
@@ -1195,7 +1290,16 @@ function rankBySupportArea(usable: Array<{ quad: Quad; lines: LineEq[]; support:
 }
 
 function rankByObject(
-  usable: Array<{ quad: Quad; lines: LineEq[]; support: number; minSupport: number; area: number; quality: number }>,
+  usable: Array<{
+    quad: Quad;
+    lines: LineEq[];
+    support: number;
+    minSupport: number;
+    area: number;
+    quality: number;
+    coverage: number;
+    precision: number;
+  }>,
   raster: Raster,
   proposal: Quad | null,
 ) {
@@ -1205,15 +1309,21 @@ function rankByObject(
     const near = usable.filter((choice) => cornerMedian(choice.quad, proposal) < diag * 0.12);
     if (near.length) pool = near;
   }
-  const viable = pool.filter((choice) => choice.minSupport >= 0.3 && choice.support >= 0.4);
+  const viable = pool.filter(
+    (choice) => (choice.minSupport >= 0.3 && choice.support >= 0.4) || (choice.coverage >= 0.55 && choice.precision >= 0.42),
+  );
   const ranked = (viable.length ? viable : pool).slice().sort((a, b) => b.quality - a.quality || b.minSupport - a.minSupport);
-  const best = ranked[0];
+  let best = ranked[0];
+  const near = ranked.filter((choice) => choice.quality >= best.quality - 0.04);
+  near.sort((a, b) => b.coverage - a.coverage || b.precision - a.precision || b.quality - a.quality);
+  best = near[0];
   const enclosing = ranked.filter(
     (choice) =>
       choice !== best &&
       choice.area > best.area * 1.12 &&
       choice.minSupport >= Math.max(0.22, best.minSupport - 0.28) &&
       choice.quality >= best.quality - 0.28 &&
+      choice.precision >= Math.min(0.92, best.precision - 0.12) &&
       quadContains(choice.quad, best.quad),
   );
   if (!enclosing.length) return best;

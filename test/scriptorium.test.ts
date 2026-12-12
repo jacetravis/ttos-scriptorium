@@ -722,6 +722,119 @@ test("a white border on dark textured fabric beats the frame and the inner art",
   assert.ok(error.median <= legacyError + 0.5, `new ${error.median} previous ${legacyError}`);
 });
 
+test("foil glare and interior ink do not replace the physical card", () => {
+  const w = 360;
+  const h = 520;
+  const card: Quad = [
+    { x: 78, y: 70 },
+    { x: 248, y: 78 },
+    { x: 260, y: 430 },
+    { x: 92, y: 424 },
+  ];
+  const raster = fill(w, h, (x, y, o, data) => {
+    let seed = (x * 374761393 + y * 668265263) >>> 0;
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const n = 24 + (seed % 18);
+    let r = n;
+    let g = n + 2;
+    let b = n + 6;
+    const on = insidePoly(x, y, card);
+    let distEdge = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const a = card[i];
+      const c = card[(i + 1) % 4];
+      const dx = c.x - a.x;
+      const dy = c.y - a.y;
+      const L2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / L2));
+      distEdge = Math.min(distEdge, Math.hypot(x - (a.x + dx * t), y - (a.y + dy * t)));
+    }
+    const d = on ? -distEdge : distEdge;
+    const blend = Math.max(0, Math.min(1, 0.5 - d / 22));
+    if (blend > 0) {
+      r += 90 * blend;
+      g += 83 * blend;
+      b += 72 * blend;
+      if (d < -24 && x > 150 && x < 198 && y > 270 && y < 330) {
+        const cell = (Math.floor(x / 5) + Math.floor(y / 5)) % 2 === 0;
+        r = cell ? 250 : 15;
+        g = cell ? 235 : 18;
+        b = cell ? 200 : 20;
+      }
+    }
+    const edgeX = 250 + (y - 70) * 0.028;
+    if (y > 12 && y < 508 && x > edgeX - 2 && x < edgeX + 18) {
+      const hue = (y * 0.05) % 1;
+      r = hue < 0.33 ? 255 : 50;
+      g = hue >= 0.33 && hue < 0.66 ? 255 : 40;
+      b = hue >= 0.66 ? 255 : 70;
+    }
+    const span = 16 + Math.abs(y - 250) * 0.42;
+    if (x > 262 && x < 262 + span && y > 40 && y < 480) {
+      r = Math.min(255, r * 0.2 + 240);
+      g = Math.min(255, g * 0.2 + 190);
+      b = Math.min(255, b * 0.2 + 70);
+    }
+    data[o] = Math.max(0, Math.min(255, r));
+    data[o + 1] = Math.max(0, Math.min(255, g));
+    data[o + 2] = Math.max(0, Math.min(255, b));
+    data[o + 3] = 255;
+  });
+  const found = detectOuterBoundary(raster, params);
+  assert.ok(found.corners, found.warnings.join(" "));
+  const error = quadMeanError(found.corners, card);
+  assert.ok(error.median <= 16, `median ${error.median} max ${error.max}`);
+});
+
+test("a bright glare triangle beside the card is not the boundary", () => {
+  const card: Quad = [
+    { x: 78, y: 70 },
+    { x: 248, y: 78 },
+    { x: 260, y: 430 },
+    { x: 92, y: 424 },
+  ];
+  const raster = fill(360, 520, (x, y, o, data) => {
+    let seed = (x * 374761393 + y * 668265263) >>> 0;
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const n = 24 + (seed % 18);
+    let r = n;
+    let g = n + 2;
+    let b = n + 6;
+    const on = insidePoly(x, y, card);
+    let distEdge = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const a = card[i];
+      const c = card[(i + 1) % 4];
+      const dx = c.x - a.x;
+      const dy = c.y - a.y;
+      const L2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / L2));
+      distEdge = Math.min(distEdge, Math.hypot(x - (a.x + dx * t), y - (a.y + dy * t)));
+    }
+    const d = on ? -distEdge : distEdge;
+    const blend = Math.max(0, Math.min(1, 0.5 - d / 22));
+    if (blend > 0) {
+      r += 90 * blend;
+      g += 83 * blend;
+      b += 72 * blend;
+    }
+    const span = 16 + Math.abs(y - 250) * 0.42;
+    if (x > 262 && x < 262 + span && y > 40 && y < 480) {
+      r = Math.min(255, r * 0.2 + 240);
+      g = Math.min(255, g * 0.2 + 190);
+      b = Math.min(255, b * 0.2 + 70);
+    }
+    data[o] = Math.max(0, Math.min(255, r));
+    data[o + 1] = Math.max(0, Math.min(255, g));
+    data[o + 2] = Math.max(0, Math.min(255, b));
+    data[o + 3] = 255;
+  });
+  const found = detectOuterBoundary(raster, params);
+  assert.ok(found.corners, found.warnings.join(" "));
+  const error = quadMeanError(found.corners, card);
+  assert.ok(error.median <= 16, `median ${error.median} max ${error.max}`);
+});
+
 test("an off-center landscape card is the object, not a corner of the frame", () => {
   const raster = fill(420, 280, (x, y, o, data) => {
     const card = x > 180 && x < 390 && y > 40 && y < 230;
