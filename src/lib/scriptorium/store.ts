@@ -139,6 +139,27 @@ async function ensureDecoded(id: string): Promise<Raster | null> {
       const bytes = await readOriginalBytes(id);
       const decoded = await decodeOriginal(bytes);
       if (gen !== workspaceGeneration || originals.get(id) !== item) return null;
+      const source = useScriptorium.getState().batch.sources.find((entry) => entry.id === id);
+      if (source && await sha256Hex(bytes) !== source.sha256) throw new Error(`Stored original checksum changed: ${source.filename}`);
+      if (source && restoredGeometryIsStale(source, decoded.raster)) {
+        const state = useScriptorium.getState();
+        const anchors = { ...state.batch.anchors };
+        delete anchors[id];
+        for (const key of Object.keys(anchors)) if (key.startsWith(`${id}::`)) delete anchors[key];
+        useScriptorium.setState({
+          batch: normalizeBatch({
+            ...state.batch,
+            anchors,
+            sources: state.batch.sources.map((entry) => entry.id === id ? { ...entry, width: decoded.raster.width, height: decoded.raster.height, exifOrientation: decoded.exifOrientation, orientationMapping: decoded.orientationMapping, viewTurns: 0, orientationPipeline: ORIENTATION_PIPELINE } : entry),
+            evidence: state.batch.evidence.filter((entry) => entry.sourceId !== id),
+            candidates: state.batch.candidates.filter((entry) => entry.sourceId !== id),
+            frozen: null,
+            exports: [],
+            detectionFingerprint: null,
+          }),
+          note: "Saved corners were cleared because the orientation frame changed. Detect the boundary again. Original bytes were not modified.",
+        });
+      }
       item.raster = decoded.raster;
       touchDecoded(id);
       evictDecoded(new Set([id, ...(activePhotoId ? [activePhotoId] : [])]));
@@ -428,44 +449,11 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       if (!saved?.batch) {
         set({ restored: true, mode: "choose", auto: emptyAuto(), outputPolicy });
       } else {
-      const present = [];
-      let dropped = false;
-      const anchors = { ...saved.batch.anchors };
-      const droppedIds = new Set<string>();
-      for (const source of saved.batch.sources) {
-        const bytes = await readOriginalBytes(source.id);
-        if (gen !== workspaceGeneration) return;
-        if (await sha256Hex(bytes) !== source.sha256) throw new Error(`Stored original checksum changed: ${source.filename}`);
-        const decoded = await decodeOriginal(bytes);
-        if (gen !== workspaceGeneration) return;
+      const present = saved.batch.sources.map((source) => {
         originals.set(source.id, { raster: null, filename: source.filename });
-        const stale = restoredGeometryIsStale(source, decoded.raster);
-        if (stale) {
-          dropped = true;
-          droppedIds.add(source.id);
-          delete anchors[source.id];
-          for (const key of Object.keys(anchors)) if (key.startsWith(`${source.id}::`)) delete anchors[key];
-        }
-        present.push({
-          ...source,
-          width: decoded.raster.width,
-          height: decoded.raster.height,
-          exifOrientation: decoded.exifOrientation,
-          orientationMapping: decoded.orientationMapping,
-          viewTurns: stale ? 0 : (source.viewTurns ?? 0),
-          orientationPipeline: ORIENTATION_PIPELINE,
-        });
-      }
-      const nextBatch = normalizeBatch({
-          ...saved.batch,
-          sources: present,
-          anchors,
-          evidence: dropped ? saved.batch.evidence.filter((item) => !droppedIds.has(item.sourceId)) : saved.batch.evidence,
-          candidates: dropped ? saved.batch.candidates.filter((item) => !droppedIds.has(item.sourceId)) : saved.batch.candidates,
-          frozen: dropped ? null : saved.batch.frozen,
-          exports: dropped ? [] : saved.batch.exports,
-          detectionFingerprint: dropped ? null : saved.batch.detectionFingerprint,
-        });
+        return source;
+      });
+      const nextBatch = normalizeBatch({ ...saved.batch, sources: present });
       const nextDraft = saved.draft ? normalizeRevision(saved.draft) : null;
       const nextActive = present.some((source) => source.id === saved.activeId) ? saved.activeId : (present[0]?.id ?? null);
       const nextBoundary = nextDraft ? primaryBoundary(nextDraft).id : null;
@@ -473,8 +461,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       const mode = migrateOperatingMode({ mode: saved.mode, sourceCount: present.length });
       let auto = { ...emptyAuto(mode === "automatic" ? "interrupted" : "not-started"), ...(saved.auto ?? {}) };
       if (mode === "automatic") {
-        auto = { ...auto, phase: restoreAutoPhase(mode, dropped ? "interrupted" : auto.phase) };
-        if (dropped) auto = { ...auto, termination: "Saved corners were cleared because the orientation frame changed. Automatic preparation was not restarted." };
+        auto = { ...auto, phase: restoreAutoPhase(mode, auto.phase) };
         if (auto.phase !== "ready" && auto.phase !== "completed") {
           auto.ready = false;
           auto.overall = Math.min(0.99, Number(auto.overall) || 0);
@@ -491,11 +478,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         auto,
         outputPolicy,
         restored: true,
-        note: dropped
-          ? "Saved corners were cleared because the orientation frame changed. Detect the boundary again. Original bytes were not modified."
-          : present.length
-            ? "Session restored from this browser. Original bytes were not modified."
-            : null,
+        note: present.length ? "Session restored from this browser. Photographs are opened when needed. Original bytes were not modified." : null,
       });
       }
     } catch {

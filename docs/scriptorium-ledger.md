@@ -249,6 +249,11 @@ The 7.1 MB average matches PNG masters, not the earlier JPEG files near 638 KB. 
 
 Not verified: the original 79 photographs through this encoder, a physical Android save of the retained archive, or the deployed site. `https://ttos-scriptorium.grok.me/` was not updated.
 
+## Opening a saved collection
+
+The published app stayed on “Opening workspace…” because restoration decoded every saved photograph before the first screen. A 79-image collection never got there. The ledger is now shown immediately. A photograph is decoded when it is opened, and a changed orientation frame clears only that photograph’s corners. The other originals are not read on startup.
+
+
 
 
 
