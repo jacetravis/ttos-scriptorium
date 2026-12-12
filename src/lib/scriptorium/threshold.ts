@@ -185,15 +185,15 @@ export function formatBytes(bytes: number): string {
 }
 
 /** Encoding that already succeeded is kept. The importer limit only changes the compatibility label. */
-export function collectionDeliveryDecision(packageName: "future" | "current" | "studio", count: number, unpackedBytes: number | null): { finish: true; compatible: boolean; reason: string } {
+export function collectionDeliveryDecision(packageName: "future" | "current" | "studio" | "reliquary", count: number, unpackedBytes: number | null): { finish: true; compatible: boolean; reason: string } {
   if (packageName === "studio") return { finish: true, compatible: true, reason: "" };
-  const limit = currentImporterLimit(count, unpackedBytes);
+  const limit = currentImporterLimit(count, unpackedBytes, packageName === "reliquary" ? "card faces" : "images");
   return { finish: true, compatible: !limit.exceeded, reason: limit.reason };
 }
 
-export function currentImporterLimit(count: number, unpackedBytes: number | null): { exceeded: boolean; reason: string } {
+export function currentImporterLimit(count: number, unpackedBytes: number | null, noun = "images"): { exceeded: boolean; reason: string } {
   if (count > TTOS_CURRENT.maxCards) {
-    return { exceeded: true, reason: `This collection has ${count} images. The current importer stops at ${TTOS_CURRENT.maxCards} cards.` };
+    return { exceeded: true, reason: `This collection has ${count} ${noun}. The current importer stops at ${TTOS_CURRENT.maxCards} cards.` };
   }
   if (unpackedBytes != null && unpackedBytes > TTOS_CURRENT.maxUnpackedBytes) {
     return {

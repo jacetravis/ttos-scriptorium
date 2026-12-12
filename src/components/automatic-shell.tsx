@@ -1,13 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { compatibilityNote, estimateCollectionSize, FUTURE_KEEP_NOTE, THRESHOLD_PROFILES, THRESHOLD_TAGLINE, thresholdProfile, TTOS_CURRENT, type ThresholdProfileId } from "@/lib/scriptorium/threshold.ts";
+import { NEUTRAL_PADDING_HEX } from "@/lib/scriptorium/canvas-padding.ts";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Aperture, Settings2 } from "lucide-react";
 import { Viewport } from "./viewport.tsx";
 import { ProcessingInstrument } from "./processing-instrument.tsx";
 import { proportionsDisclosure } from "@/lib/scriptorium/auto-prepare.ts";
 import { exceptionGroups, latestCandidate } from "@/lib/scriptorium/plan.ts";
 import { detailLabel, linearRetention, planOutputs, preCropEstimate, uncompressedRasterNote, type OutputPolicy } from "@/lib/scriptorium/output-policy.ts";
-import { compatibilityNote, estimateCollectionSize, FUTURE_KEEP_NOTE, THRESHOLD_PROFILES, THRESHOLD_TAGLINE, thresholdProfile, TTOS_CURRENT, type ThresholdProfileId } from "@/lib/scriptorium/threshold.ts";
-import { NEUTRAL_PADDING_HEX } from "@/lib/scriptorium/canvas-padding.ts";
-import { useScriptorium } from "@/lib/scriptorium/store.ts";
+import { deckTitleFromFilename, partitionCollection, type StridePreview } from "@/lib/scriptorium/reliquary.ts";
+import { getSourcePreview, requestSourcePreview, useScriptorium } from "@/lib/scriptorium/store.ts";
 import "./studio-shell.css";
 
 export function ModeChoice() {
@@ -86,11 +87,11 @@ export function AutomaticShell() {
         ) : null}
         {!!batch.sources.length && (auto.phase === "ready" || auto.phase === "completed") ? (
           <section className="ss-choice">
-            <h1>{auto.phase === "completed" ? "Export finished" : "Your collection is ready"}</h1>
-            <p>{auto.phase === "completed" ? "The archive was created because Create export was used. Corrected images did not exist before that." : "The strict plan is prepared. Corrected images do not exist until you create the export."}</p>
+            <h1>{readyHeading(auto.phase, state.outputPolicy.package)}</h1>
+            <p>{readyCopy(auto.phase, state.outputPolicy.package)}</p>
             <article className="ss-card">
-              <p>{batch.frozen?.sources.length ?? 0} validated photograph{batch.frozen?.sources.length === 1 ? "" : "s"}.</p>
-              <p>{masterLine(batch.frozen?.sources.length ?? 0, state.outputPolicy)}</p>
+              {state.outputPolicy.package === "reliquary" ? <ReliquarySummary /> : <p>{batch.frozen?.sources.length ?? 0} validated photograph{batch.frozen?.sources.length === 1 ? "" : "s"}.</p>}
+              <p>{masterLine(batch.frozen?.sources.length ?? batch.sources.length, state.outputPolicy)}</p>
               <p>{proportionsDisclosure(batch)}</p>
               <p>{fidelityLine(state.outputPolicy)} {dimensionLine(state.outputPolicy)}</p>
               <p>{sizeLine(batch, state.outputPolicy)}</p>
@@ -100,6 +101,7 @@ export function AutomaticShell() {
               <p>{auto.passesCompleted} analysis pass{auto.passesCompleted === 1 ? "" : "es"}. {auto.populations} calibration population{auto.populations === 1 ? "" : "s"}.</p>
               {auto.phase === "completed" ? <p>{auto.termination}</p> : null}
             </article>
+            {state.outputPolicy.package === "reliquary" ? <><ReliquaryBack /><ReliquaryOrder /></> : null}
             <OutputPreferences />
             <details className="ss-disclosure">
               <summary>Inspect the measurement</summary>
@@ -123,7 +125,7 @@ export function AutomaticShell() {
             </>
           )}
           {!!batch.sources.length && (auto.phase === "interrupted" || auto.phase === "cancelled") && <button className="ss-primary" disabled={disabled} onClick={() => void state.continueAutomatic()}>Continue automatic processing</button>}
-          {auto.phase === "ready" && !staged && <button className="ss-primary" disabled={disabled || !batch.frozen} onClick={() => void state.exportAutomatic()}>Create export</button>}
+          {auto.phase === "ready" && !staged && <button className="ss-primary" disabled={disabled || !batch.frozen} onClick={() => void state.exportAutomatic()}>{state.outputPolicy.package === "reliquary" ? "Create deck export" : "Create export"}</button>}
           {staged && (auto.phase === "ready" || auto.phase === "completed") && <button className="ss-secondary" onClick={() => void state.saveVerifiedAgain()}>Save verified archive</button>}
           {state.hasEncodingReport && <button className="ss-secondary" onClick={() => state.saveEncodingReport()}>Save encoding report</button>}
           {auto.phase === "completed" && staged && <button className="ss-secondary" onClick={() => void state.releaseArchive()}>Release staging file after download</button>}
@@ -237,7 +239,14 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
         <div className="ss-policy-row" role="group" aria-label="Resolution preference">
           <button type="button" className="ss-secondary" aria-pressed={policy.fidelity === "original"} onClick={() => setPolicy({ fidelity: "original" })}>Original Fidelity</button>
           <button type="button" className="ss-secondary" aria-pressed={policy.fidelity === "optimized"} onClick={() => setPolicy({ fidelity: "optimized" })}>Optimized</button>
-          <button type="button" className="ss-secondary ss-threshold" aria-pressed={policy.fidelity === "threshold"} onClick={() => setPolicy(policy.fidelity === "threshold" ? { fidelity: "threshold" } : { fidelity: "threshold", thresholdProfile: "standard", dimensions: "grouped" })}>
+          <button type="button" className="ss-secondary ss-threshold" aria-pressed={policy.fidelity === "threshold"} onClick={() => {
+            if (policy.fidelity === "threshold") {
+              setPolicy({ fidelity: "threshold" });
+              return;
+            }
+            const filename = policy.filename === "scriptorium-collection.zip" ? "My Deck.zip" : policy.filename;
+            setPolicy({ fidelity: "threshold", thresholdProfile: "standard", dimensions: "grouped", package: "reliquary", filename });
+          }}>
             <DeckMark />
             Threshold Edition
           </button>
@@ -287,14 +296,16 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
         <details className="ss-disclosure"><summary>Advanced size diagnostics</summary><p>{diagnosticLine(batch, policy)}</p></details>
         <p>{policy.fidelity === "threshold" ? "The Scriptorium archive stays verified PNG. A future-ready or current collection encodes opaque images as JPEG after that one resample. WebP is not offered. An encoder setting is not a visual-quality percentage." : "Lossless PNG only. An unsupported format is refused and nothing is encoded."}</p>
         <div className="ss-policy-row" role="group" aria-label="Archive package">
-          <button type="button" className="ss-secondary" aria-pressed={policy.package === "future"} onClick={() => setPolicy({ package: "future" })}>Future-ready{policy.fidelity === "threshold" && ["standard", "collector", "archival"].includes(thresholdProfile(policy.thresholdProfile).id) ? <small className="ss-profile-mark"> Recommended</small> : null}</button>
+          <button type="button" className="ss-secondary" aria-pressed={policy.package === "reliquary"} onClick={() => setPolicy({ package: "reliquary", filename: policy.filename === "scriptorium-collection.zip" ? "My Deck.zip" : policy.filename })}>Reliquary deck{policy.fidelity === "threshold" ? <small className="ss-profile-mark"> Recommended</small> : null}</button>
+          <button type="button" className="ss-secondary" aria-pressed={policy.package === "future"} onClick={() => setPolicy({ package: "future" })}>Future-ready</button>
           <button type="button" className="ss-secondary" aria-pressed={policy.package === "current"} onClick={() => setPolicy({ package: "current" })}>Current TToS</button>
           <button type="button" className="ss-secondary" aria-pressed={policy.package === "studio"} onClick={() => setPolicy({ package: "studio" })}>Scriptorium archive</button>
         </div>
-        <p>{policy.package === "future" ? "Future-ready keeps one image per photograph, in order, at the selected resolution. The current importer's 200-card and 160 MB limits are not applied, so today's TToS may not import the file. Originals and extra layers are left out. Quality is not reduced to fit." : policy.package === "current" ? "Current TToS uses the same selected images, then checks the 200-card and 160 MB importer limits. If the encoded collection is larger, the file is still kept and the limit is disclosed. Choosing a smaller profile is explicit and is the only way the resolution changes." : "The Scriptorium archive keeps the verified PNG masters, the frozen plan, and the quality report."}</p>
+        <p>{packageCopy(policy)}</p>
         <label className="ss-check"><input type="checkbox" checked={policy.includeOriginals} onChange={(event) => setPolicy({ includeOriginals: event.target.checked })} /> Include the original files in the Scriptorium archive</label>
         {policy.package !== "studio" ? <p>An image collection does not include original photographs, even if this box is checked. Those files would look like extra cards.</p> : null}
-        {policy.package !== "studio" && batch.sources.length ? (
+        {policy.package === "reliquary" && compact && batch.sources.length ? <ReliquaryBack /> : null}
+        {policy.package !== "studio" && policy.package !== "reliquary" && batch.sources.length ? (
           <label>Shared card back
             <select className="ss-filename" aria-label="Shared card back" value={policy.sharedBackSourceId ?? ""} onChange={(event) => setPolicy({ sharedBackSourceId: event.target.value || null })}>
               <option value="">Not designated</option>
@@ -302,8 +313,9 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
             </select>
           </label>
         ) : null}
-        {policy.package !== "studio" ? <p>A back is recorded only when you choose it. It is not inferred from the picture, the filename, or the order. The current importer was not verified to use that designation.</p> : null}
-        <label>Archive name<input className="ss-filename" value={policy.filename} onChange={(event) => setPolicy({ filename: event.target.value })} /></label>
+        {policy.package !== "studio" && policy.package !== "reliquary" ? <p>A back is recorded only when you choose it. It is not inferred from the picture, the filename, or the order. The current importer was not verified to use that designation.</p> : null}
+        <label>{policy.package === "reliquary" ? "Deck name" : "Archive name"}<input className="ss-filename" aria-label={policy.package === "reliquary" ? "Deck name" : "Archive name"} value={policy.filename} onChange={(event) => setPolicy({ filename: event.target.value })} /></label>
+        {policy.package === "reliquary" ? <p>The zip file uses this name. The Reliquary reads the initial deck name from that filename. Creating the file does not install the deck.</p> : null}
         <button type="button" className="ss-secondary" onClick={() => void chooseDestination()}>Choose where to save</button>
         <small>{destination ? `Selected file: ${destination}. It is written only after verification.` : "If no location is chosen, the browser downloads the archive and chooses the folder. This app cannot see that folder."}</small>
       </div>
@@ -336,6 +348,14 @@ function formatLine(policy: OutputPolicy): string {
   if (policy.fidelity !== "threshold") return "Lossless PNG, relative to the final sampled raster. JPEG and WebP are not offered.";
   const profile = thresholdProfile(policy.thresholdProfile);
   if (profile.encoding === "png") return "Archival stays lossless PNG at the measured size. WebP is not offered.";
+  if (policy.package === "reliquary") {
+    const padding = policy.thresholdPadding === "preserve"
+      ? "Artificial padding stays transparent, so those images remain PNG."
+      : policy.thresholdPadding === "color"
+        ? `Artificial padding may be filled with ${policy.thresholdPaddingColor} before JPEG.`
+        : "Artificial padding may be filled with neutral white before JPEG.";
+    return `The Reliquary deck uses JPEG after the single resample. PNG is kept when the photograph needs it. ${padding} WebP is not offered. The deck is not installed by this export.`;
+  }
   if (policy.package !== "studio") {
     const padding = policy.thresholdPadding === "preserve"
       ? "Artificial padding stays transparent, so those images remain PNG."
@@ -349,8 +369,155 @@ function formatLine(policy: OutputPolicy): string {
 
 function masterLine(count: number, policy: OutputPolicy): string {
   const noun = count === 1 ? "" : "s";
+  if (policy.package === "reliquary") return "One corrected image per included photograph. Originals and extra layers are not included. A designated back is not a playable card.";
   if (policy.package !== "studio") return `${count} collection image${noun}. Originals, duplicate masters, and extra layers are not included.`;
   return `${count} corrected PNG master${noun}. No extra layer is added.`;
+}
+
+function readyHeading(phase: string, packageName: OutputPolicy["package"]): string {
+  if (packageName === "reliquary") return phase === "completed" ? "Your deck is ready for the Reliquary." : "Your deck is ready to export";
+  return phase === "completed" ? "Export finished" : "Your collection is ready";
+}
+
+function readyCopy(phase: string, packageName: OutputPolicy["package"]): string {
+  if (packageName === "reliquary") {
+    return phase === "completed"
+      ? "Create deck export wrote the zip. The deck was not installed. Current TToS may resize the artwork after you import it."
+      : "The strict plan is prepared. Card images do not exist until you create the deck export. This does not install the deck.";
+  }
+  return phase === "completed"
+    ? "The archive was created because Create export was used. Corrected images did not exist before that."
+    : "The strict plan is prepared. Corrected images do not exist until you create the export.";
+}
+
+function packageCopy(policy: OutputPolicy): string {
+  if (policy.package === "reliquary") return "Reliquary deck is the native zip: cards.csv, deck.json, one image per card face, and a shared back only when you choose one. Placeholder names wait for you inside the Reliquary. The file is still saved if it is over 200 card faces or 160 MB. Quality is not reduced to fit, and the deck is not installed.";
+  if (policy.package === "future") return "Future-ready keeps one image per photograph, in order, at the selected resolution. The current importer's 200-card and 160 MB limits are not applied, so today's TToS may not import the file. Originals and extra layers are left out. Quality is not reduced to fit.";
+  if (policy.package === "current") return "Current TToS uses the same selected images, then checks the 200-card and 160 MB importer limits. If the encoded collection is larger, the file is still kept and the limit is disclosed. Choosing a smaller profile is explicit and is the only way the resolution changes.";
+  return "The Scriptorium archive keeps the verified PNG masters, the frozen plan, and the quality report.";
+}
+
+function exportIds(batch: ReturnType<typeof useScriptorium.getState>["batch"]): string[] {
+  if (batch.frozen?.sources.length) return batch.frozen.sources.map((source) => source.sourceId);
+  return batch.sources.filter((source) => !batch.exclusions.includes(source.id)).map((source) => source.id);
+}
+
+function ReliquarySummary() {
+  const policy = useScriptorium((state) => state.outputPolicy);
+  const batch = useScriptorium((state) => state.batch);
+  const ids = exportIds(batch);
+  const layout = partitionCollection(ids, policy.cardOrder, policy.sharedBackSourceId);
+  const back = batch.sources.find((source) => source.id === layout.backId);
+  const planned = plannedCanvases(batch, policy);
+  return (
+    <>
+      <p>Deck name: {deckTitleFromFilename(policy.filename)}. File: {policy.filename}.</p>
+      <p>{layout.faces.length} card face{layout.faces.length === 1 ? "" : "s"}. {back ? `Shared back: ${back.filename}.` : "No shared back."}</p>
+      <p>Fidelity: {fidelityLine(policy)} Planned resolution: {planned?.count ? planned.range : "after measurement"}.</p>
+    </>
+  );
+}
+
+function ReliquaryBack() {
+  const policy = useScriptorium((state) => state.outputPolicy);
+  const setPolicy = useScriptorium((state) => state.setOutputPolicy);
+  const batch = useScriptorium((state) => state.batch);
+  const ids = exportIds(batch);
+  const layout = partitionCollection(ids, policy.cardOrder, policy.sharedBackSourceId);
+  const names = new Map(batch.sources.map((source) => [source.id, source.filename]));
+  const first = layout.order[0] ?? "";
+  const last = layout.order.at(-1) ?? "";
+  const canBack = layout.order.length > 1;
+  const backName = layout.backId ? names.get(layout.backId) ?? "Chosen photograph" : "";
+  return (
+    <div className="ss-policy" role="group" aria-label="Shared card back">
+      <p>The shared back stays in the collection, is encoded once, and is not a playable card. Nothing here guesses which photograph is the back.</p>
+      {!canBack ? <p>A single photograph stays a card face. Add another photograph before choosing a shared back.</p> : null}
+      <div className="ss-policy-row">
+        <button type="button" className="ss-secondary" aria-pressed={!layout.backId} onClick={() => setPolicy({ sharedBackSourceId: null })}>No custom back</button>
+        <button type="button" className="ss-secondary" aria-pressed={canBack && !!first && layout.backId === first} disabled={!canBack} onClick={() => setPolicy({ sharedBackSourceId: first })}>First photograph</button>
+        <button type="button" className="ss-secondary" aria-pressed={canBack && !!last && last !== first && layout.backId === last} disabled={!canBack || last === first} onClick={() => setPolicy({ sharedBackSourceId: last })}>Last photograph</button>
+      </div>
+      <label>Choose another photograph
+        <select className="ss-filename" aria-label="Choose another photograph" disabled={!canBack} value={canBack ? layout.backId ?? "" : ""} onChange={(event) => setPolicy({ sharedBackSourceId: event.target.value || null })}>
+          <option value="">No custom back</option>
+          {layout.order.map((id) => <option key={id} value={id}>{names.get(id) ?? id}</option>)}
+        </select>
+      </label>
+      {layout.backId ? (
+        <div className="ss-back-preview">
+          <PhotoThumb id={layout.backId} label={`Shared back ${backName}`} />
+          <p>{backName} is the shared back. It will not appear in the card list.</p>
+        </div>
+      ) : <p>No custom back. Every included photograph stays a card face.</p>}
+    </div>
+  );
+}
+
+function ReliquaryOrder() {
+  const policy = useScriptorium((state) => state.outputPolicy);
+  const setPolicy = useScriptorium((state) => state.setOutputPolicy);
+  const batch = useScriptorium((state) => state.batch);
+  const ids = exportIds(batch);
+  const layout = partitionCollection(ids, policy.cardOrder, policy.sharedBackSourceId);
+  const names = new Map(batch.sources.map((source) => [source.id, source.filename]));
+  const faceNumber = new Map(layout.faces.map((id, index) => [id, index + 1]));
+  const move = (id: string, delta: number) => {
+    const index = layout.order.indexOf(id);
+    const next = index + delta;
+    if (index < 0 || next < 0 || next >= layout.order.length) return;
+    const copy = layout.order.slice();
+    const [item] = copy.splice(index, 1);
+    copy.splice(next, 0, item);
+    setPolicy({ cardOrder: copy });
+  };
+  return (
+    <div className="ss-policy">
+      <p>Card order follows the collection unless you move a photograph. Moving a card does not measure it again. Placeholder names follow the card faces, after the shared back is left out.</p>
+      <div className="ss-order" aria-label="Card order">
+        {layout.order.map((id, index) => {
+          const face = faceNumber.get(id);
+          const label = face ? `Card ${String(face).padStart(3, "0")}` : "Shared back";
+          const filename = names.get(id) ?? id;
+          return (
+            <div className="ss-order-row" key={id}>
+              <PhotoThumb id={id} label={filename} />
+              <span><strong>{label}</strong><small>{filename}</small></span>
+              <button type="button" className="ss-step" aria-label={`Move ${filename} earlier`} disabled={index === 0} onClick={() => move(id, -1)}>Up</button>
+              <button type="button" className="ss-step" aria-label={`Move ${filename} later`} disabled={index === layout.order.length - 1} onClick={() => move(id, 1)}>Down</button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function PhotoThumb({ id, label }: { id: string; label: string }) {
+  const epoch = useScriptorium((state) => state.previewEpoch);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  useEffect(() => { requestSourcePreview(id); }, [id]);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const preview: StridePreview | null = getSourcePreview(id);
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!preview || !ctx) {
+      canvas.width = 28;
+      canvas.height = 40;
+      if (ctx) {
+        ctx.fillStyle = "#121416";
+        ctx.fillRect(0, 0, 28, 40);
+      }
+      return;
+    }
+    canvas.width = preview.width;
+    canvas.height = preview.height;
+    const image = ctx.createImageData(preview.width, preview.height);
+    image.data.set(preview.data);
+    ctx.putImageData(image, 0, 0);
+  }, [id, epoch]);
+  return <canvas ref={canvasRef} className="ss-thumb" aria-label={label} />;
 }
 
 function ThresholdEstimate({ batch, policy }: { batch: ReturnType<typeof useScriptorium.getState>["batch"]; policy: OutputPolicy }) {

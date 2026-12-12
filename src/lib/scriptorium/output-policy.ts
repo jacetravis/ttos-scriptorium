@@ -8,7 +8,7 @@ export const OUTPUT_EDGE_LIMIT = 8192;
 export type Fidelity = "original" | "optimized" | "threshold";
 export type DimensionPolicy = "individual" | "uniform" | "grouped";
 export type OutputFormat = "png" | "jpeg";
-export type ArchivePackage = "studio" | "future" | "current";
+export type ArchivePackage = "studio" | "future" | "current" | "reliquary";
 
 export type OutputPolicy = {
   version: 1;
@@ -30,6 +30,8 @@ export type OutputPolicy = {
   thresholdPaddingColor: string;
   /** User designation. Never inferred from filename, order, or appearance. */
   sharedBackSourceId: string | null;
+  /** Empty keeps source collection order. Not a pixel change. */
+  cardOrder: string[];
 };
 
 export type PlannedOutput = {
@@ -66,6 +68,7 @@ export function defaultOutputPolicy(): OutputPolicy {
     thresholdPadding: "neutral",
     thresholdPaddingColor: NEUTRAL_PADDING_HEX,
     sharedBackSourceId: null,
+    cardOrder: [],
   };
 }
 
@@ -83,7 +86,19 @@ export function normalizeOutputPolicy(value: (Partial<Omit<OutputPolicy, "packag
   const colorMode = thresholdPadding === "color" && parsedColor ? "color" : thresholdPadding === "color" ? "neutral" : thresholdPadding;
   const back = typeof value.sharedBackSourceId === "string" && value.sharedBackSourceId.trim() ? value.sharedBackSourceId.trim() : null;
   const requested = value.package === "deck" ? "future" : value.package;
-  const packageName: ArchivePackage = requested === "future" || requested === "current" ? requested : "studio";
+  const packageName: ArchivePackage = requested === "future" || requested === "current" || requested === "reliquary" ? requested : "studio";
+  const seen = new Set<string>();
+  const cardOrder: string[] = [];
+  if (Array.isArray(value.cardOrder)) {
+    for (const item of value.cardOrder) {
+      if (typeof item !== "string") continue;
+      const id = item.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      cardOrder.push(id);
+      if (cardOrder.length >= 500) break;
+    }
+  }
   return {
     version: 1,
     fidelity,
@@ -98,6 +113,7 @@ export function normalizeOutputPolicy(value: (Partial<Omit<OutputPolicy, "packag
     thresholdPadding: colorMode,
     thresholdPaddingColor: parsedColor ? value.thresholdPaddingColor!.trim().toLowerCase() : NEUTRAL_PADDING_HEX,
     sharedBackSourceId: back,
+    cardOrder,
   };
 }
 

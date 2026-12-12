@@ -382,6 +382,14 @@
 .ss-policy-row button { flex: 1 1 calc(50% - 8px); min-width: 0; min-height: 52px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; line-height: 1.15; padding: 8px; }
 .ss-policy-row button.ss-threshold { flex-direction: row; flex-basis: 100%; }
 .ss-policy-row button[aria-pressed="true"] { border-color: var(--ss-brass-deep); color: var(--ss-brass); }
+.ss-order { display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow: auto; padding-right: 2px; }
+.ss-order-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) 44px 52px; gap: 8px; align-items: center; min-height: 52px; }
+.ss-order-row span { display: flex; flex-direction: column; min-width: 0; }
+.ss-order-row strong { color: var(--ss-text); font-weight: 560; }
+.ss-order-row small { color: var(--ss-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ss-step { width: 44px; min-width: 44px; min-height: 44px; border-radius: 10px; border: 1px solid var(--ss-line); background: #171b1e; color: var(--ss-text); padding: 0; }
+.ss-thumb { width: 36px; height: 48px; background: #0c0e10; border-radius: 4px; border: 1px solid var(--ss-line); }
+.ss-back-preview { display: flex; gap: 10px; align-items: center; }
 .ss-slider { width: 100%; accent-color: #d7b57a; }
 .ss-filename { width: 100%; min-height: 44px; border-radius: 10px; border: 1px solid var(--ss-line); background: #121416; color: var(--ss-text); padding: 8px 10px; }
 .ss-color { width: 48px; height: 44px; padding: 4px; border-radius: 10px; border: 1px solid var(--ss-line); background: #121416; }

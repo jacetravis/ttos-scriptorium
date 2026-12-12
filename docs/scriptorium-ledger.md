@@ -249,6 +249,21 @@ The 7.1 MB average matches PNG masters, not the earlier JPEG files near 638 KB. 
 
 Not verified: the original 79 photographs through this encoder, a physical Android save of the retained archive, or the deployed site. `https://ttos-scriptorium.grok.me/` was not updated.
 
+## The Reliquary bridge, UX07
+
+Reviewed checkpoint: `3938c3e7cea1eaf8f5f03eb4eaf7d5f25e369505`.
+
+Threshold Edition now recommends a native deck zip the Reliquary can import: `cards.csv`, `deck.json`, `images/card-001.jpg` and the rest, `back/card-back.jpg` only when a photograph is designated, and `threshold-edition.json`. Image-only future and current collections, and the Scriptorium archive, remain. A saved `deck` package is still future-ready. The default package is still the Scriptorium archive until Threshold Edition or Reliquary deck is chosen.
+
+Card faces are named Card 001 onward, suit custom, with “Meaning not yet assigned.” No tarot name, suit, rank, keyword, or table preference is invented. The shared back is the user’s choice: none, first, last, or another photograph. It is encoded once, written under `back/`, named in `deck.json`, and left out of `cards.csv`. Order, deck name, and that designation do not rerun measurement. PNG stays PNG. The zip filename is the deck name, because the Reliquary reads the initial name from the file.
+
+The importer’s 200-card and 160 MB checks are recorded against playable faces and unpacked image bytes, including the back. A file over those limits is still saved. The completion line is “Your deck is ready for the Reliquary.” The file is not described as installed, and a successful zip is not a promise that installation keeps the prepared resolution.
+
+Checked here against the current Reliquary parser (`importDeckFile`): one card, 22 cards, a 79-photograph deck with the first image as the back (78 faces), mixed JPEG and PNG, and a quoted Unicode row. That is parser compatibility, not an installation into the live Reliquary. The Scriptorium was not given the original photographs, and TToS was not modified.
+
+Not verified: a physical Android export, or the deployed sites. `https://ttos-scriptorium.grok.me/` was not updated.
+
+
 ## Opening a saved collection
 
 The published app stayed on “Opening workspace…” because restoration decoded every saved photograph before the first screen. A 79-image collection never got there. The ledger is now shown immediately. A photograph is decoded when it is opened, and a changed orientation frame clears only that photograph’s corners. The other originals are not read on startup.

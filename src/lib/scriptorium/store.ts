@@ -59,6 +59,7 @@ import {
   writeVerifiedBlob,
   type OutputPolicy,
 } from "./output-policy.ts";
+import { stridePreview, type StridePreview } from "./reliquary.ts";
 import type { Anchor, BatchState, BoundaryDef, BoundaryLocks, CalibrationRevision, CountMode, LayerDef, Quad, Raster } from "./types.ts";
 import { PROMPT_VERSION, VISION_MODEL } from "./types.ts";
 import { proposeBoundary, visionAvailability } from "./vision.ts";
@@ -104,6 +105,56 @@ function boundaryProgress(label: string, set: (partial: { busy: string }) => voi
 
 export function workspaceGenerationNow(): number {
   return workspaceGeneration;
+}
+
+const previews = new Map<string, StridePreview>();
+const previewWait: string[] = [];
+let previewRunning = false;
+
+export function getSourcePreview(id: string): StridePreview | null {
+  return previews.get(id) ?? null;
+}
+
+function storePreview(id: string, raster: Raster) {
+  const preview = stridePreview(raster, 72);
+  if (preview) previews.set(id, preview);
+}
+
+function bumpPreview() {
+  useScriptorium.setState((state) => ({ previewEpoch: state.previewEpoch + 1 }));
+}
+
+export function requestSourcePreview(id: string) {
+  if (!id || previews.has(id) || previewWait.includes(id)) return;
+  const existing = originals.get(id)?.raster;
+  if (existing) {
+    storePreview(id, existing);
+    bumpPreview();
+    return;
+  }
+  previewWait.push(id);
+  void drainPreviews();
+}
+
+async function drainPreviews() {
+  if (previewRunning) return;
+  previewRunning = true;
+  try {
+    while (previewWait.length) {
+      const id = previewWait.shift();
+      if (!id || previews.has(id)) continue;
+      try {
+        const raster = await ensureDecoded(id);
+        if (raster) storePreview(id, raster);
+      } catch {
+        /* A missing original stays unlabeled. Export does not depend on the thumbnail. */
+      }
+      bumpPreview();
+    }
+  } finally {
+    previewRunning = false;
+    if (previewWait.length) void drainPreviews();
+  }
 }
 
 export function getOriginal(id: string): Original | undefined {
@@ -161,6 +212,7 @@ async function ensureDecoded(id: string): Promise<Raster | null> {
         });
       }
       item.raster = decoded.raster;
+      storePreview(id, decoded.raster);
       touchDecoded(id);
       evictDecoded(new Set([id, ...(activePhotoId ? [activePhotoId] : [])]));
       if (activePhotoId === id) useScriptorium.setState(state => ({ decodedEpoch: state.decodedEpoch + 1 }));
@@ -225,6 +277,7 @@ type WorkState = {
   liveQuad: Quad | null;
   restored: boolean;
   decodedEpoch: number;
+  previewEpoch: number;
   mode: OperatingMode;
   auto: AutoMetrics;
   outputPolicy: OutputPolicy;
@@ -417,6 +470,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   liveQuad: null,
   restored: false,
   decodedEpoch: 0,
+  previewEpoch: 0,
   mode: "choose",
   auto: emptyAuto(),
   outputPolicy: defaultOutputPolicy(),
@@ -508,11 +562,17 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     let note: string | null = null;
     if (!pixelChanged) {
       const paddingChanged = prev.thresholdPadding !== next.thresholdPadding || prev.thresholdPaddingColor !== next.thresholdPaddingColor;
+      const orderChanged = prev.sharedBackSourceId !== next.sharedBackSourceId || prev.cardOrder.join("\n") !== next.cardOrder.join("\n");
+      const packageChanged = prev.package !== next.package;
       const unchanged = patch.filename
         ? "Archive name updated. The measurements were not repeated."
         : paddingChanged
           ? "Deck padding was updated. The photograph was not resampled."
-          : null;
+          : orderChanged
+            ? "Card order or the shared back changed. Measurements were not repeated."
+            : packageChanged
+              ? "The archive package changed. Measurements were not repeated."
+              : null;
       set({ outputPolicy: next, note: unchanged });
       void persist(get());
       return;
@@ -569,7 +629,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         error: null,
         hasStagedArchive: true,
         note: `Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. Extraction was not repeated.`,
-        auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, stage: "Export completed", termination: "The verified archive was saved again. Extraction was not repeated." } : get().auto,
+        auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, stage: "Export completed", termination: get().outputPolicy.package === "reliquary" ? "Your deck is ready for the Reliquary. The verified archive was saved again. Extraction was not repeated." : "The verified archive was saved again. Extraction was not repeated." } : get().auto,
       });
       return;
     }
@@ -579,7 +639,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       error: null,
       hasStagedArchive: true,
       note: "The verified archive was offered to the browser again. The browser chooses the folder. This app cannot see it. Extraction was not repeated.",
-      auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, stage: "Export completed" } : get().auto,
+      auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, stage: "Export completed", termination: get().outputPolicy.package === "reliquary" ? "Your deck is ready for the Reliquary. The verified archive was offered again. Extraction was not repeated." : get().auto.termination } : get().auto,
     });
   },
   exportAutomatic: async () => {
@@ -719,6 +779,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         await rememberBytes(gen, id, bytes);
         if (gen !== workspaceGeneration) return;
         originals.set(id, { raster: decoded.raster, filename: file.name });
+        storePreview(id, decoded.raster);
         touchDecoded(id);
         evictDecoded(new Set([id, ...(activePhotoId ? [activePhotoId] : [])]));
         batch = {
@@ -1354,8 +1415,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           const revision = revisionForSource(state.batch, source.id);
           return { id: source.id, filename: source.filename, sha256: source.sha256, profileId: revision?.profileId ?? null, profileRevisionId: revision?.id ?? null, profileName: revision?.profileName ?? null };
         });
-        const imagePackage = state.outputPolicy.package === "future" || state.outputPolicy.package === "current";
-        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: imagePackage ? false : !!options?.includeOriginals, packageMode: state.outputPolicy.package, sharedBackSourceId: state.outputPolicy.sharedBackSourceId, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
+        const imagePackage = state.outputPolicy.package === "future" || state.outputPolicy.package === "current" || state.outputPolicy.package === "reliquary";
+        const reliquary = state.outputPolicy.package === "reliquary";
+        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: imagePackage ? false : !!options?.includeOriginals, packageMode: state.outputPolicy.package, sharedBackSourceId: state.outputPolicy.sharedBackSourceId, cardOrder: state.outputPolicy.cardOrder, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
           progress: (done, total, detail) => {
             assertCurrent();
             const fraction = total ? done / total : 0;
@@ -1397,8 +1459,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
             busy: null,
             stage: "export",
             error: null,
-            note: `Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. Original bytes were not changed.${measured}`,
-            auto: { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: `Archive saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}.${measured}` },
+            note: `${reliquary ? "Your deck is ready for the Reliquary. " : ""}Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. Original bytes were not changed.${measured}`,
+            auto: { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: reliquary ? `Your deck is ready for the Reliquary.${measured}` : `Archive saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}.${measured}` },
           });
           await persist(get());
           return;
@@ -1407,8 +1469,10 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         retainedArchive = { blob: result.blob, filename, dispose: async () => {} };
         offered = true;
         const downloadNote = state.mode === "automatic"
-          ? `Archive verified. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.${measured}`
-          : `Archive verified; browser download requested. Original bytes were not changed.${measured}`;
+          ? reliquary
+            ? `Your deck is ready for the Reliquary. The browser chooses the download folder. This app cannot see that folder. The deck was not installed.${measured}`
+            : `Archive verified. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.${measured}`
+          : `Archive verified; browser download requested. Original bytes were not changed.${measured}${reliquary ? " The deck was not installed." : ""}`;
         set({ batch: next, hasStagedArchive: true, hasEncodingReport: !!encodingReport, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: downloadNote } : get().auto, note: downloadNote });
         await persist(get());
       } catch (err) {
@@ -1719,6 +1783,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     decodedOrder.length = 0;
     activePhotoId = null;
     originals.clear();
+    previews.clear();
+    previewWait.length = 0;
     visionCache.clear();
     previewRaster = null;
     clearBitmapCache();
