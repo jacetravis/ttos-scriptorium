@@ -1,10 +1,9 @@
 import exifr from "exifr";
-import { applyOrientation, decideOrientation, storedRasterSize } from "./io.ts";
+import { applyOrientation, decideOrientation, oversizedRasterMessage, storedRasterSize } from "./io.ts";
 import { decodeStraightPng, encodeStraightPng } from "./png-straight.ts";
 import type { Raster } from "./types.ts";
 
 const MAX_BYTES = 40 * 1024 * 1024;
-const MAX_PIXELS = 18_000_000;
 
 async function readBitmap(blob: Blob, imageOrientation: "none" | "from-image"): Promise<Raster | null> {
   let bitmap: ImageBitmap;
@@ -14,7 +13,6 @@ async function readBitmap(blob: Blob, imageOrientation: "none" | "from-image"): 
     return null;
   }
   try {
-    if (bitmap.width * bitmap.height > MAX_PIXELS) throw new Error("That image is over 18 megapixels.");
     const canvas = document.createElement("canvas");
     canvas.width = bitmap.width;
     canvas.height = bitmap.height;
@@ -44,6 +42,11 @@ export async function decodeOriginal(bytes: ArrayBuffer): Promise<{
   orientationMapping: string;
 }> {
   if (bytes.byteLength > MAX_BYTES) throw new Error("That file is over 40 MB.");
+  const stored = storedRasterSize(bytes);
+  if (stored) {
+    const tooBig = oversizedRasterMessage(stored.width, stored.height);
+    if (tooBig) throw new Error(tooBig);
+  }
   let orientation = 1;
   try {
     const value = await exifr.orientation(bytes);
@@ -52,7 +55,6 @@ export async function decodeOriginal(bytes: ArrayBuffer): Promise<{
     orientation = 1;
   }
   const blob = new Blob([bytes]);
-  const stored = storedRasterSize(bytes);
   const none = await readBitmap(blob, "none");
   const needsAuto = orientation !== 1 && (!none || !stored || (orientation >= 2 && orientation <= 4));
   const auto = needsAuto || !none ? await readBitmap(blob, "from-image") : null;
@@ -66,7 +68,8 @@ export async function decodeOriginal(bytes: ArrayBuffer): Promise<{
   });
   const chosen = decision.source === "none" ? none : auto;
   if (!chosen) throw new Error("Could not read pixels.");
-  if (chosen.width * chosen.height > MAX_PIXELS) throw new Error("That image is over 18 megapixels.");
+  const tooBig = oversizedRasterMessage(chosen.width, chosen.height);
+  if (tooBig) throw new Error(tooBig);
   if (!decision.apply) {
     return { raster: chosen, exifOrientation: orientation, orientationMapping: decision.mapping };
   }

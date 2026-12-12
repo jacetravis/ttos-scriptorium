@@ -149,8 +149,8 @@ function ImportStep() {
       <p>Import your photographs and let The Scriptorium find, measure, straighten and prepare your collection for export. You will not be asked to set calibration, and nothing downloads until you create the export.</p>
       <label className="ss-check"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /> Allow Grok to receive a reduced thumbnail for geometric proposals (optional)</label>
       <OutputPreferences compact />
-      <label className="ss-primary">Import photographs<input aria-label="Import images" className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => { const files = [...(event.target.files ?? [])]; event.target.value = ""; if (files.length) void importFiles(files); }} /></label>
-      <label className="ss-secondary">Camera<input aria-label="Camera" className="sr-only" type="file" accept="image/*" capture="environment" onChange={(event) => { const files = [...(event.target.files ?? [])]; event.target.value = ""; if (files.length) void importFiles(files); }} /></label>
+      <label className="ss-primary">Import photographs<input aria-label="Import images" className="sr-only" type="file" accept="image/*" multiple onChange={(event) => { const input = event.currentTarget; const files = [...(input.files ?? [])]; window.setTimeout(() => { input.value = ""; }, 0); if (files.length) void importFiles(files); }} /></label>
+      <label className="ss-secondary">Photo library<input aria-label="Photo library" className="sr-only" type="file" accept="image/*" multiple onChange={(event) => { const input = event.currentTarget; const files = [...(input.files ?? [])]; window.setTimeout(() => { input.value = ""; }, 0); if (files.length) void importFiles(files); }} /></label>
       <button type="button" className="ss-secondary" onClick={() => choose("advanced")}>Use Advanced instead</button>
     </section>
   );

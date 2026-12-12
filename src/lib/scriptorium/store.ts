@@ -704,8 +704,11 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     let draft = state.draft ?? createRevision(null, null);
     const errors: string[] = [];
     let firstNew: string | null = null;
-    for (const file of files) {
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index];
       if (gen !== workspaceGeneration) return;
+      set({ busy: `Reading photograph ${index + 1} of ${files.length}` });
+      await new Promise((resolve) => setTimeout(resolve, 0));
       try {
         const bytes = await file.arrayBuffer();
         if (gen !== workspaceGeneration) return;

@@ -295,6 +295,15 @@ export function storedRasterSize(bytes: ArrayBuffer | Uint8Array): { width: numb
   return null;
 }
 
+/** Above this, the photograph is refused before a bitmap is created. Creating it can close the page. */
+export const MAX_RASTER_PIXELS = 18_000_000;
+
+export function oversizedRasterMessage(width: number, height: number): string | null {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) return null;
+  if (width * height <= MAX_RASTER_PIXELS) return null;
+  return `This photograph is ${Math.round(width)}×${Math.round(height)}, over 18 megapixels. It was not opened. The workspace was left in place.`;
+}
+
 export type OrientationDecision = {
   /** Apply our EXIF remap to the chosen pixels. False when the decoder already did. */
   apply: boolean;

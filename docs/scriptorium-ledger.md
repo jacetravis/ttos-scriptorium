@@ -253,6 +253,11 @@ Not verified: the original 79 photographs through this encoder, a physical Andro
 
 The published app stayed on “Opening workspace…” because restoration decoded every saved photograph before the first screen. A 79-image collection never got there. The ledger is now shown immediately. A photograph is decoded when it is opened, and a changed orientation frame clears only that photograph’s corners. The other originals are not read on startup.
 
+## Import no longer closes the page
+
+A photograph larger than 18 megapixels is refused from its JPEG or PNG header, before a bitmap is created. Creating that bitmap was closing the page and leaving a black screen. The photo chooser now asks for any image, not a narrow type list, and it no longer forces the camera. Each photograph is announced as it is read.
+
+
 
 
 

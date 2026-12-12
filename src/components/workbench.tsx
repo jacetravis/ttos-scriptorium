@@ -45,7 +45,7 @@ function ImportPanel() {
         <input
           className="sr-only"
           type="file"
-          accept="image/png,image/jpeg,image/webp"
+          accept="image/*"
           multiple
           onChange={(event) => {
             const files = [...(event.target.files ?? [])];
@@ -55,12 +55,12 @@ function ImportPanel() {
         />
       </label>
       <label className="work-button text-center">
-        Camera
+        Photo library
         <input
           className="sr-only"
           type="file"
           accept="image/*"
-          capture="environment"
+          multiple
           onChange={(event) => {
             const files = [...(event.target.files ?? [])];
             event.target.value = "";

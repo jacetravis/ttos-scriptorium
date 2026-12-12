@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { oversizedRasterMessage, storedRasterSize } from "../src/lib/scriptorium/io.ts";
 import { prepareOpaquePadding } from "../src/lib/scriptorium/canvas-padding.ts";
 import { defaultOutputPolicy, normalizeOutputPolicy, pixelPolicyKey } from "../src/lib/scriptorium/output-policy.ts";
 import {
@@ -79,6 +80,30 @@ test("the encoding summary separates JPEG and PNG instead of assuming one format
   assert.match(summary.prose, /1 JPEG/);
   assert.match(summary.prose, /2 PNG/);
   assert.match(summary.prose, /MB/);
+});
+
+test("a camera-sized JPEG is refused from its header before a bitmap exists", () => {
+  const width = 9504;
+  const height = 6336;
+  const bytes = new Uint8Array(32);
+  bytes[0] = 0xff;
+  bytes[1] = 0xd8;
+  bytes[2] = 0xff;
+  bytes[3] = 0xc0;
+  bytes[4] = 0;
+  bytes[5] = 11;
+  bytes[6] = 8;
+  bytes[7] = height >> 8;
+  bytes[8] = height & 255;
+  bytes[9] = width >> 8;
+  bytes[10] = width & 255;
+  bytes[11] = 3;
+  const size = storedRasterSize(bytes);
+  assert.deepEqual(size, { width, height });
+  const message = oversizedRasterMessage(size?.width ?? 0, size?.height ?? 0);
+  assert.match(message ?? "", /9504×6336/);
+  assert.match(message ?? "", /not opened/);
+  assert.equal(oversizedRasterMessage(1474, 2560), null);
 });
 
 test("artificial edge rows can be JPEG and a hole inside the photograph stays PNG", async () => {
