@@ -3,18 +3,18 @@ import { runSource } from './source-worker-client.ts';
 import { claimArchivePath, sha256Hex } from './io.ts';
 import { decodeOriginal } from './decode.ts';
 import { decodeStraightPng } from './png-straight.ts';
-import { compatibilityNote, deckFilename, encodeDeckRaster, refuseDeckPackage, thresholdProfile, TTOS_CURRENT, type DeckDelivery } from './threshold.ts';
+import { compatibilityNote, collectionDeliveryDecision, deckFilename, encodeDeckRaster, formatBytes, planArchiveSplits, summarizeDeliveries, thresholdProfile, TTOS_CURRENT, type DeckDelivery, type DeliveryStat } from './threshold.ts';
 import { NEUTRAL_PADDING_HEX } from './canvas-padding.ts';
 import type { ExportResult, FrozenPlan } from './types.ts';
 
 export type ExportSourceInfo={id:string;filename:string;sha256:string;profileId:string|null;profileRevisionId:string|null;profileName:string|null};
-export type BatchExportRequest={plan:FrozenPlan;sources:ExportSourceInfo[];includeOriginals:boolean;packageMode?:'studio'|'deck';readBytes:(id:string)=>Promise<ArrayBuffer>;signal:AbortSignal;assertCurrent:()=>void;progress:(completed:number,total:number,detail:string)=>void};
-export type BatchExportResult={stage:StagedArchive;blob:Blob;outputs:ExportResult[];resamples:number;deliveryNote:string|null};
+export type BatchExportRequest={plan:FrozenPlan;sources:ExportSourceInfo[];includeOriginals:boolean;packageMode?:'studio'|'deck'|'future'|'current';sharedBackSourceId?:string|null;readBytes:(id:string)=>Promise<ArrayBuffer>;signal:AbortSignal;assertCurrent:()=>void;progress:(completed:number,total:number,detail:string)=>void};
+export type BatchExportResult={stage:StagedArchive;blob:Blob;outputs:ExportResult[];resamples:number;deliveryNote:string|null;diagnostic:Uint8Array|null;importerCompatible:boolean|null};
 export type DeliveryRecord=Omit<DeckDelivery,'bytes'>&{byteLength:number};
 
 /** Metadata kept after the encoded bytes have been staged. The buffer itself is not retained. */
 export function deliveryRecord(delivery: DeckDelivery): DeliveryRecord {
-  return { filename: delivery.filename, format: delivery.format, width: delivery.width, height: delivery.height, sha256: delivery.sha256, encoderSetting: delivery.encoderSetting, chroma: delivery.chroma, withinPreferredBudget: delivery.withinPreferredBudget, meanAbs: delivery.meanAbs, note: delivery.note, byteLength: delivery.bytes.byteLength };
+  return { filename: delivery.filename, format: delivery.format, width: delivery.width, height: delivery.height, sha256: delivery.sha256, encoderSetting: delivery.encoderSetting, chroma: delivery.chroma, withinPreferredBudget: delivery.withinPreferredBudget, meanAbs: delivery.meanAbs, note: delivery.note, census: delivery.census, byteLength: delivery.bytes.byteLength };
 }
 
 export function exportFailure(index: number, total: number, operation: string, cause: string): string {
@@ -27,14 +27,15 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
   const stage=await createArchiveStage(req.signal);
   const paths=new Set<string>(),outputs:ExportResult[]=[],originalEntries:Array<{sourceId:string;filename:string;sha256:string}>=[];
   const sourceInfo=new Map(req.sources.map(s=>[s.id,s]));
-  const packageMode=req.packageMode==='deck'?'deck':'studio';
+  const packageMode=req.packageMode==='current'?'current':req.packageMode==='future'||req.packageMode==='deck'?'future':'studio';
+  const imagePackage=packageMode!=='studio';
   const deliveries:DeliveryRecord[]=[];
   let resamples=0,completed=0,order=0,unpacked=0;
   try{
     if(!req.plan.sources.length)throw new Error('No sources in frozen plan.');
-    if(packageMode==='deck'){
-      const refused=refuseDeckPackage(req.plan.sources.length,req.plan.sources.reduce((sum,source)=>sum+(source.layers?.length??0),0),null);
-      if(!refused.ok)throw new Error(`${refused.reason} ${refused.alternative}`);
+    if(imagePackage){
+      const layers=req.plan.sources.reduce((sum,source)=>sum+(source.layers?.length??0),0);
+      if(layers>0)throw new Error('Complementary layers are present. A clean image collection must not include them as extra cards, and they are not lossy-encoded. Use the Scriptorium archive. Image quality was not reduced and no card was dropped.');
     }
     const ids=new Set<string>();
     for(const item of req.plan.sources){
@@ -47,10 +48,10 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       if(actual!==item.sha256||actual!==info.sha256)throw new Error(`Original checksum mismatch: ${info.filename}`);
       const decoded=await decodeOriginal(bytes);guard();
       order+=1;
-      if(packageMode==='deck')req.progress(completed,req.plan.sources.length,`Encoding image ${order} of ${req.plan.sources.length}`);
+      if(imagePackage)req.progress(completed,req.plan.sources.length,`Encoding image ${order} of ${req.plan.sources.length}`);
       const count=await runSource({planId:req.plan.id,decision:req.plan.decision,item,filename:info.filename,raster:decoded.raster},async output=>{
         guard();
-        if(packageMode==='studio'){
+        if(!imagePackage){
           const filename=claimArchivePath(paths,output.metadata.filename);
           await stage.zip.add(filename,output.bytes);guard();outputs.push({...output.metadata,filename});
           return;
@@ -65,53 +66,87 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         outputs.push({planId:req.plan.id,sourceId:item.sourceId,role:'corrected-master',filename,width:record.width,height:record.height,sha256:record.sha256,status:'verified',uncertain:item.uncertain||req.plan.decision==='best-effort',warnings:[record.note],originX:0,originY:0});
       },req.signal);
       guard();if(count!==1)throw new Error(`Unexpected resample count for ${info.filename}`);resamples+=count;
-      if(packageMode==='studio'&&req.includeOriginals){const filename=claimArchivePath(paths,`originals/${info.filename.replace(/[/\\]/g,'_')}`);await stage.zip.add(filename,new Uint8Array(bytes));originalEntries.push({sourceId:item.sourceId,filename,sha256:actual});}
+      if(!imagePackage&&req.includeOriginals){const filename=claimArchivePath(paths,`originals/${info.filename.replace(/[/\\]/g,'_')}`);await stage.zip.add(filename,new Uint8Array(bytes));originalEntries.push({sourceId:item.sourceId,filename,sha256:actual});}
       completed++;req.progress(completed,req.plan.sources.length,`Staged ${info.filename}`);
       }catch(error){
         if(error instanceof Error&&error.name==='AbortError')throw error;
         const cause=error instanceof Error?error.message:'Export failed.';
-        const operation=/jpeg/i.test(cause)?'JPEG encoding':packageMode==='deck'?'Deck export':'Export';
+        const operation=/jpeg/i.test(cause)?'JPEG encoding':imagePackage?'Collection export':'Export';
         throw new Error(exportFailure(order||completed+1,req.plan.sources.length,operation,cause));
       }
     }
     guard();if(resamples!==req.plan.sources.length)throw new Error('Final resampling count does not match included masters.');
     const json=async(name:string,data:unknown)=>{guard();await stage.zip.add(claimArchivePath(paths,name),new TextEncoder().encode(JSON.stringify(data,null,2)));};
     let deliveryNote:string|null=null;
-    if(packageMode==='deck'){
-      const refused=refuseDeckPackage(req.plan.sources.length,0,unpacked);
-      if(!refused.ok)throw new Error(`${refused.reason} ${refused.alternative}`);
+    let diagnostic:Uint8Array|null=null;
+    let importerCompatible:boolean|null=null;
+    if(imagePackage){
       const profile=thresholdProfile(req.plan.outputPolicy?.fidelity==='threshold'?req.plan.outputPolicy.thresholdProfile:'standard');
       const paddingPolicy=req.plan.outputPolicy?.thresholdPadding==='color'||req.plan.outputPolicy?.thresholdPadding==='preserve'?req.plan.outputPolicy.thresholdPadding:'neutral';
+      const stats:DeliveryStat[]=deliveries.map(item=>({filename:item.filename,format:item.format,byteLength:item.byteLength,width:item.width,height:item.height,withinPreferredBudget:item.withinPreferredBudget,note:item.note,census:item.census??null}));
+      const summary=summarizeDeliveries(stats);
+      const decision=collectionDeliveryDecision(packageMode,deliveries.length,unpacked);
+      importerCompatible=decision.compatible;
+      const splits=planArchiveSplits(deliveries.map(item=>({filename:item.filename,bytes:item.byteLength})),TTOS_CURRENT.maxUnpackedBytes);
+      const backId=req.sharedBackSourceId??req.plan.outputPolicy?.sharedBackSourceId??null;
+      const back=backId?req.plan.sources.find(source=>source.sourceId===backId)??null:null;
+      const kept=!decision.compatible
+        ? packageMode==='current'
+          ? ` Your collection is prepared, but exceeds the current TToS import limit. ${decision.reason} The encoded file was kept. Resolution was not reduced, and no image was dropped.`
+          : ` This future-ready collection is above the current importer limit of ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)} and ${TTOS_CURRENT.maxCards} cards. It was kept at the selected quality. Current TToS may not import it.`
+        : packageMode==='future'
+          ? ' Future-ready collections are not limited to the current importer. Current TToS may still reduce or refuse a file this large.'
+          : '';
+      const splitNote=!decision.compatible&&splits.length>1
+        ? ` An ordered split under ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)} would be ${splits.length} archives (${splits.map(part=>`${part.filenames[0]} through ${part.filenames[part.filenames.length-1]}`).join('; ')}). Current TToS is not claimed to merge those archives. They were not written as separate files.`
+        : '';
+      deliveryNote=`Encoding finished and the archive was verified. ${summary.prose} Total ${formatBytes(unpacked)}.${kept}${splitNote} Preferred ranges are targets, not limits.`;
+      const report={
+        schema:'scriptorium-encoding-diagnostic/1',
+        application:'The Scriptorium',
+        profile:profile.label,
+        profileId:profile.id,
+        package:packageMode,
+        images:deliveries.length,
+        jpegImages:summary.jpegImages,
+        pngImages:summary.pngImages,
+        jpegBytes:summary.jpegBytes,
+        pngBytes:summary.pngBytes,
+        totalBytes:summary.totalBytes,
+        averageBytes:summary.averageBytes,
+        largest:summary.largest,
+        overBudget:summary.overBudget,
+        pngReasons:summary.pngReasons,
+        importerCompatible,
+        importerLimit:decision.reason||`Within ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)} and ${TTOS_CURRENT.maxCards} cards.`,
+        splitPlan:splits,
+        sharedBack:back?{sourceId:back.sourceId,designatedBy:'user' as const,note:'The current importer was not verified to use this designation. It was not inferred from the picture, filename, or order.'}:null,
+        reportedObservation:'A reported 79-image export totaled 557,153,882 bytes, about 7.1 MB an image. That average matches PNG masters more than the earlier inspected JPEG average near 638 KB. The JPEG and PNG counts in this report are the measurement for the collection that produced it, not that reported export.',
+        imagesDetail:deliveries.map((item,index)=>{
+          const source=req.plan.sources[index];
+          return {filename:item.filename,format:item.format,width:item.width,height:item.height,bytes:item.byteLength,sha256:item.sha256,encoderSetting:item.encoderSetting,chroma:item.chroma,withinPreferredBudget:item.withinPreferredBudget,meanAbs:item.meanAbs,note:item.note,census:item.census??null,sourceId:source?.sourceId??null,originalSha256:source?.sha256??null,nativeExtent:source?.nativeExtent??null,canvas:source?.canvas??null,outputPlacement:source?.outputPlacement??null,outputScale:source?.outputScale??null};
+        }),
+      };
+      diagnostic=new TextEncoder().encode(JSON.stringify(report,null,2));
       await json('threshold-edition.json',{
         schema:'threshold-edition/1',
         application:'The Threshold of Solace',
         studio:'The Scriptorium',
         profile,
-        package:'deck',
+        package:packageMode,
         canvasPadding:{
           policy:paddingPolicy,
           color:paddingPolicy==='color'?req.plan.outputPolicy?.thresholdPaddingColor??NEUTRAL_PADDING_HEX:paddingPolicy==='neutral'?NEUTRAL_PADDING_HEX:null,
-          disclosure:'Opaque padding is applied only to fully transparent pixels outside the placed photograph, and only for a Threshold deck JPEG. It is not a second resample. Interior transparency, preserved contours, missing source samples, and advanced layers are not filled. The Scriptorium archive keeps the transparent master.',
+          disclosure:'Opaque padding is applied only to fully transparent pixels outside the placed photograph, and only for a Threshold JPEG. It is not a second resample. Interior transparency, preserved contours, missing source samples, and advanced layers are not filled. The Scriptorium archive keeps the transparent master.',
         },
-        compatibilityNote:req.plan.outputPolicy?.fidelity==='threshold'?compatibilityNote(profile.id):'This deck archive is one corrected image per source. It is not a claim that the current importer preserves a larger Scriptorium master.',
+        compatibilityNote:packageMode==='future'
+          ? `${compatibilityNote(profile.id)} This package does not apply the current importer's ${TTOS_CURRENT.maxCards}-card or ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)} limit.`
+          : `${compatibilityNote(profile.id)} This package records whether the encoded collection is within the current importer's ${TTOS_CURRENT.maxCards}-card and ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)} limits. Exceeding them does not discard the file.`,
         currentImporter:TTOS_CURRENT,
-        images:deliveries.map((item,index)=>{
-          const source=req.plan.sources[index];
-          return {filename:item.filename,format:item.format,width:item.width,height:item.height,bytes:item.byteLength,sha256:item.sha256,encoderSetting:item.encoderSetting,chroma:item.chroma,withinPreferredBudget:item.withinPreferredBudget,meanAbs:item.meanAbs,note:item.note,sourceId:source?.sourceId??null,originalSha256:source?.sha256??null,nativeExtent:source?.nativeExtent??null,canvas:source?.canvas??null,outputPlacement:source?.outputPlacement??null,outputScale:source?.outputScale??null};
-        }),
+        importerCompatible,
+        sharedBack:report.sharedBack,
+        encoding:report,
       });
-      const low=profile.budget?.[0]??null;
-      const high=profile.budget?.[1]??null;
-      let under=0,inside=0,over=0;
-      for(const item of deliveries){
-        if(item.format!=='jpeg'||low==null||high==null)continue;
-        if(item.byteLength>high)over+=1;
-        else if(item.byteLength<low)under+=1;
-        else inside+=1;
-      }
-      const pngs=deliveries.filter(item=>item.format==='png').length;
-      const jpegs=deliveries.length-pngs;
-      deliveryNote=`${deliveries.length} image${deliveries.length===1?'':'s'}. ${jpegs} JPEG, ${pngs} PNG. Actual encoded size ${unpacked} bytes. ${inside} inside the preferred range, ${under} under the minimum and left as encoded${over?`, ${over} kept larger so detail would not be crushed`:''}. Preferred ranges are targets, not limits.`;
     }else{
       const details=outputs.map(out=>({...out,...Object.fromEntries(Object.entries(sourceInfo.get(out.sourceId)??{}).filter(([k])=>k.startsWith('profile')))}));
       const proportions=req.plan.sources.map(s=>({sourceId:s.sourceId,aspectProvenance:s.aspectProvenance??'unset',geometricallyUncertain:s.uncertain}));
@@ -121,7 +156,7 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       await json('manifest.json',manifest);await json('quality-report.json',quality);await json('frozen-plan.json',{...req.plan,sourceProfiles:req.sources});
     }
     guard();await stage.zip.finish();guard();const blob=await stage.file();guard();
-    return {stage,blob,outputs,resamples,deliveryNote};
+    return {stage,blob,outputs,resamples,deliveryNote,diagnostic,importerCompatible};
   }catch(e){await stage.dispose().catch(()=>{});throw e;}
 }
 
@@ -130,7 +165,7 @@ async function deckDelivery(plan:FrozenPlan,png:Uint8Array,metadata:ExportResult
   const profile=policy?.fidelity==='threshold'?thresholdProfile(policy.thresholdProfile):null;
   if(!profile||profile.encoding==='png'){
     const filename=deckFilename(order,sourceFilename,'png');
-    return {filename,bytes:png,format:'png',width:metadata.width,height:metadata.height,sha256:metadata.sha256,encoderSetting:null,chroma:null,withinPreferredBudget:null,meanAbs:0,note:profile?'Archival PNG. The corrected raster was not reduced to meet a byte target.':'Deck import keeps the verified PNG for this fidelity. It was not lossy-encoded.'};
+    return {filename,bytes:png,format:'png',width:metadata.width,height:metadata.height,sha256:metadata.sha256,encoderSetting:null,chroma:null,withinPreferredBudget:null,meanAbs:0,census:null,note:profile?'Archival PNG. The corrected raster was not reduced to meet a byte target.':'This fidelity keeps the verified PNG. It was not lossy-encoded.'};
   }
   const raster=await decodeStraightPng(png);
   const source=plan.sources.find(item=>item.sourceId===metadata.sourceId);

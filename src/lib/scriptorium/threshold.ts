@@ -176,22 +176,42 @@ export function estimateCollectionSize(
   };
 }
 
-export function deckLimitDecision(count: number, unpackedBytes: number | null): { blocked: boolean; reason: string; alternative: string } {
+export function formatBytes(bytes: number): string {
+  const n = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)} GB`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
+  if (n >= 1000) return `${Math.round(n / 1000)} KB`;
+  return `${Math.round(n)} bytes`;
+}
+
+/** Encoding that already succeeded is kept. The importer limit only changes the compatibility label. */
+export function collectionDeliveryDecision(packageName: "future" | "current" | "studio", count: number, unpackedBytes: number | null): { finish: true; compatible: boolean; reason: string } {
+  if (packageName === "studio") return { finish: true, compatible: true, reason: "" };
+  const limit = currentImporterLimit(count, unpackedBytes);
+  return { finish: true, compatible: !limit.exceeded, reason: limit.reason };
+}
+
+export function currentImporterLimit(count: number, unpackedBytes: number | null): { exceeded: boolean; reason: string } {
   if (count > TTOS_CURRENT.maxCards) {
-    return {
-      blocked: true,
-      reason: `This collection has ${count} images. The current importer stops at ${TTOS_CURRENT.maxCards} cards.`,
-      alternative: "Use the Scriptorium archive to keep the whole collection. Image quality was not reduced, and cards were not dropped automatically.",
-    };
+    return { exceeded: true, reason: `This collection has ${count} images. The current importer stops at ${TTOS_CURRENT.maxCards} cards.` };
   }
   if (unpackedBytes != null && unpackedBytes > TTOS_CURRENT.maxUnpackedBytes) {
     return {
-      blocked: true,
-      reason: `The unpacked deck images are ${unpackedBytes} bytes. The current importer stops at ${TTOS_CURRENT.maxUnpackedBytes} bytes.`,
-      alternative: "Keep the Scriptorium archive. The selected resolution was not reduced to squeeze under that limit.",
+      exceeded: true,
+      reason: `The unpacked images are ${formatBytes(unpackedBytes)}. The current importer stops at ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)}.`,
     };
   }
-  return { blocked: false, reason: "", alternative: "" };
+  return { exceeded: false, reason: "" };
+}
+
+export function deckLimitDecision(count: number, unpackedBytes: number | null): { blocked: boolean; reason: string; alternative: string } {
+  const limit = currentImporterLimit(count, unpackedBytes);
+  if (!limit.exceeded) return { blocked: false, reason: "", alternative: "" };
+  return {
+    blocked: true,
+    reason: limit.reason,
+    alternative: "Save the future-ready collection. The selected resolution was not reduced, and cards were not dropped. The Scriptorium archive remains available.",
+  };
 }
 
 /** Blocks a clean deck archive. It does not shrink pixels or drop cards. */
@@ -206,6 +226,67 @@ export function refuseDeckPackage(count: number, layerCount: number, unpackedByt
     };
   }
   return { ok: true };
+}
+
+export type DeliveryStat = {
+  filename: string;
+  format: "jpeg" | "png";
+  byteLength: number;
+  width: number;
+  height: number;
+  withinPreferredBudget: boolean | null;
+  note: string;
+  census: import("./canvas-padding.ts").TransparencyCensus | null;
+};
+
+export type ArchiveSplit = { part: number; bytes: number; filenames: string[]; withinLimit: boolean };
+
+/** Ordered parts. A single image larger than the limit stays one part and is marked over the limit. */
+export function planArchiveSplits(items: Array<{ filename: string; bytes: number }>, maxBytes: number): ArchiveSplit[] {
+  const parts: ArchiveSplit[] = [];
+  let current: ArchiveSplit = { part: 1, bytes: 0, filenames: [], withinLimit: true };
+  for (const item of items) {
+    if (current.filenames.length && current.bytes + item.bytes > maxBytes) {
+      parts.push(current);
+      current = { part: parts.length + 1, bytes: 0, filenames: [], withinLimit: true };
+    }
+    current.filenames.push(item.filename);
+    current.bytes += item.bytes;
+    if (current.bytes > maxBytes) current.withinLimit = false;
+  }
+  if (current.filenames.length) parts.push(current);
+  return parts;
+}
+
+export function summarizeDeliveries(items: DeliveryStat[]): {
+  jpegImages: number;
+  pngImages: number;
+  jpegBytes: number;
+  pngBytes: number;
+  totalBytes: number;
+  averageBytes: number;
+  largest: { filename: string; bytes: number; format: "jpeg" | "png" } | null;
+  overBudget: number;
+  pngReasons: Array<{ count: number; reason: string }>;
+  prose: string;
+} {
+  const jpeg = items.filter((item) => item.format === "jpeg");
+  const png = items.filter((item) => item.format === "png");
+  const jpegBytes = jpeg.reduce((sum, item) => sum + item.byteLength, 0);
+  const pngBytes = png.reduce((sum, item) => sum + item.byteLength, 0);
+  const totalBytes = jpegBytes + pngBytes;
+  const largest = items.reduce<{ filename: string; bytes: number; format: "jpeg" | "png" } | null>((best, item) => {
+    if (!best || item.byteLength > best.bytes) return { filename: item.filename, bytes: item.byteLength, format: item.format };
+    return best;
+  }, null);
+  const overBudget = jpeg.filter((item) => item.withinPreferredBudget === false).length;
+  const counts = new Map<string, number>();
+  for (const item of png) counts.set(item.note || "Lossless PNG.", (counts.get(item.note || "Lossless PNG.") ?? 0) + 1);
+  const pngReasons = [...counts.entries()].map(([reason, count]) => ({ count, reason }));
+  const averageBytes = items.length ? Math.round(totalBytes / items.length) : 0;
+  const reasonText = pngReasons.map((item) => `${item.count} because ${item.reason}`).join(" ");
+  const prose = `${items.length} image${items.length === 1 ? "" : "s"}. ${jpeg.length} JPEG, ${formatBytes(jpegBytes)}. ${png.length} PNG, ${formatBytes(pngBytes)}. Average ${formatBytes(averageBytes)}.${largest ? ` Largest ${formatBytes(largest.bytes)} (${largest.filename}, ${largest.format.toUpperCase()}).` : ""} ${overBudget} JPEG file${overBudget === 1 ? "" : "s"} kept larger than the preferred ceiling so detail would not be crushed.${png.length ? ` PNG files: ${reasonText}` : ""}`;
+  return { jpegImages: jpeg.length, pngImages: png.length, jpegBytes, pngBytes, totalBytes, averageBytes, largest, overBudget, pngReasons, prose };
 }
 
 export function webpSupport(): { available: false; reason: string } {
@@ -238,6 +319,7 @@ export type DeckDelivery = {
   withinPreferredBudget: boolean | null;
   meanAbs: number | null;
   note: string;
+  census: import("./canvas-padding.ts").TransparencyCensus | null;
 };
 
 /** Encodes the already resampled raster. It does not scale, sharpen, or resample again. */
@@ -268,6 +350,7 @@ export async function encodeDeckRaster(
       withinPreferredBudget: null,
       meanAbs: 0,
       note: "Archival PNG. The corrected raster was not reduced to meet a byte target.",
+      census: null,
     };
   }
   const prepared = prepareOpaquePadding(raster, padding);
@@ -285,6 +368,7 @@ export async function encodeDeckRaster(
       withinPreferredBudget: null,
       meanAbs: 0,
       note: prepared.note,
+      census: prepared.census,
     };
   }
   const encoded = await encodeJpegOffThread(prepared.raster, profile.budget ? { min: profile.budget[0], max: profile.budget[1] } : null, signal);
@@ -306,6 +390,7 @@ export async function encodeDeckRaster(
     withinPreferredBudget: encoded.withinPreferredBudget,
     meanAbs: encoded.meanAbs,
     note: disclosed,
+    census: prepared.census,
   };
 }
 

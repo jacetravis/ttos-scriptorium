@@ -239,6 +239,17 @@ Not verified: the original 20 photographs through this encoder, a physical Andro
 
 The segmented capsule was hard to read on a phone, and “Recommended” sat on top of Threshold Standard. The capsule is now a phosphor charge rail: the image count and percent are plain figures, the ticks fill to the real overall percent, and a glint travels only along the finished portion. While an image is encoding, the count is that image, and the rail stays on the completed fraction. The plates no longer bounce. Reduced motion still stops the glint. The site was not updated.
 
+## Collection delivery, UX06.2
+
+A 79-image Threshold collection finished preparation and then lost the export. The encoded images were 557,153,882 bytes, about 7.1 MB each, and the current importer's 160 MB check threw that staged archive away. That limit is no longer a reason to discard a finished collection.
+
+Future-ready keeps the selected resolution and encoding with no 200-card or 160 MB stop. Current TToS still records those limits, and if the file is over them the archive is kept and described as over the importer limit. The Scriptorium archive is unchanged verified PNG. A saved deck choice becomes future-ready. Sizes in the new messages use MB. The encoding report counts JPEG and PNG separately, gives the largest file, the files kept over the preferred ceiling, and the reason each PNG stayed PNG, including the transparency census. It can be saved without the image archive. An ordered split plan is disclosed when a collection would need more than one current-importer archive. Those parts are not written, and TToS is not claimed to merge them. One image may be marked as the shared back only when the user chooses it.
+
+The 7.1 MB average matches PNG masters, not the earlier JPEG files near 638 KB. This workspace did not have those 79 photographs, so it did not re-encode them. Artificial padding outside the placed photograph can still become JPEG. Transparency inside the photograph stays PNG. The resample is still one PNG master before that encode. Resolution, the fidelity ladder, and the acceptance thresholds were not lowered.
+
+Not verified: the original 79 photographs through this encoder, a physical Android save of the retained archive, or the deployed site. `https://ttos-scriptorium.grok.me/` was not updated.
+
+
 
 
 

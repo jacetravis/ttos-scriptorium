@@ -125,6 +125,7 @@ export function AutomaticShell() {
           {!!batch.sources.length && (auto.phase === "interrupted" || auto.phase === "cancelled") && <button className="ss-primary" disabled={disabled} onClick={() => void state.continueAutomatic()}>Continue automatic processing</button>}
           {auto.phase === "ready" && !staged && <button className="ss-primary" disabled={disabled || !batch.frozen} onClick={() => void state.exportAutomatic()}>Create export</button>}
           {staged && (auto.phase === "ready" || auto.phase === "completed") && <button className="ss-secondary" onClick={() => void state.saveVerifiedAgain()}>Save verified archive</button>}
+          {state.hasEncodingReport && <button className="ss-secondary" onClick={() => state.saveEncodingReport()}>Save encoding report</button>}
           {auto.phase === "completed" && staged && <button className="ss-secondary" onClick={() => void state.releaseArchive()}>Release staging file after download</button>}
         </div>
       </footer>
@@ -284,14 +285,24 @@ function OutputPreferences({ compact = false }: { compact?: boolean }) {
         {estimate ? <p>Pre-crop estimate from the photograph {photo?.width}×{photo?.height}: about {estimate.width}×{estimate.height}. {estimate.note}</p> : policy.fidelity === "threshold" ? <ThresholdEstimate batch={batch} policy={policy} /> : <p>Import a photograph to see a pre-crop estimate. Final size follows the measured object, not the full frame.</p>}
         <p>{sizeLine(batch, policy)}</p>
         <details className="ss-disclosure"><summary>Advanced size diagnostics</summary><p>{diagnosticLine(batch, policy)}</p></details>
-        <p>{policy.fidelity === "threshold" ? "The Scriptorium archive stays verified PNG. Deck import encodes opaque images as JPEG after that one resample. WebP is not offered. An encoder setting is not a visual-quality percentage." : "Lossless PNG only. An unsupported format is refused and nothing is encoded."}</p>
+        <p>{policy.fidelity === "threshold" ? "The Scriptorium archive stays verified PNG. A future-ready or current collection encodes opaque images as JPEG after that one resample. WebP is not offered. An encoder setting is not a visual-quality percentage." : "Lossless PNG only. An unsupported format is refused and nothing is encoded."}</p>
         <div className="ss-policy-row" role="group" aria-label="Archive package">
+          <button type="button" className="ss-secondary" aria-pressed={policy.package === "future"} onClick={() => setPolicy({ package: "future" })}>Future-ready{policy.fidelity === "threshold" && ["standard", "collector", "archival"].includes(thresholdProfile(policy.thresholdProfile).id) ? <small className="ss-profile-mark"> Recommended</small> : null}</button>
+          <button type="button" className="ss-secondary" aria-pressed={policy.package === "current"} onClick={() => setPolicy({ package: "current" })}>Current TToS</button>
           <button type="button" className="ss-secondary" aria-pressed={policy.package === "studio"} onClick={() => setPolicy({ package: "studio" })}>Scriptorium archive</button>
-          <button type="button" className="ss-secondary" aria-pressed={policy.package === "deck"} onClick={() => setPolicy({ package: "deck" })}>Deck import</button>
         </div>
-        <p>{policy.package === "deck" ? "Deck import is one image per source, in import order. Originals, duplicate masters, thumbnails, and complementary layers are left out. If the collection is over 200 images or the unpacked limit, this package is refused and the Scriptorium archive remains the way to keep it." : "The Scriptorium archive keeps the verified masters, the frozen plan, and the quality report."}</p>
+        <p>{policy.package === "future" ? "Future-ready keeps one image per photograph, in order, at the selected resolution. The current importer's 200-card and 160 MB limits are not applied, so today's TToS may not import the file. Originals and extra layers are left out. Quality is not reduced to fit." : policy.package === "current" ? "Current TToS uses the same selected images, then checks the 200-card and 160 MB importer limits. If the encoded collection is larger, the file is still kept and the limit is disclosed. Choosing a smaller profile is explicit and is the only way the resolution changes." : "The Scriptorium archive keeps the verified PNG masters, the frozen plan, and the quality report."}</p>
         <label className="ss-check"><input type="checkbox" checked={policy.includeOriginals} onChange={(event) => setPolicy({ includeOriginals: event.target.checked })} /> Include the original files in the Scriptorium archive</label>
-        {policy.package === "deck" ? <p>The deck import does not include original photographs, even if this box is checked. Those files would look like extra cards.</p> : null}
+        {policy.package !== "studio" ? <p>An image collection does not include original photographs, even if this box is checked. Those files would look like extra cards.</p> : null}
+        {policy.package !== "studio" && batch.sources.length ? (
+          <label>Shared card back
+            <select className="ss-filename" aria-label="Shared card back" value={policy.sharedBackSourceId ?? ""} onChange={(event) => setPolicy({ sharedBackSourceId: event.target.value || null })}>
+              <option value="">Not designated</option>
+              {batch.sources.map((source) => <option key={source.id} value={source.id}>{source.filename}</option>)}
+            </select>
+          </label>
+        ) : null}
+        {policy.package !== "studio" ? <p>A back is recorded only when you choose it. It is not inferred from the picture, the filename, or the order. The current importer was not verified to use that designation.</p> : null}
         <label>Archive name<input className="ss-filename" value={policy.filename} onChange={(event) => setPolicy({ filename: event.target.value })} /></label>
         <button type="button" className="ss-secondary" onClick={() => void chooseDestination()}>Choose where to save</button>
         <small>{destination ? `Selected file: ${destination}. It is written only after verification.` : "If no location is chosen, the browser downloads the archive and chooses the folder. This app cannot see that folder."}</small>
@@ -325,20 +336,20 @@ function formatLine(policy: OutputPolicy): string {
   if (policy.fidelity !== "threshold") return "Lossless PNG, relative to the final sampled raster. JPEG and WebP are not offered.";
   const profile = thresholdProfile(policy.thresholdProfile);
   if (profile.encoding === "png") return "Archival stays lossless PNG at the measured size. WebP is not offered.";
-  if (policy.package === "deck") {
+  if (policy.package !== "studio") {
     const padding = policy.thresholdPadding === "preserve"
       ? "Artificial padding stays transparent, so those images remain PNG."
       : policy.thresholdPadding === "color"
         ? `Artificial padding may be filled with ${policy.thresholdPaddingColor} before JPEG.`
         : "Artificial padding may be filled with neutral white before JPEG.";
-    return `Deck import uses JPEG after the single resample. ${padding} Transparency inside the photograph stays PNG. WebP is not offered.`;
+    return `Image collection uses JPEG after the single resample. ${padding} Transparency inside the photograph stays PNG. WebP is not offered.`;
   }
   return `Threshold Edition sizes the master first. The Scriptorium archive keeps a verified PNG. ${FUTURE_KEEP_NOTE}`;
 }
 
 function masterLine(count: number, policy: OutputPolicy): string {
   const noun = count === 1 ? "" : "s";
-  if (policy.package === "deck") return `${count} deck image${noun}. Originals, duplicate masters, and extra layers are not included.`;
+  if (policy.package !== "studio") return `${count} collection image${noun}. Originals, duplicate masters, and extra layers are not included.`;
   return `${count} corrected PNG master${noun}. No extra layer is added.`;
 }
 
@@ -362,7 +373,7 @@ function ThresholdEstimate({ batch, policy }: { batch: ReturnType<typeof useScri
   const estimate = dims.length ? estimateCollectionSize(dims, profile.id) : null;
   return (
     <>
-      <p>{profile.summary} Preferred per image: {budget}. Ceiling {profile.longEdge ? `${profile.longEdge} px` : "measured size"}. Current importer: ordinary faces {TTOS_CURRENT.ordinaryCardLongEdge} px, backs {TTOS_CURRENT.cardBackLongEdge} px, table backgrounds {TTOS_CURRENT.tableBackgroundLongEdge} px, JPEG, {TTOS_CURRENT.maxCards} cards, {TTOS_CURRENT.maxUnpackedBytes} unpacked bytes. Backs and table backgrounds were not modified.</p>
+      <p>{profile.summary} Preferred per image: {budget}. Ceiling {profile.longEdge ? `${profile.longEdge} px` : "measured size"}. Current importer: ordinary faces {TTOS_CURRENT.ordinaryCardLongEdge} px, backs {TTOS_CURRENT.cardBackLongEdge} px, table backgrounds {TTOS_CURRENT.tableBackgroundLongEdge} px, JPEG, {TTOS_CURRENT.maxCards} cards, {formatBytes(TTOS_CURRENT.maxUnpackedBytes)}. Backs and table backgrounds were not modified. A future-ready collection is not stopped by those limits.</p>
       <p>{compatibilityNote(profile.id)}</p>
       {estimate ? <p>{estimate.observed ? "Measured encoded size" : "Estimated collection size"} about {formatBytes(estimate.bytes)} for {dims.length} image{dims.length === 1 ? "" : "s"}. {estimate.note} {plannedNote} {estimate.observed ? "Those bytes were already encoded." : "Actual encoded sizes appear after Create export."}</p> : <p>Estimated collection size appears after a photograph is imported. It will be labeled as an estimate, not a measured file. {plannedNote}</p>}
     </>
@@ -395,7 +406,7 @@ function sizeLine(batch: ReturnType<typeof useScriptorium.getState>["batch"], po
     if (!profile.budget || profile.encoding === "png") return `Planned output ${range}. ${count} archival image${count === 1 ? "" : "s"} at the measured size. Lossless PNG. No byte-target reduction. The encoded size is known only after export.`;
     const low = profile.budget[0] * count;
     const high = profile.budget[1] * count;
-    const unit = policy.package === "deck" ? "JPEG" : "prepared";
+    const unit = policy.package === "studio" ? "prepared" : "JPEG";
     const observed = profile.id === "standard"
       ? " One inspected 20-image Standard set was about 12.7 MB of JPEG after artificial padding was made opaque, and 37.8 MB when five thin transparent edges stayed PNG."
       : "";

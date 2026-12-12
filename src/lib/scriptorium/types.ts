@@ -284,10 +284,11 @@ export type FrozenPlan = {
     padding: "transparent";
     filename: string;
     thresholdProfile?: "legacy" | "compact" | "standard" | "collector" | "archival" | null;
-    package?: "studio" | "deck";
+    package?: "studio" | "deck" | "future" | "current";
     /** Encode-time deck fill. Absent on older plans means neutral white for artificial padding only. */
     thresholdPadding?: "neutral" | "color" | "preserve";
     thresholdPaddingColor?: string;
+    sharedBackSourceId?: string | null;
   } | null;
 };
 

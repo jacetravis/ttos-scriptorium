@@ -8,7 +8,7 @@ export const OUTPUT_EDGE_LIMIT = 8192;
 export type Fidelity = "original" | "optimized" | "threshold";
 export type DimensionPolicy = "individual" | "uniform" | "grouped";
 export type OutputFormat = "png" | "jpeg";
-export type ArchivePackage = "studio" | "deck";
+export type ArchivePackage = "studio" | "future" | "current";
 
 export type OutputPolicy = {
   version: 1;
@@ -28,6 +28,8 @@ export type OutputPolicy = {
   thresholdPadding: ThresholdCanvasPadding;
   /** #rrggbb. Used only when thresholdPadding is color. */
   thresholdPaddingColor: string;
+  /** User designation. Never inferred from filename, order, or appearance. */
+  sharedBackSourceId: string | null;
 };
 
 export type PlannedOutput = {
@@ -63,10 +65,11 @@ export function defaultOutputPolicy(): OutputPolicy {
     package: "studio",
     thresholdPadding: "neutral",
     thresholdPaddingColor: NEUTRAL_PADDING_HEX,
+    sharedBackSourceId: null,
   };
 }
 
-export function normalizeOutputPolicy(value: Partial<OutputPolicy> | null | undefined): OutputPolicy {
+export function normalizeOutputPolicy(value: (Partial<Omit<OutputPolicy, "package">> & { package?: ArchivePackage | "deck" }) | null | undefined): OutputPolicy {
   const base = defaultOutputPolicy();
   if (!value) return base;
   const fidelity = value.fidelity === "optimized" || value.fidelity === "threshold" ? value.fidelity : "original";
@@ -78,6 +81,9 @@ export function normalizeOutputPolicy(value: Partial<OutputPolicy> | null | unde
   const thresholdPadding: ThresholdCanvasPadding = value.thresholdPadding === "color" || value.thresholdPadding === "preserve" ? value.thresholdPadding : "neutral";
   const parsedColor = parsePaddingColor(value.thresholdPaddingColor);
   const colorMode = thresholdPadding === "color" && parsedColor ? "color" : thresholdPadding === "color" ? "neutral" : thresholdPadding;
+  const back = typeof value.sharedBackSourceId === "string" && value.sharedBackSourceId.trim() ? value.sharedBackSourceId.trim() : null;
+  const requested = value.package === "deck" ? "future" : value.package;
+  const packageName: ArchivePackage = requested === "future" || requested === "current" ? requested : "studio";
   return {
     version: 1,
     fidelity,
@@ -88,9 +94,10 @@ export function normalizeOutputPolicy(value: Partial<OutputPolicy> | null | unde
     padding: "transparent",
     filename,
     thresholdProfile: profile,
-    package: value.package === "deck" ? "deck" : "studio",
+    package: packageName,
     thresholdPadding: colorMode,
     thresholdPaddingColor: parsedColor ? value.thresholdPaddingColor!.trim().toLowerCase() : NEUTRAL_PADDING_HEX,
+    sharedBackSourceId: back,
   };
 }
 

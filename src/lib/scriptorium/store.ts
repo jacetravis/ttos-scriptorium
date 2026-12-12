@@ -86,6 +86,7 @@ let autoSerial = 0;
 let autoRunning = false;
 let saveHandle: { name?: string; createWritable: () => Promise<WritableStream & { write?: (data: Blob) => Promise<void>; close?: () => Promise<void> }> } | null = null;
 let retainedArchive: { blob: Blob; filename: string; dispose: () => Promise<void> } | null = null;
+let encodingReport: Uint8Array | null = null;
 const offeredArchives = new Map<string, () => Promise<void>>();
 async function readOriginalBytes(id: string): Promise<ArrayBuffer> {
   const bytes = await sessionGet<ArrayBuffer>(`bytes:${id}`);
@@ -221,6 +222,8 @@ type WorkState = {
   cancelAnalysis: () => void;
   releaseArchive: () => Promise<void>;
   hasStagedArchive: boolean;
+  hasEncodingReport: boolean;
+  saveEncodingReport: () => void;
   boot: () => Promise<void>;
   setStage: (stage: Stage) => void;
   setOpacity: (opacity: number) => void;
@@ -400,6 +403,17 @@ export const useScriptorium = create<WorkState>((set, get) => ({
   cancelExecution: () => exportAbort?.abort(new DOMException("Export cancelled", "AbortError")),
   cancelAnalysis: () => analysisAbort.abort(new DOMException("Analysis cancelled", "AbortError")),
   hasStagedArchive: false,
+  hasEncodingReport: false,
+  saveEncodingReport: () => {
+    if (!encodingReport) return;
+    const blob = new Blob([new Uint8Array(encodingReport)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "scriptorium-encoding-report.json";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  },
   releaseArchive: async () => { try { for (const cleanup of [...offeredArchives.values()]) await cleanup(); if (retainedArchive) { await retainedArchive.dispose().catch(() => {}); retainedArchive = null; } set({ hasStagedArchive: false }); } catch (err) { set({ error: err instanceof Error ? err.message : "Could not remove staged archive." }); } },
   boot: async () => {
     const gen = workspaceGeneration;
@@ -1354,7 +1368,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           const revision = revisionForSource(state.batch, source.id);
           return { id: source.id, filename: source.filename, sha256: source.sha256, profileId: revision?.profileId ?? null, profileRevisionId: revision?.id ?? null, profileName: revision?.profileName ?? null };
         });
-        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: state.outputPolicy.package === "deck" ? false : !!options?.includeOriginals, packageMode: state.outputPolicy.package, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
+        const imagePackage = state.outputPolicy.package === "future" || state.outputPolicy.package === "current";
+        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: imagePackage ? false : !!options?.includeOriginals, packageMode: state.outputPolicy.package, sharedBackSourceId: state.outputPolicy.sharedBackSourceId, readBytes: readOriginalBytes, signal: controller.signal, assertCurrent,
           progress: (done, total, detail) => {
             assertCurrent();
             const fraction = total ? done / total : 0;
@@ -1365,7 +1380,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           },
         });
         assertCurrent();
-        const bytes = result.blob.size;
+        encodingReport = result.diagnostic;
         const measured = result.deliveryNote ? ` ${result.deliveryNote}` : "";
         const next = attachExports(get().batch, result.outputs);
         telemetry.finalResamples = before + result.resamples;
@@ -1379,6 +1394,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
             set({
               batch: next,
               hasStagedArchive: true,
+              hasEncodingReport: !!encodingReport,
               busy: null,
               error: `${written.detail} The verified archive is still staged. Extraction was not repeated.`,
               note: "Saving failed. This is not a completed export.",
@@ -1391,11 +1407,12 @@ export const useScriptorium = create<WorkState>((set, get) => ({
           set({
             batch: next,
             hasStagedArchive: true,
+            hasEncodingReport: !!encodingReport,
             busy: null,
             stage: "export",
             error: null,
-            note: `Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. ${bytes} bytes. Original bytes were not changed.${measured}`,
-            auto: { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: `Archive verified and saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}. ${bytes} bytes.${measured}` },
+            note: `Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. Original bytes were not changed.${measured}`,
+            auto: { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: `Archive saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}.${measured}` },
           });
           await persist(get());
           return;
@@ -1404,9 +1421,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         retainedArchive = { blob: result.blob, filename, dispose: async () => {} };
         offered = true;
         const downloadNote = state.mode === "automatic"
-          ? `Archive verified. ${bytes} bytes. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.${measured}`
+          ? `Archive verified. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.${measured}`
           : `Archive verified; browser download requested. Original bytes were not changed.${measured}`;
-        set({ batch: next, hasStagedArchive: true, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: downloadNote } : get().auto, note: downloadNote });
+        set({ batch: next, hasStagedArchive: true, hasEncodingReport: !!encodingReport, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: downloadNote } : get().auto, note: downloadNote });
         await persist(get());
       } catch (err) {
         if (gen === workspaceGeneration) set({
@@ -1710,6 +1727,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     if (exportTask) await exportTask.catch(() => {});
     for (const cleanup of [...offeredArchives.values()]) await cleanup().catch(() => {});
     if (retainedArchive) { await retainedArchive.dispose().catch(() => {}); retainedArchive = null; }
+    encodingReport = null;
     saveHandle = null;
     decoding.clear();
     decodedOrder.length = 0;
@@ -1735,6 +1753,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     set({
       batch: emptyBatch(),
       hasStagedArchive: false,
+      hasEncodingReport: false,
       visionConsent: false,
       draft: null,
       stage: "import",
