@@ -69,6 +69,7 @@ import {
   revisionForSource,
   tryFreeze,
 } from "../src/lib/scriptorium/plan.ts";
+import { ANALYSIS_ENTRYPOINTS, analyzeResamplerBoundary, codeDefinesFunction, identifierInCode } from "../src/lib/scriptorium/analysis-boundary.ts";
 import { resetTelemetry, telemetry } from "../src/lib/scriptorium/resample.ts";
 import type { Quad, Raster } from "../src/lib/scriptorium/types.ts";
 
@@ -502,11 +503,25 @@ test("duplicate filenames get distinct collision-safe output names", () => {
 });
 
 test("analysis modules do not import the resampler", () => {
-  const plan = readFileSync(join(repoRoot, "src/lib/scriptorium/plan.ts"), "utf8");
-  const detect = readFileSync(join(repoRoot, "src/lib/scriptorium/detect.ts"), "utf8");
-  assert.equal(/resample/.test(plan), false);
-  assert.equal(/resample/.test(detect), false);
-  assert.equal(/opacity/.test(detect), false);
+  const read = (path: string) => {
+    try {
+      return readFileSync(join(repoRoot, path), "utf8");
+    } catch {
+      return null;
+    }
+  };
+  const report = analyzeResamplerBoundary({ entrypoints: ANALYSIS_ENTRYPOINTS, read });
+  assert.deepEqual(report.violations, []);
+  const plan = read("src/lib/scriptorium/plan.ts") ?? "";
+  const detect = read("src/lib/scriptorium/detect.ts") ?? "";
+  assert.match(plan, /It does not resample or fill pixels inside the photograph/);
+  assert.equal(identifierInCode(plan, "resample"), false);
+  assert.equal(identifierInCode(detect, "opacity"), false);
+  assert.equal(codeDefinesFunction(detect, "maskAgreement"), true);
+  assert.equal(codeDefinesFunction(detect, "penalizeObjectMismatch"), true);
+  for (const entry of ["src/lib/scriptorium/plan.ts", "src/lib/scriptorium/detect.ts", "src/lib/scriptorium/auto-prepare.ts", "src/lib/scriptorium/calibrate.ts"]) {
+    assert.ok(report.reached.includes(entry), entry);
+  }
 });
 
 test("manual corner measurement reads the original gradient", () => {

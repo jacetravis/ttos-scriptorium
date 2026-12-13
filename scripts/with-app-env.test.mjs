@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import {
   APP_ENV_REL_PATH,
+  applyGitReleaseIdentity,
   mergeAppEnv,
   parseAppEnv,
   projectRoot,
@@ -136,4 +137,21 @@ test("the CLI still runs when invoked through a symlinked path", async () => {
     PRINT_FLAG,
   ]);
   assert.equal(stdout, printedAuthFlag());
+});
+
+test("git release identity is injected only when the caller did not set it", () => {
+  const clean = applyGitReleaseIdentity({ PATH: "/usr/bin" }, { sha: "abc1234def", dirty: false, available: true });
+  assert.equal(clean.VITE_SCRIPTORIUM_BUILD_SHA, "abc1234def");
+  assert.equal(clean.VITE_SCRIPTORIUM_BUILD_DIRTY, "0");
+  const dirty = applyGitReleaseIdentity({}, { sha: "abc1234def", dirty: true, available: true });
+  assert.equal(dirty.VITE_SCRIPTORIUM_BUILD_DIRTY, "1");
+  const explicit = applyGitReleaseIdentity(
+    { VITE_SCRIPTORIUM_BUILD_SHA: "ffff", VITE_SCRIPTORIUM_BUILD_DIRTY: "0" },
+    { sha: "abc1234def", dirty: true, available: true },
+  );
+  assert.equal(explicit.VITE_SCRIPTORIUM_BUILD_SHA, "ffff");
+  assert.equal(explicit.VITE_SCRIPTORIUM_BUILD_DIRTY, "0");
+  const missing = applyGitReleaseIdentity({}, { sha: "", dirty: false, available: false });
+  assert.equal(missing.VITE_SCRIPTORIUM_BUILD_SHA, undefined);
+  assert.equal(missing.VITE_SCRIPTORIUM_BUILD_DIRTY, undefined);
 });

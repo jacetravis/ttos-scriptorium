@@ -19,7 +19,7 @@
  * Vite picks the values up because `loadEnv` prefix-matches entries already in
  * `process.env`, which is why the merge has to happen before Vite starts.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
@@ -63,6 +63,39 @@ export function readAppEnv(root) {
 /** File values under the process environment: an explicit override wins. */
 export function mergeAppEnv(appEnv, processEnv) {
   return { ...appEnv, ...processEnv };
+}
+
+/**
+ * Commit identity for the bundle. Empty when git cannot be read.
+ * Never substitutes a guessed or remote "latest" SHA.
+ */
+export function readGitIdentity(root) {
+  try {
+    const sha = execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!/^[0-9a-f]{7,40}$/i.test(sha)) return { sha: "", dirty: false, available: false };
+    const status = execFileSync("git", ["status", "--porcelain"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return { sha, dirty: status.trim().length > 0, available: true };
+  } catch {
+    return { sha: "", dirty: false, available: false };
+  }
+}
+
+/** Set build identity only where the caller has not already provided one. */
+export function applyGitReleaseIdentity(env, identity) {
+  const next = { ...env };
+  if (!next.VITE_SCRIPTORIUM_BUILD_SHA && identity.available) next.VITE_SCRIPTORIUM_BUILD_SHA = identity.sha;
+  if ((next.VITE_SCRIPTORIUM_BUILD_DIRTY == null || next.VITE_SCRIPTORIUM_BUILD_DIRTY === "") && identity.available) {
+    next.VITE_SCRIPTORIUM_BUILD_DIRTY = identity.dirty ? "1" : "0";
+  }
+  return next;
 }
 
 /**
@@ -110,7 +143,8 @@ function main(argv) {
     console.error("usage: node scripts/with-app-env.mjs <command> [args…]");
     process.exit(2);
   }
-  const env = mergeAppEnv(readAppEnv(projectRoot()), process.env);
+  const root = projectRoot();
+  const env = applyGitReleaseIdentity(mergeAppEnv(readAppEnv(root), process.env), readGitIdentity(root));
   const child = spawn(command, args, { stdio: "inherit", env });
   // The dev server is long-running and is stopped by signalling this wrapper.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
