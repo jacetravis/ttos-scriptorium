@@ -4,6 +4,7 @@ import { claimArchivePath, sha256Hex } from './io.ts';
 import { decodeOriginal } from './decode.ts';
 import { decodeStraightPng } from './png-straight.ts';
 import { compatibilityNote, collectionDeliveryDecision, deckFilename, encodeDeckRaster, formatBytes, planArchiveSplits, summarizeDeliveries, thresholdProfile, TTOS_CURRENT, type DeckDelivery, type DeliveryStat } from './threshold.ts';
+import type { JpegAttempt } from './jpeg-baseline.ts';
 import { NEUTRAL_PADDING_HEX } from './canvas-padding.ts';
 import { cardsCsv, neutralDeckSettings, partitionCollection, reliquaryCardRow, reliquaryEntryName, reliquaryStructureIssues, type ReliquaryLayout } from './reliquary.ts';
 import { buildReviewPack, reviewBlockers, reviewPackActive, reviewRecordsFromBatch, type ReviewOutput } from './review-ledger.ts';
@@ -15,7 +16,27 @@ import type { BatchState, ExportResult, FrozenPlan } from './types.ts';
 export type ExportSourceInfo={id:string;filename:string;sha256:string;profileId:string|null;profileRevisionId:string|null;profileName:string|null};
 export type BatchExportRequest={plan:FrozenPlan;sources:ExportSourceInfo[];includeOriginals:boolean;packageMode?:'studio'|'deck'|'future'|'current'|'reliquary';sharedBackSourceId?:string|null;cardOrder?:string[];readBytes:(id:string)=>Promise<ArrayBuffer>;readRaster?:(id:string)=>Promise<{width:number;height:number;data:Uint8ClampedArray}|null>;signal:AbortSignal;assertCurrent:()=>void;progress:(completed:number,total:number,detail:string)=>void;review?:{batch:BatchState;metrics:AutoMetrics|null}|null};
 export type BatchExportResult={stage:StagedArchive;blob:Blob;outputs:ExportResult[];resamples:number;deliveryNote:string|null;diagnostic:Uint8Array|null;importerCompatible:boolean|null};
-export type DeliveryRecord=Omit<DeckDelivery,'bytes'>&{byteLength:number};
+
+type SourceTiming={
+  sourceId:string;
+  filename:string;
+  order:number;
+  readMs:number;
+  hashMs:number;
+  decodeMs:number;
+  resampleMs:number;
+  pngMs:number;
+  encodeMs:number;
+  zipMs:number;
+  elapsedMs:number;
+  bytes:number;
+  format:string;
+  encoderSetting:number|null;
+  jpegForwardMs:number|null;
+  jpegAttempts:JpegAttempt[]|null;
+  pngRoundtrip:'verified'|'skipped-jpeg-master';
+};
+export type DeliveryRecord=Omit<DeckDelivery,'bytes'|'jpegForwardMs'|'jpegAttempts'>&{byteLength:number};
 
 /** Metadata kept after the encoded bytes have been staged. The buffer itself is not retained. */
 export function deliveryRecord(delivery: DeckDelivery): DeliveryRecord {
@@ -29,6 +50,7 @@ export function exportFailure(index: number, total: number, operation: string, c
 /** The only publication point is the caller after this returns successfully. */
 export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExportResult>{
   const guard=()=>{req.signal.throwIfAborted();req.assertCurrent();};guard();
+  const archiveStarted=performance.now();
   const stage=await createArchiveStage(req.signal);
   const paths=new Set<string>(),outputs:ExportResult[]=[],originalEntries:Array<{sourceId:string;filename:string;sha256:string}>=[];
   const sourceInfo=new Map(req.sources.map(s=>[s.id,s]));
@@ -37,6 +59,8 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
   const deliveries:DeliveryRecord[]=[];
   const staged:Array<DeliveryRecord&{sourceId:string;role:'card-face'|'shared-back'|'collection';faceNumber:number|null;basename:string;filename:string}>=[];
   let resamples=0,completed=0,order=0,unpacked=0;
+  const jpegPackage=imagePackage&&req.plan.outputPolicy?.fidelity==='threshold'&&thresholdProfile(req.plan.outputPolicy.thresholdProfile).encoding==='jpeg';
+  const sourceTimings:SourceTiming[]=[];
   const collectionIds=req.plan.sources.map(source=>source.sourceId);
   const layout:ReliquaryLayout|null=packageMode==='reliquary'?partitionCollection(collectionIds,req.cardOrder??req.plan.outputPolicy?.cardOrder??[],req.sharedBackSourceId??req.plan.outputPolicy?.sharedBackSourceId??null):null;
   const byId=new Map(req.plan.sources.map(source=>[source.sourceId,source]));
@@ -53,36 +77,54 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       try{
       guard();if(ids.has(item.sourceId))throw new Error('Duplicate source in frozen plan.');ids.add(item.sourceId);
       const info=sourceInfo.get(item.sourceId);if(!info)throw new Error(`Unknown frozen source ${item.sourceId}`);
+      const sourceStarted=performance.now();
       req.progress(completed,req.plan.sources.length,`Verifying ${info.filename}`);
+      const readStarted=performance.now();
       const bytes=await req.readBytes(item.sourceId);guard();
+      const readMs=performance.now()-readStarted;
+      const hashStarted=performance.now();
       const actual=await sha256Hex(bytes);guard();
+      const hashMs=performance.now()-hashStarted;
       if(actual!==item.sha256||actual!==info.sha256)throw new Error(`Original checksum mismatch: ${info.filename}`);
+      const decodeStarted=performance.now();
       const cached=req.readRaster?await req.readRaster(item.sourceId):null;
       const decoded=cached?{raster:cached}:await decodeOriginal(bytes);guard();
+      const decodeMs=performance.now()-decodeStarted;
       order+=1;
       if(imagePackage)req.progress(completed,req.plan.sources.length,`Encoding image ${order} of ${req.plan.sources.length}`);
-      const count=await runSource({planId:req.plan.id,decision:req.plan.decision,item,filename:info.filename,raster:decoded.raster},async output=>{
+      let stagedTiming:SourceTiming|null=null;
+      const count=await runSource({planId:req.plan.id,decision:req.plan.decision,item,filename:info.filename,raster:decoded.raster,directRaster:jpegPackage},async output=>{
         guard();
         if(!imagePackage){
+          const zipStarted=performance.now();
           const filename=claimArchivePath(paths,output.metadata.filename);
-          await stage.zip.add(filename,output.bytes);guard();outputs.push({...output.metadata,filename});
+          await stage.zip.add(filename,output.bytes);guard();
+          const zipMs=performance.now()-zipStarted;
+          outputs.push({...output.metadata,filename});
+          stagedTiming={sourceId:item.sourceId,filename:info.filename,order,readMs,hashMs,decodeMs,resampleMs:output.resampleMs??0,pngMs:output.pngMs??0,encodeMs:0,zipMs,elapsedMs:performance.now()-sourceStarted,bytes:output.bytes.byteLength,format:'png',encoderSetting:null,jpegForwardMs:null,jpegAttempts:null,pngRoundtrip:'verified'};
           return;
         }
         if(output.metadata.role!=='corrected-master')throw new Error('A deck archive received an extra image. Use the Scriptorium archive. Nothing was lossy-encoded.');
         const profileNow=req.plan.outputPolicy?.fidelity==='threshold'?thresholdProfile(req.plan.outputPolicy.thresholdProfile):null;
         const extension=!profileNow||profileNow.encoding==='png'?'png':'jpg';
         const named=layout?reliquaryEntryName(layout,item.sourceId,extension):null;
-        const delivery=await deckDelivery(req.plan,output.bytes,output.metadata,info.filename,named?.faceNumber??order,req.signal,named?.path);
+        const encodeStarted=performance.now();
+        const delivery=await deckDelivery(req.plan,output.bytes,output.metadata,info.filename,named?.faceNumber??order,req.signal,named?.path,output.raster??null);
+        const encodeMs=performance.now()-encodeStarted;
+        const zipStarted=performance.now();
         const filename=claimArchivePath(paths,delivery.filename);
         await stage.zip.add(filename,delivery.bytes);guard();
+        const zipMs=performance.now()-zipStarted;
         const record=deliveryRecord(delivery);
         unpacked+=record.byteLength;
         deliveries.push(record);
         const basename=filename.split('/').pop()??filename;
         staged.push({...record,sourceId:item.sourceId,role:named?.role??'collection',faceNumber:named?.faceNumber??null,basename,filename});
         outputs.push({planId:req.plan.id,sourceId:item.sourceId,role:'corrected-master',filename,width:record.width,height:record.height,sha256:record.sha256,status:'verified',uncertain:item.uncertain||req.plan.decision==='best-effort',warnings:[record.note],originX:0,originY:0});
+        stagedTiming={sourceId:item.sourceId,filename:info.filename,order,readMs,hashMs,decodeMs,resampleMs:output.resampleMs??0,pngMs:output.pngMs??0,encodeMs,zipMs,elapsedMs:performance.now()-sourceStarted,bytes:record.byteLength,format:record.format,encoderSetting:record.encoderSetting,jpegForwardMs:delivery.jpegForwardMs,jpegAttempts:delivery.jpegAttempts,pngRoundtrip:output.raster?'skipped-jpeg-master':'verified'};
       },req.signal);
       guard();if(count!==1)throw new Error(`Unexpected resample count for ${info.filename}`);resamples+=count;
+      if(stagedTiming)sourceTimings.push(stagedTiming);
       // Originals are never written into the diagnostic archive. Record a reference for the separate uploaded zip.
       const refName=`uploaded-zip/${info.filename.replace(/[/\\]/g,'_')}`;
       originalEntries.push({sourceId:item.sourceId,filename:refName,sha256:actual});
@@ -232,22 +274,42 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         await stage.zip.add(file.path,file.bytes);
       }
     }
-    guard();await stage.zip.finish();guard();const blob=await stage.file();guard();
+    const elapsed=sourceTimings.map(item=>item.elapsedMs).sort((a,b)=>a-b);
+    const sumSourceMs=sourceTimings.reduce((sum,item)=>sum+item.elapsedMs,0);
+    const at=(p:number)=>elapsed.length?elapsed[Math.min(elapsed.length-1,Math.max(0,Math.ceil(elapsed.length*p)-1))]:0;
+    await json('review/export-timing.json',{
+      schema:'scriptorium-export-timing/1',
+      scope:'archive-creation',
+      note:'This file is archive creation only, after measurement has finished. review/collection.json durationMs is the measurement, not this stage. The blob read after the archive is closed is not in this file. It is included in the on-screen note. No detection or crop decision is recorded here.',
+      sources:sourceTimings.length,
+      sumSourceMs,
+      medianMs:at(0.5),
+      p95Ms:at(0.95),
+      maxMs:elapsed.length?elapsed[elapsed.length-1]:0,
+      photographs:sourceTimings,
+    });
+    guard();await stage.zip.finish();guard();
+    const blobStarted=performance.now();
+    const blob=await stage.file();guard();
+    const blobMs=performance.now()-blobStarted;
+    const wallMs=performance.now()-archiveStarted;
+    const seconds=(wallMs/1000).toFixed(1);
+    if(deliveryNote)deliveryNote=`${deliveryNote} Archive creation took ${seconds}s, including ${blobMs.toFixed(0)}ms to close the file. Per-stage times are in review/export-timing.json.`;
     return {stage,blob,outputs,resamples,deliveryNote,diagnostic,importerCompatible};
   }catch(e){await stage.dispose().catch(()=>{});throw e;}
 }
 
-async function deckDelivery(plan:FrozenPlan,png:Uint8Array,metadata:ExportResult,sourceFilename:string,order:number,signal:AbortSignal,archiveName?:string):Promise<DeckDelivery>{
+async function deckDelivery(plan:FrozenPlan,png:Uint8Array,metadata:ExportResult,sourceFilename:string,order:number,signal:AbortSignal,archiveName?:string,raster?:{width:number;height:number;data:Uint8ClampedArray}|null):Promise<DeckDelivery>{
   const policy=plan.outputPolicy;
   const profile=policy?.fidelity==='threshold'?thresholdProfile(policy.thresholdProfile):null;
   if(!profile||profile.encoding==='png'){
     const filename=archiveName??deckFilename(order,sourceFilename,'png');
-    return {filename,bytes:png,format:'png',width:metadata.width,height:metadata.height,sha256:metadata.sha256,encoderSetting:null,chroma:null,withinPreferredBudget:null,meanAbs:0,census:null,note:profile?'Archival PNG. The corrected raster was not reduced to meet a byte target.':'This fidelity keeps the verified PNG. It was not lossy-encoded.'};
+    return {filename,bytes:png,format:'png',width:metadata.width,height:metadata.height,sha256:metadata.sha256,encoderSetting:null,chroma:null,withinPreferredBudget:null,meanAbs:0,census:null,note:profile?'Archival PNG. The corrected raster was not reduced to meet a byte target.':'This fidelity keeps the verified PNG. It was not lossy-encoded.',jpegForwardMs:0,jpegAttempts:[]};
   }
-  const raster=await decodeStraightPng(png);
+  const pixels=raster??await decodeStraightPng(png);
   const source=plan.sources.find(item=>item.sourceId===metadata.sourceId);
   const paddingPolicy=policy?.thresholdPadding==='color'||policy?.thresholdPadding==='preserve'?policy.thresholdPadding:'neutral';
-  return encodeDeckRaster(raster,profile,archiveName??deckFilename(order,sourceFilename,'jpg'),signal,{
+  return encodeDeckRaster(pixels,profile,archiveName??deckFilename(order,sourceFilename,'jpg'),signal,{
     policy:paddingPolicy,
     color:policy?.thresholdPaddingColor??null,
     placement:source?.outputPlacement??null,

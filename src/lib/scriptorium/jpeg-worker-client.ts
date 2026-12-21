@@ -26,7 +26,7 @@ export function encodeJpegOffThread(raster: Raster, budget: { min: number; max: 
     signal?.addEventListener("abort", cancel, { once: true });
     worker.onerror = () => finish(new Error("JPEG encoding failed in the worker."));
     worker.onmessage = (event: MessageEvent) => {
-      const message = event.data as { ok?: boolean; message?: string; bytes?: Uint8Array; setting?: number; chroma?: "4:4:4"; withinPreferredBudget?: boolean; meanAbs?: number; note?: string };
+      const message = event.data as { ok?: boolean; message?: string; bytes?: Uint8Array; setting?: number; chroma?: "4:4:4"; withinPreferredBudget?: boolean; meanAbs?: number; note?: string; forwardMs?: number; attempts?: JpegEncoding["attempts"] };
       if (!message?.ok || !message.bytes) {
         finish(new Error(message?.message || "JPEG encoding failed."));
         return;
@@ -38,6 +38,8 @@ export function encodeJpegOffThread(raster: Raster, budget: { min: number; max: 
         withinPreferredBudget: message.withinPreferredBudget === true,
         meanAbs: message.meanAbs ?? 0,
         note: message.note ?? "",
+        forwardMs: message.forwardMs ?? 0,
+        attempts: message.attempts ?? [],
       });
     };
     const copy = raster.data.slice();

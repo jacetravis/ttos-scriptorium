@@ -10,7 +10,10 @@ port.onmessage=event=>{
   const job=event.data.job as SourceJob;
   void executeSource(job,async output=>{
     const waiting=new Promise<void>(resolve=>{ack=resolve;});
-    port.postMessage({kind:'output',output},[output.bytes.buffer as ArrayBuffer]);
+    const transfers: ArrayBuffer[] = [];
+    if (output.raster) transfers.push(output.raster.data.buffer as ArrayBuffer);
+    else if (output.bytes.byteLength) transfers.push(output.bytes.buffer as ArrayBuffer);
+    port.postMessage({kind:'output',output}, transfers);
     await waiting; // backpressure: stage current file before producing the next one
   }).then(count=>port.postMessage({kind:'done',count}),error=>port.postMessage({kind:'error',message:error instanceof Error?error.message:String(error)}));
 };

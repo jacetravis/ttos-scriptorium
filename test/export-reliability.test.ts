@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { retainObservationCounts } from "../src/lib/scriptorium/auto-prepare.ts";
 import { deliveryRecord, exportFailure } from "../src/lib/scriptorium/batch-export.ts";
-import { concatJpeg, decodeBaselineJpeg, encodeBaselineJpeg, jpegFrameSize, jpegSignature, meanAbsRgb } from "../src/lib/scriptorium/jpeg-baseline.ts";
+import { concatJpeg, decodeBaselineJpeg, encodeBaselineJpeg, encodeJpegForBudget, jpegFrameSize, jpegSignature, meanAbsRgb } from "../src/lib/scriptorium/jpeg-baseline.ts";
 import { encodeJpegOffThread } from "../src/lib/scriptorium/jpeg-worker-client.ts";
 import { deckFilename, encodeDeckRaster, THRESHOLD_PROFILES } from "../src/lib/scriptorium/threshold.ts";
 import type { Raster } from "../src/lib/scriptorium/types.ts";
@@ -135,4 +135,15 @@ test("dense texture can exceed half a megabyte without shrinking the raster", ()
   assert.ok(heavy.length > 1_000_000, `expected a payload above 1 MB, got ${heavy.length}`);
   assert.equal(jpegFrameSize(heavy).width, 1280);
   assert.equal(jpegFrameSize(heavy).height, 960);
+});
+
+test("the quality ladder reuses one forward transform and matches a single encode", () => {
+  const source = paint(48, 40, "gradient");
+  const encoded = encodeJpegForBudget(source, { min: 1, max: 50_000 });
+  assert.equal(encoded.chroma, "4:4:4");
+  assert.ok(encoded.meanAbs <= 8);
+  assert.ok(encoded.attempts.length >= 1);
+  assert.equal(encoded.attempts.some((attempt) => attempt.accepted), true);
+  const direct = encodeBaselineJpeg(source, encoded.setting);
+  assert.deepEqual(direct, encoded.bytes);
 });

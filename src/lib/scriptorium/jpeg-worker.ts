@@ -16,6 +16,8 @@ port.onmessage = (event) => {
       withinPreferredBudget: encoded.withinPreferredBudget,
       meanAbs: encoded.meanAbs,
       note: encoded.note,
+      forwardMs: encoded.forwardMs,
+      attempts: encoded.attempts,
       bytes,
     }, [bytes.buffer]);
   } catch (error) {

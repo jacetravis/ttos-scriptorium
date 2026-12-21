@@ -320,6 +320,8 @@ export type DeckDelivery = {
   meanAbs: number | null;
   note: string;
   census: import("./canvas-padding.ts").TransparencyCensus | null;
+  jpegForwardMs: number;
+  jpegAttempts: import("./jpeg-baseline.ts").JpegAttempt[];
 };
 
 /** Encodes the already resampled raster. It does not scale, sharpen, or resample again. */
@@ -351,6 +353,8 @@ export async function encodeDeckRaster(
       meanAbs: 0,
       note: "Archival PNG. The corrected raster was not reduced to meet a byte target.",
       census: null,
+      jpegForwardMs: 0,
+      jpegAttempts: [],
     };
   }
   const prepared = prepareOpaquePadding(raster, padding);
@@ -369,6 +373,8 @@ export async function encodeDeckRaster(
       meanAbs: 0,
       note: prepared.note,
       census: prepared.census,
+      jpegForwardMs: 0,
+      jpegAttempts: [],
     };
   }
   const encoded = await encodeJpegOffThread(prepared.raster, profile.budget ? { min: profile.budget[0], max: profile.budget[1] } : null, signal);
@@ -391,6 +397,8 @@ export async function encodeDeckRaster(
     meanAbs: encoded.meanAbs,
     note: disclosed,
     census: prepared.census,
+    jpegForwardMs: encoded.forwardMs,
+    jpegAttempts: encoded.attempts,
   };
 }
 

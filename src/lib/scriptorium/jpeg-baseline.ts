@@ -141,42 +141,52 @@ class Bits {
   }
 }
 
-function dct(spatial: Float64Array): Float64Array {
-  const out = new Float64Array(64);
+function dctInto(spatial: Float64Array, out: Float64Array, tmp: Float64Array): void {
+  for (let y = 0; y < 8; y++) {
+    for (let u = 0; u < 8; u++) {
+      let sum = 0;
+      for (let x = 0; x < 8; x++) sum += spatial[y * 8 + x] * COS[u][x];
+      tmp[y * 8 + u] = sum;
+    }
+  }
   for (let v = 0; v < 8; v++) {
     for (let u = 0; u < 8; u++) {
       let sum = 0;
-      for (let y = 0; y < 8; y++) {
-        for (let x = 0; x < 8; x++) sum += spatial[y * 8 + x] * COS[u][x] * COS[v][y];
-      }
+      for (let y = 0; y < 8; y++) sum += tmp[y * 8 + u] * COS[v][y];
       const cu = u ? 1 : Math.SQRT1_2;
       const cv = v ? 1 : Math.SQRT1_2;
       out[v * 8 + u] = 0.25 * cu * cv * sum;
     }
   }
+}
+
+function dct(spatial: Float64Array): Float64Array {
+  const out = new Float64Array(64);
+  dctInto(spatial, out, new Float64Array(64));
   return out;
 }
 
 function idct(freq: Float64Array): Float64Array {
+  const tmp = new Float64Array(64);
   const out = new Float64Array(64);
+  for (let v = 0; v < 8; v++) {
+    for (let x = 0; x < 8; x++) {
+      let sum = 0;
+      for (let u = 0; u < 8; u++) sum += (u ? 1 : Math.SQRT1_2) * freq[v * 8 + u] * COS[u][x];
+      tmp[v * 8 + x] = sum;
+    }
+  }
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 8; x++) {
       let sum = 0;
-      for (let v = 0; v < 8; v++) {
-        for (let u = 0; u < 8; u++) {
-          const cu = u ? 1 : Math.SQRT1_2;
-          const cv = v ? 1 : Math.SQRT1_2;
-          sum += cu * cv * freq[v * 8 + u] * COS[u][x] * COS[v][y];
-        }
-      }
+      for (let v = 0; v < 8; v++) sum += (v ? 1 : Math.SQRT1_2) * tmp[v * 8 + x] * COS[v][y];
       out[y * 8 + x] = 0.25 * sum;
     }
   }
   return out;
 }
 
-function writeBlock(bits: Bits, spatial: Float64Array, quant: number[], dc: Map<number, Huff>, ac: Map<number, Huff>, prev: number): number {
-  const freq = dct(spatial);
+function codeBlock(bits: Bits, freq: Float64Array, quant: number[], dc: Map<number, Huff>, ac: Map<number, Huff>, prev: number): number {
   const zz = new Array<number>(64);
   for (let i = 0; i < 64; i++) zz[i] = Math.round(freq[ZIGZAG[i]] / quant[ZIGZAG[i]]);
   const diff = zz[0] - prev;
@@ -210,6 +220,10 @@ function writeBlock(bits: Bits, spatial: Float64Array, quant: number[], dc: Map<
     bits.put(eob.code, eob.len);
   }
   return zz[0];
+}
+
+function writeBlock(bits: Bits, spatial: Float64Array, quant: number[], dc: Map<number, Huff>, ac: Map<number, Huff>, prev: number): number {
+  return codeBlock(bits, dct(spatial), quant, dc, ac, prev);
 }
 
 function marker(bytes: number[], type: number, data: number[]) {
@@ -517,6 +531,16 @@ export function contrastEnergy(raster: Raster): number {
   return count ? sum / count : 0;
 }
 
+export type JpegAttempt = {
+  setting: number;
+  encodeMs: number;
+  decodeMs: number;
+  bytes: number;
+  meanAbs: number;
+  held: boolean;
+  accepted: boolean;
+};
+
 export type JpegEncoding = {
   bytes: Uint8Array;
   setting: number;
@@ -524,25 +548,120 @@ export type JpegEncoding = {
   withinPreferredBudget: boolean;
   meanAbs: number;
   note: string;
+  /** Forward color conversion and DCT, done once for the whole ladder. */
+  forwardMs: number;
+  attempts: JpegAttempt[];
 };
 
 const LADDER = [92, 86, 80, 74, 68];
 
+function forwardPlanes(raster: Raster): Float64Array {
+  const mw = Math.ceil(raster.width / 8);
+  const mh = Math.ceil(raster.height / 8);
+  const planes = new Float64Array(mw * mh * 192);
+  const yb = new Float64Array(64);
+  const cb = new Float64Array(64);
+  const cr = new Float64Array(64);
+  const tmp = new Float64Array(64);
+  const freq = new Float64Array(64);
+  const sample = (x: number, y: number, channel: number) => {
+    const xx = Math.min(raster.width - 1, Math.max(0, x));
+    const yy = Math.min(raster.height - 1, Math.max(0, y));
+    return raster.data[(yy * raster.width + xx) * 4 + channel];
+  };
+  let offset = 0;
+  for (let by = 0; by < mh; by++) {
+    for (let bx = 0; bx < mw; bx++) {
+      for (let py = 0; py < 8; py++) {
+        for (let px = 0; px < 8; px++) {
+          const r = sample(bx * 8 + px, by * 8 + py, 0);
+          const g = sample(bx * 8 + px, by * 8 + py, 1);
+          const b = sample(bx * 8 + px, by * 8 + py, 2);
+          const index = py * 8 + px;
+          yb[index] = 0.299 * r + 0.587 * g + 0.114 * b - 128;
+          cb[index] = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b - 128;
+          cr[index] = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b - 128;
+        }
+      }
+      dctInto(yb, freq, tmp);
+      planes.set(freq, offset);
+      offset += 64;
+      dctInto(cb, freq, tmp);
+      planes.set(freq, offset);
+      offset += 64;
+      dctInto(cr, freq, tmp);
+      planes.set(freq, offset);
+      offset += 64;
+    }
+  }
+  return planes;
+}
+
+function jpegHeader(width: number, height: number, qy: number[], qc: number[]): Uint8Array {
+  const out: number[] = [0xff, 0xd8];
+  marker(out, 0xe0, [0x4a, 0x46, 0x49, 0x46, 0, 1, 2, 0, 0, 1, 0, 1, 0, 0]);
+  marker(out, 0xdb, [...quantBytes(qy, 0), ...quantBytes(qc, 1)]);
+  marker(out, 0xc0, [8, height >> 8, height & 255, width >> 8, width & 255, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+  marker(out, 0xc4, [
+    ...dhtBytes(DC_L_BITS, DC_VALS, 0x00),
+    ...dhtBytes(AC_L_BITS, AC_L_VALS, 0x10),
+    ...dhtBytes(DC_C_BITS, DC_VALS, 0x01),
+    ...dhtBytes(AC_C_BITS, AC_C_VALS, 0x11),
+  ]);
+  marker(out, 0xda, [3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+  const header = new Uint8Array(out.length);
+  for (let index = 0; index < out.length; index++) header[index] = out[index];
+  return header;
+}
+
+function encodeFromPlanes(width: number, height: number, planes: Float64Array, quality: number): Uint8Array {
+  const qy = scaleQuant(QY, quality);
+  const qc = scaleQuant(QC, quality);
+  const bits = new Bits();
+  const blocks = Math.ceil(width / 8) * Math.ceil(height / 8);
+  let yDc = 0;
+  let cbDc = 0;
+  let crDc = 0;
+  for (let block = 0; block < blocks; block++) {
+    const origin = block * 192;
+    yDc = codeBlock(bits, planes.subarray(origin, origin + 64), qy, DC_L, AC_L, yDc);
+    cbDc = codeBlock(bits, planes.subarray(origin + 64, origin + 128), qc, DC_C, AC_C, cbDc);
+    crDc = codeBlock(bits, planes.subarray(origin + 128, origin + 192), qc, DC_C, AC_C, crDc);
+  }
+  bits.flush();
+  return concatJpeg(jpegHeader(width, height, qy, qc), bits.scan());
+}
+
 /**
  * Starts at a high encoder setting and steps down only while the preferred byte ceiling is missed
  * and the decoded raster still keeps color and contrast. Dimensions are never changed here.
+ * The forward transform is computed once and reused for every setting.
  */
 export function encodeJpegForBudget(raster: Raster, budget: { min: number; max: number } | null): JpegEncoding {
+  if (raster.width < 1 || raster.height < 1) throw new Error("Cannot encode an empty raster.");
+  for (let i = 3; i < raster.data.length; i += 4) {
+    if (raster.data[i] !== 255) throw new Error("JPEG cannot carry transparency. Nothing was encoded.");
+  }
   const sourceEnergy = contrastEnergy(raster);
+  const forwardStarted = performance.now();
+  const planes = forwardPlanes(raster);
+  const forwardMs = performance.now() - forwardStarted;
   let chosen: JpegEncoding | null = null;
+  const attempts: JpegAttempt[] = [];
   for (const setting of LADDER) {
-    const bytes = encodeBaselineJpeg(raster, setting);
+    const encodeStarted = performance.now();
+    const bytes = encodeFromPlanes(raster.width, raster.height, planes, setting);
+    const encodeMs = performance.now() - encodeStarted;
+    const decodeStarted = performance.now();
     const decoded = decodeBaselineJpeg(bytes);
+    const decodeMs = performance.now() - decodeStarted;
     const meanAbs = meanAbsRgb(raster, decoded);
     const energy = contrastEnergy(decoded);
     const contrastHeld = sourceEnergy < 24 || energy >= sourceEnergy * 0.7;
     const held = meanAbs <= 8 && contrastHeld;
     const over = !!budget && bytes.length > budget.max;
+    const accepted = held && !over;
+    attempts.push({ setting, encodeMs, decodeMs, bytes: bytes.length, meanAbs, held, accepted });
     const note = !budget
       ? `Encoder setting ${setting}, 4:4:4. This is not a visual-quality percentage.`
       : bytes.length < budget.min
@@ -550,12 +669,13 @@ export function encodeJpegForBudget(raster: Raster, budget: { min: number; max: 
         : over
           ? `Preferred byte range was exceeded at setting ${setting} so detail would not be crushed. 4:4:4. Not a visual-quality percentage.`
           : `Encoder setting ${setting}, 4:4:4, inside the preferred byte range. Not a visual-quality percentage.`;
-    const current: JpegEncoding = { bytes, setting, chroma: "4:4:4", withinPreferredBudget: !budget || bytes.length <= budget.max, meanAbs, note };
     if (!held) break;
-    chosen = current;
+    chosen = { bytes, setting, chroma: "4:4:4", withinPreferredBudget: !budget || bytes.length <= budget.max, meanAbs, note, forwardMs, attempts };
     if (!over) break;
   }
   if (!chosen) throw new Error("JPEG encoding did not preserve the corrected raster. Nothing was substituted.");
   if (budget && chosen.bytes.length > budget.max) chosen.withinPreferredBudget = false;
+  chosen.attempts = attempts;
+  chosen.forwardMs = forwardMs;
   return chosen;
 }
