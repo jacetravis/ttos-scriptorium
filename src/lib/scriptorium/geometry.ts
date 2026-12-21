@@ -92,6 +92,41 @@ export function quadIssues(q: Quad | null): string[] {
  * in the image (smallest y), then `turns` extra quarter-turns. This is not
  * “smallest x+y”.
  */
+/**
+ * Fourth corner from the other three. Parallelogram is unique.
+ * The circle pair is triangulation: each new edge copies the length of the
+ * opposite known edge. The caller keeps a result only when the photograph supports it.
+ */
+export function completeMissingCorner(quad: Quad, index: 0 | 1 | 2 | 3): { parallelogram: Point; triangulated: Point | null } | null {
+  if (quadIssues(quad).length) return null;
+  const opposite = quad[(index + 2) % 4];
+  const prev = quad[(index + 3) % 4];
+  const next = quad[(index + 1) % 4];
+  const parallelogram = { x: prev.x + next.x - opposite.x, y: prev.y + next.y - opposite.y };
+  const radiusPrev = dist(opposite, next);
+  const radiusNext = dist(opposite, prev);
+  const triangulated = circleIntersection(prev, radiusPrev, next, radiusNext, opposite);
+  return { parallelogram, triangulated };
+}
+
+function circleIntersection(c1: Point, r1: number, c2: Point, r2: number, awayFrom: Point): Point | null {
+  const dx = c2.x - c1.x;
+  const dy = c2.y - c1.y;
+  const d = Math.hypot(dx, dy);
+  if (!(d > 1e-6) || d > r1 + r2 || d < Math.abs(r1 - r2)) return null;
+  const a = (r1 * r1 - r2 * r2 + d * d) / (2 * d);
+  const h2 = r1 * r1 - a * a;
+  if (h2 < 0) return null;
+  const h = Math.sqrt(h2);
+  const mx = c1.x + (a * dx) / d;
+  const my = c1.y + (a * dy) / d;
+  const rx = (-dy * h) / d;
+  const ry = (dx * h) / d;
+  const p1 = { x: mx + rx, y: my + ry };
+  const p2 = { x: mx - rx, y: my - ry };
+  return dist(p1, awayFrom) >= dist(p2, awayFrom) ? p1 : p2;
+}
+
 export function canonicalizeQuad(points: Point[], turns: 0 | 1 | 2 | 3 = 0): Quad | null {
   if (points.length !== 4) return null;
   if (points.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y))) return null;

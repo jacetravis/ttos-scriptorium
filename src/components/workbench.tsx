@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { AutomaticShell, ModeChoice } from "./automatic-shell.tsx";
-import { StudioShell } from "./studio-shell.tsx";
+import { AutomaticShell } from "./automatic-shell.tsx";
 import { PreviewPlate } from "@/components/viewport.tsx";
 import { complementaryCoverage } from "@/lib/scriptorium/layers.ts";
 import { aspectIsUsable } from "@/lib/scriptorium/geometry.ts";
@@ -9,6 +8,7 @@ import { detectionStale, geometryStale, useScriptorium } from "@/lib/scriptorium
 import type { EdgeId } from "@/lib/scriptorium/types.ts";
 import { EDGE_IDS } from "@/lib/scriptorium/types.ts";
 import { SCRIPTORIUM_VERSION, releaseLabel } from "@/lib/scriptorium/release.ts";
+import { LIBRARY_ACCEPT, PHOTO_ACCEPT } from "@/lib/scriptorium/import-sources.ts";
 
 const GATE_NAME: Record<string, string> = {
   "geometry-valid": "Boundary",
@@ -20,14 +20,11 @@ const GATE_NAME: Record<string, string> = {
 };
 
 export function Workbench() {
-  const mode = useScriptorium((state) => state.mode);
   const restored = useScriptorium((state) => state.restored);
   const boot = useScriptorium((state) => state.boot);
   useEffect(() => { if (!restored) void boot(); }, [restored, boot]);
   if (!restored) return <main className="ss-shell" data-busy="true"><p role="status">Opening workspace…</p><p className="ss-version" data-release={SCRIPTORIUM_VERSION}>{releaseLabel()}</p></main>;
-  if (mode === "automatic") return <AutomaticShell />;
-  if (mode === "choose") return <ModeChoice />;
-  return <StudioShell slots={{collect:<ImportPanel/>,calibrate:<CalibratePanel/>,analyze:<AnalyzePanel/>,review:<ReviewPanel/>,prepare:<FinalizePanel/>,download:<ExportPanel/>}}/>;
+  return <AutomaticShell />;
 }
 
 function ImportPanel() {
@@ -42,11 +39,11 @@ function ImportPanel() {
       <h2 className="font-display text-xl">Originals</h2>
       <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={importVisionConsent} onChange={e=>setImportVisionConsent(e.target.checked)}/> Allow Grok to receive a reduced thumbnail for geometric proposals (optional)</label>
       <label className="work-button text-center">
-        Import images
+        Import images or a zip
         <input
           className="sr-only"
           type="file"
-          accept="image/*"
+          accept={PHOTO_ACCEPT}
           multiple
           onChange={(event) => {
             const files = [...(event.target.files ?? [])];
@@ -60,7 +57,7 @@ function ImportPanel() {
         <input
           className="sr-only"
           type="file"
-          accept="image/*"
+          accept={LIBRARY_ACCEPT}
           multiple
           onChange={(event) => {
             const files = [...(event.target.files ?? [])];
@@ -87,7 +84,7 @@ function ImportPanel() {
         ))}
       </ul>
       {!batch.sources.length ? (
-        <p className="text-sm text-muted">PNG, JPEG, or WebP. Each file is hashed and kept as the only pixel source.</p>
+        <p className="text-sm text-muted">JPEG, PNG, or WebP, or a zip that contains them. Each photograph is hashed and kept as the only pixel source.</p>
       ) : null}
     </section>
   );
@@ -349,7 +346,7 @@ function AnalyzePanel() {
           checked={batch.earlyStop}
           onChange={(event) => setPasses(batch.passesRequested, event.target.checked)}
         />
-        Early stop for single-boundary analysis only; multi-boundary analysis runs the requested passes
+        Early stop when edge support and corners settle. This includes more than one boundary. It does not lower a threshold.
       </label>
       {detectionStale(batch, draft) ? <p className="text-sm text-brass">Detection settings changed. Run analysis before freezing.</p> : null}
       <button type="button" className="work-button stage-on" disabled={analyzing} onClick={() => void runAnalysis()}>Run analysis</button>
@@ -603,7 +600,7 @@ function ExportPanel() {
       <PreviewPlate />
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={originalsToo} onChange={(event) => setOriginalsToo(event.target.checked)} />
-        Include the original files in the archive
+        Include the original files. A deck or image collection also adds a review ledger.
       </label>
       {batch.exports.length ? (
         <ul className="text-sm text-muted">

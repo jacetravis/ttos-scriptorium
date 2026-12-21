@@ -5,11 +5,15 @@ import { decodeOriginal } from './decode.ts';
 import { decodeStraightPng } from './png-straight.ts';
 import { compatibilityNote, collectionDeliveryDecision, deckFilename, encodeDeckRaster, formatBytes, planArchiveSplits, summarizeDeliveries, thresholdProfile, TTOS_CURRENT, type DeckDelivery, type DeliveryStat } from './threshold.ts';
 import { NEUTRAL_PADDING_HEX } from './canvas-padding.ts';
-import { cardsCsv, neutralDeckSettings, partitionCollection, reliquaryCardRow, reliquaryEntryName, type ReliquaryLayout } from './reliquary.ts';
-import type { ExportResult, FrozenPlan } from './types.ts';
+import { cardsCsv, neutralDeckSettings, partitionCollection, reliquaryCardRow, reliquaryEntryName, reliquaryStructureIssues, type ReliquaryLayout } from './reliquary.ts';
+import { buildReviewPack, reviewBlockers, reviewPackActive, reviewRecordsFromBatch, type ReviewOutput } from './review-ledger.ts';
+import { autonomousArchiveFiles } from './autonomous-diagnostic.ts';
+export { reviewPackActive };
+import type { AutoMetrics } from './auto-prepare.ts';
+import type { BatchState, ExportResult, FrozenPlan } from './types.ts';
 
 export type ExportSourceInfo={id:string;filename:string;sha256:string;profileId:string|null;profileRevisionId:string|null;profileName:string|null};
-export type BatchExportRequest={plan:FrozenPlan;sources:ExportSourceInfo[];includeOriginals:boolean;packageMode?:'studio'|'deck'|'future'|'current'|'reliquary';sharedBackSourceId?:string|null;cardOrder?:string[];readBytes:(id:string)=>Promise<ArrayBuffer>;signal:AbortSignal;assertCurrent:()=>void;progress:(completed:number,total:number,detail:string)=>void};
+export type BatchExportRequest={plan:FrozenPlan;sources:ExportSourceInfo[];includeOriginals:boolean;packageMode?:'studio'|'deck'|'future'|'current'|'reliquary';sharedBackSourceId?:string|null;cardOrder?:string[];readBytes:(id:string)=>Promise<ArrayBuffer>;readRaster?:(id:string)=>Promise<{width:number;height:number;data:Uint8ClampedArray}|null>;signal:AbortSignal;assertCurrent:()=>void;progress:(completed:number,total:number,detail:string)=>void;review?:{batch:BatchState;metrics:AutoMetrics|null}|null};
 export type BatchExportResult={stage:StagedArchive;blob:Blob;outputs:ExportResult[];resamples:number;deliveryNote:string|null;diagnostic:Uint8Array|null;importerCompatible:boolean|null};
 export type DeliveryRecord=Omit<DeckDelivery,'bytes'>&{byteLength:number};
 
@@ -31,7 +35,7 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
   const packageMode=req.packageMode==='current'?'current':req.packageMode==='reliquary'?'reliquary':req.packageMode==='future'||req.packageMode==='deck'?'future':'studio';
   const imagePackage=packageMode!=='studio';
   const deliveries:DeliveryRecord[]=[];
-  const staged:Array<DeliveryRecord&{sourceId:string;role:'card-face'|'shared-back'|'collection';faceNumber:number|null;basename:string}>=[];
+  const staged:Array<DeliveryRecord&{sourceId:string;role:'card-face'|'shared-back'|'collection';faceNumber:number|null;basename:string;filename:string}>=[];
   let resamples=0,completed=0,order=0,unpacked=0;
   const collectionIds=req.plan.sources.map(source=>source.sourceId);
   const layout:ReliquaryLayout|null=packageMode==='reliquary'?partitionCollection(collectionIds,req.cardOrder??req.plan.outputPolicy?.cardOrder??[],req.sharedBackSourceId??req.plan.outputPolicy?.sharedBackSourceId??null):null;
@@ -53,7 +57,8 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       const bytes=await req.readBytes(item.sourceId);guard();
       const actual=await sha256Hex(bytes);guard();
       if(actual!==item.sha256||actual!==info.sha256)throw new Error(`Original checksum mismatch: ${info.filename}`);
-      const decoded=await decodeOriginal(bytes);guard();
+      const cached=req.readRaster?await req.readRaster(item.sourceId):null;
+      const decoded=cached?{raster:cached}:await decodeOriginal(bytes);guard();
       order+=1;
       if(imagePackage)req.progress(completed,req.plan.sources.length,`Encoding image ${order} of ${req.plan.sources.length}`);
       const count=await runSource({planId:req.plan.id,decision:req.plan.decision,item,filename:info.filename,raster:decoded.raster},async output=>{
@@ -78,7 +83,9 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         outputs.push({planId:req.plan.id,sourceId:item.sourceId,role:'corrected-master',filename,width:record.width,height:record.height,sha256:record.sha256,status:'verified',uncertain:item.uncertain||req.plan.decision==='best-effort',warnings:[record.note],originX:0,originY:0});
       },req.signal);
       guard();if(count!==1)throw new Error(`Unexpected resample count for ${info.filename}`);resamples+=count;
-      if(!imagePackage&&req.includeOriginals){const filename=claimArchivePath(paths,`originals/${info.filename.replace(/[/\\]/g,'_')}`);await stage.zip.add(filename,new Uint8Array(bytes));originalEntries.push({sourceId:item.sourceId,filename,sha256:actual});}
+      // Originals are never written into the diagnostic archive. Record a reference for the separate uploaded zip.
+      const refName=`uploaded-zip/${info.filename.replace(/[/\\]/g,'_')}`;
+      originalEntries.push({sourceId:item.sourceId,filename:refName,sha256:actual});
       completed++;req.progress(completed,req.plan.sources.length,`Staged ${info.filename}`);
       }catch(error){
         if(error instanceof Error&&error.name==='AbortError')throw error;
@@ -102,6 +109,8 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         guard();
         await stage.zip.add(claimArchivePath(paths,'cards.csv'),new TextEncoder().encode(csv));
         await json('deck.json',deck);
+        const structure = reliquaryStructureIssues(['cards.csv', 'deck.json', ...staged.map((item) => item.filename)]);
+        if (faces.length && structure.length) throw new Error(`The deck archive is not importable. ${structure.join(' ')}`);
       }
       const profile=thresholdProfile(req.plan.outputPolicy?.fidelity==='threshold'?req.plan.outputPolicy.thresholdProfile:'standard');
       const paddingPolicy=req.plan.outputPolicy?.thresholdPadding==='color'||req.plan.outputPolicy?.thresholdPadding==='preserve'?req.plan.outputPolicy.thresholdPadding:'neutral';
@@ -199,6 +208,29 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       const manifest={application:'The Scriptorium',schema:'scriptorium-export/1',planId:req.plan.id,decision:req.plan.decision,fullyValidated:req.plan.decision==='strict'&&req.plan.waivedGates.length===0&&outputs.every(o=>o.status==='verified'&&!o.uncertain),resamples,staging:stage.kind,outputs,originals:originalEntries};
       const quality={application:'The Scriptorium',planId:req.plan.id,decision:req.plan.decision,waivedGates:req.plan.waivedGates,authorizedOmissions:req.plan.authorizedOmissions??[],proportions,proportionsNote:'Estimated proportions are disclosed here. They are not a geometric failure and do not by themselves set uncertain or fullyValidated.',outputPolicy:req.plan.outputPolicy??null,placement:req.plan.sources.map(s=>({sourceId:s.sourceId,canvas:s.canvas,outputPlacement:s.outputPlacement??null,outputScale:s.outputScale??null,nativeExtent:s.nativeExtent??null})),actualCompletedFinalResamples:resamples,sourceHashes:req.plan.sources.map(s=>({sourceId:s.sourceId,sha256:s.sha256})),outputs:details,...(thresholdEdition?{thresholdEdition}:{})};
       await json('manifest.json',manifest);await json('quality-report.json',quality);await json('frozen-plan.json',{...req.plan,sourceProfiles:req.sources});
+    }
+    if(reviewPackActive(imagePackage,false)){
+      const reviewOutputs:ReviewOutput[]=staged.map(item=>({sourceId:item.sourceId,path:item.filename,sha256:item.sha256,format:item.format,width:item.width,height:item.height,bytes:item.byteLength,meanAbs:item.meanAbs,note:item.note,census:item.census??null,encoderSetting:item.encoderSetting,chroma:item.chroma,role:item.role,faceNumber:item.faceNumber}));
+      const facts=req.review?{records:reviewRecordsFromBatch(req.review.batch),blockers:reviewBlockers(req.review.batch),metrics:req.review.metrics,stopReport:req.review.batch.stopReport}:{records:[],blockers:[],metrics:null,stopReport:null};
+      const pack=buildReviewPack({include:true,plan:req.plan,records:facts.records,metrics:facts.metrics,blockers:facts.blockers,outputs:reviewOutputs,originals:originalEntries.map(item=>({sourceId:item.sourceId,path:item.filename,sha256:item.sha256})),stopReport:facts.stopReport});
+      for(const file of pack){
+        if(paths.has(file.path.toLowerCase()))throw new Error(`Review path collides with a deck file: ${file.path}`);
+        paths.add(file.path.toLowerCase());
+        guard();
+        await stage.zip.add(file.path,file.bytes);
+      }
+      const autonomous=await autonomousArchiveFiles({
+        metrics:req.review?.metrics??null,
+        batch:req.review?.batch??null,
+        plan:req.plan,
+        outputs:staged.map(item=>({sourceId:item.sourceId,path:item.filename,sha256:item.sha256,bytes:item.byteLength})),
+      });
+      for(const file of autonomous){
+        if(paths.has(file.path.toLowerCase()))throw new Error(`Autonomous path collides: ${file.path}`);
+        paths.add(file.path.toLowerCase());
+        guard();
+        await stage.zip.add(file.path,file.bytes);
+      }
     }
     guard();await stage.zip.finish();guard();const blob=await stage.file();guard();
     return {stage,blob,outputs,resamples,deliveryNote,diagnostic,importerCompatible};

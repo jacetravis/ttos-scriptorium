@@ -29,12 +29,17 @@ export function readiness(f:Flow):{label:string;ready:number|null;total:number} 
  return {label:`${f.resolved} of ${f.included} ready`,ready:f.resolved,total:f.included};
 }
 export function validRatio(w:string,h:string):boolean { const a=Number(w),b=Number(h);return Number.isFinite(a)&&Number.isFinite(b)&&a>0&&b>0&&Number.isFinite(a/b)&&a/b>0; }
-export const gateLabels:Record<string,string>={'geometry-valid':'Boundary needs attention','aspect-set':'Object proportions needed','card-shape':'Object proportions needed','mapping-valid':'Perspective mapping needs attention','coverage':'Source coverage needs attention','edge-support':'Weak boundary evidence','evidence':'Insufficient evidence','boundary-count':'Expected boundaries missing or uncertain','independent-angle':'Boundary alignment needs attention','output-invalid':'Output geometry unavailable','required-missing':'Required boundary missing','unresolved':'Needs inspection'};
-export function gateLabel(id:string):string{return Object.prototype.hasOwnProperty.call(gateLabels,id)?gateLabels[id]:'Additional validation needed';}
+export const gateLabels:Record<string,string>={'geometry-valid':'Boundary needs attention','aspect-set':'Object proportions needed','card-shape':'Object proportions needed','mapping-valid':'Perspective mapping needs attention','coverage':'Source coverage needs attention','edge-support':'Weak boundary evidence','evidence':'Insufficient evidence','boundary-count':'Expected boundaries missing or uncertain','independent-angle':'Boundary alignment needs attention','margin':'Inner margin needs attention','angle':'Boundary alignment needs attention','aspect-relation':'Inner proportions need attention','output-invalid':'Output geometry unavailable','required-missing':'Required boundary missing','support-unavailable':'A required boundary was not measured','layer-unavailable':'A layer is missing geometry','review':'Additional review hold','unresolved':'Needs inspection'};
+export function gateLabel(id:string):string{
+  if(Object.prototype.hasOwnProperty.call(gateLabels,id))return gateLabels[id];
+  const head=id.split(':')[0];
+  if(head&&Object.prototype.hasOwnProperty.call(gateLabels,head))return gateLabels[head];
+  return 'Additional validation needed';
+}
 /** Redacted report: no raw notes, file names, IDs, source bytes, credentials, URLs or image pixels. */
 export function diagnosticReport(input:{build:string;stage:StudioStage;counts:{total:number;included:number;resolved:number;review:number;invalid:number;excluded:number};stale:boolean;busy:boolean;passes:number;completed:number;groups:{gate:string;count:number}[];measurements:{boundaryCount:number;measured:boolean;support:number[];gateIds:string[]}[]}) {
  const knownBuild=/^[0-9a-f]{7,40}$/i.test(input.build)?input.build:'unknown';
- const safeGate=(id:string)=>Object.prototype.hasOwnProperty.call(gateLabels,id)?id:'other';
+ const safeGate=(id:string)=>Object.prototype.hasOwnProperty.call(gateLabels,id)?id:(()=>{const head=id.split(':')[0];return head&&Object.prototype.hasOwnProperty.call(gateLabels,head)?head:'other';})();
  const number=(n:number)=>Number.isFinite(n)?n:null;
  return {schema:'scriptorium-diagnostics/1',build:knownBuild,stage:input.stage,stale:input.stale,busy:input.busy,counts:Object.fromEntries(Object.entries(input.counts).filter(([k])=>['total','included','resolved','review','invalid','excluded'].includes(k)).map(([k,v])=>[k,number(v)])),passesRequested:number(input.passes),passesCompleted:number(input.completed),groups:input.groups.map(g=>({gate:safeGate(g.gate),count:number(g.count)})),measurements:input.measurements.map(m=>({boundaryCount:number(m.boundaryCount),measured:m.measured,support:m.measured?m.support.map(number):[],gates:m.gateIds.map(safeGate)}))};
 }

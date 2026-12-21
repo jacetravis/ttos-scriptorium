@@ -18,21 +18,21 @@ test("legacy v1 migrates to four parts and the guard agrees", () => {
   assert.ok(legacy);
   assert.ok(current);
   assert.deepEqual(legacy, { major: 1, minor: 0, patch: 0, revision: 0 });
-  assert.equal(formatRelease(current), "1.0.0.1");
-  assert.equal(SCRIPTORIUM_VERSION, "1.0.0.1");
+  assert.equal(formatRelease(current), "1.0.0.7");
+  assert.equal(SCRIPTORIUM_VERSION, "1.0.0.7");
   assert.equal(compareRelease(legacy, current), -1);
   assert.equal(compareRelease(current, current), 0);
-  assert.equal(guardCompare(guardParse("1"), guardParse("1.0.0.1")), -1);
+  assert.equal(guardCompare(guardParse("1"), guardParse("1.0.0.2")), -1);
   assert.equal(guardParse("1.2"), null);
   assert.equal(parseRelease("01.0.0.1"), null);
 });
 
 test("the label uses a real sha only and marks a dirty local build", () => {
-  assert.equal(releaseIdentity({ sha: "", dirty: false }).label, "v1.0.0.1");
-  assert.equal(releaseIdentity({ sha: "latest", dirty: false }).label, "v1.0.0.1");
-  assert.equal(releaseIdentity({ sha: "bbba1f84daa3552a8808d87fd1bce150fee9e76a", dirty: false }).label, "v1.0.0.1 · bbba1f8");
-  assert.equal(releaseIdentity({ sha: "bbba1f84daa3552a8808d87fd1bce150fee9e76a", dirty: true }).label, "v1.0.0.1 · bbba1f8 · local");
-  assert.equal(releaseLabel().startsWith("v1.0.0.1"), true);
+  assert.equal(releaseIdentity({ sha: "", dirty: false }).label, "v1.0.0.7");
+  assert.equal(releaseIdentity({ sha: "latest", dirty: false }).label, "v1.0.0.7");
+  assert.equal(releaseIdentity({ sha: "bbba1f84daa3552a8808d87fd1bce150fee9e76a", dirty: false }).label, "v1.0.0.7 · bbba1f8");
+  assert.equal(releaseIdentity({ sha: "bbba1f84daa3552a8808d87fd1bce150fee9e76a", dirty: true }).label, "v1.0.0.7 · bbba1f8 · local");
+  assert.equal(releaseLabel().startsWith("v1.0.0.7"), true);
   assert.equal(releaseLabel().includes("undefined"), false);
 });
 

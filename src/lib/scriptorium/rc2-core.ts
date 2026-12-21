@@ -44,6 +44,14 @@ export function matchSlots(slots:Slot[],observations:Observation[],tolerance=.06
   const accepted=new Map<string,string>();for(const slot of s){const id=winners[0]?.get(slot.id);if(id&&winners.every(m=>m.get(slot.id)===id))accepted.set(slot.id,id);}return accepted;
 }
 export type ReviewIssue={id:string;kind:'output-invalid'|'support-unavailable'|'review'|'layer-unavailable';detail:string;layerId?:string;partition?:boolean};
+export function reviewGateId(issueId: string, kind: string): string {
+  const tail = issueId.split(":").slice(1);
+  if (tail[0] === "margin" || tail[0] === "angle" || tail[0] === "aspect-relation") return tail[0];
+  if (tail[0] === "layer") return kind;
+  const last = tail.at(-1) ?? "";
+  if (last === "missing" || last === "missing-definition" || last === "inference" || !last) return kind;
+  return last;
+}
 export function decideRelease(issues:ReviewIssue[],decision:'strict'|'best-effort',allowOmissions=false):{ok:boolean;blocked:ReviewIssue[];waived:ReviewIssue[];omitted:string[]}{
   const blocked:ReviewIssue[]=[],waived:ReviewIssue[]=[],omitted:string[]=[];
   for(const i of issues){if(decision==='strict'||i.kind==='output-invalid'||(i.kind==='layer-unavailable'&&(!allowOmissions||i.partition||!i.layerId)))blocked.push(i);else{waived.push(i);if(i.kind==='layer-unavailable'&&i.layerId)omitted.push(i.layerId);}}

@@ -5,7 +5,7 @@
  * not a version advertised by a later server file.
  */
 
-export const SCRIPTORIUM_VERSION = "1.0.0.1";
+export const SCRIPTORIUM_VERSION = "1.0.0.7";
 
 export type ReleaseParts = {
   major: number;

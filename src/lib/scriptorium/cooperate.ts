@@ -361,6 +361,47 @@ export function predictInset(outer: Quad, margins: MarginFractions): Quad | null
   return quadIssues(quad).length ? null : quad;
 }
 
+/**
+ * Move a nested boundary toward the reference inset, but keep it only when the
+ * original pixels still measure that edge. A failed measurement is discarded.
+ */
+export function recoverRelationQuad(input: {
+  raster: Raster;
+  outer: Quad;
+  current: Quad | null;
+  margins: MarginFractions;
+  sensitivity: number;
+  reach?: number;
+}): Quad | null {
+  const predicted = predictInset(input.outer, input.margins);
+  if (!predicted || quadIssues(predicted).length) return null;
+  const reach = input.reach ?? 8;
+  const snapped = snapQuadToRidges(input.raster, predicted, input.sensitivity, reach) ?? predicted;
+  if (quadIssues(snapped).length) return null;
+  const measured = measureEdges(input.raster, snapped, input.sensitivity, reach);
+  const minSupport = Math.min(...measured.support);
+  const residual = measured.residualPx.reduce((sum, value) => sum + value, 0) / 4;
+  if (minSupport < 0.34 || residual > 6) return null;
+  const relation = relateQuads(input.outer, snapped);
+  if (relation.containment !== "contains" && relation.containment !== "inside") return null;
+  const nextMargins = marginFractions(input.outer, snapped);
+  if (!nextMargins) return null;
+  if (input.current && !quadIssues(input.current).length) {
+    const currentMargins = marginFractions(input.outer, input.current);
+    if (currentMargins) {
+      const distance = (margins: MarginFractions) =>
+        Math.max(
+          Math.abs(margins.top - input.margins.top),
+          Math.abs(margins.right - input.margins.right),
+          Math.abs(margins.bottom - input.margins.bottom),
+          Math.abs(margins.left - input.margins.left),
+        );
+      if (distance(nextMargins) >= distance(currentMargins) - 1e-4) return null;
+    }
+  }
+  return snapped;
+}
+
 function medianOf(values: number[]): number {
   if (!values.length) return 0;
   const sorted = values.slice().sort((a, b) => a - b);

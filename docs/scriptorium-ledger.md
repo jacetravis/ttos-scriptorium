@@ -272,6 +272,22 @@ The published app stayed on “Opening workspace…” because restoration decod
 
 A photograph larger than 18 megapixels is refused from its JPEG or PNG header, before a bitmap is created. Creating that bitmap was closing the page and leaving a black screen. The photo chooser now asks for any image, not a narrow type list, and it no longer forces the camera. Each photograph is announced as it is read.
 
+## Strong outlines, 1.0.0.2
+
+A perfect outer score was landing in Needs attention because the filmstrip Ready filter is still the strict check. An inner review hold does not mean the outer edge was weak. Fully automated preparation now freezes a recorded best-effort plan only when every included outer edge is at least 0.90 and the remaining issues are review holds. A weak outer edge, a failed primary edge measurement, invalid output geometry, or a mandatory failure still blocks the whole collection. Nothing is omitted unless the user chooses Set aside the weak outlines. That choice is written down and finishes the rest from measurements already made. It does not start another full search and it does not lower a threshold.
+
+Changing the output size rebuilds that same decision. It does not silently turn a best-effort plan back into a strict one.
+
+Analysis depth keeps early stop on, including when more than one boundary is expected. Extra passes stop when edge support and corners settle. The acceptance numbers are unchanged. Search still uses a long edge of 1200 and the worker receives that reduced raster. One final resample still happens only at export.
+
+The original phone photographs were not in this workspace, so that 81-image batch was not remeasured.
+
+Review no longer shows step numbers or a strip of photograph numbers. Findings sit with the photograph filter. Full screen, the measurement, Evidence, Pan, Fit, and Cancel sit together under the photograph. The analysis meter sits above the photograph. The version stays in the footer only.
+
+The user can finish a best-effort plan without omitting a photograph. A weak edge is recorded and the measured corners are kept. Thresholds are not lowered and no boundary is invented. Choosing to measure unresolved photographs again runs detection only on photographs that are not ready for export. A shared card back is chosen from thumbnails, not a filename list.
+
+Review on a phone no longer prints step numbers or a strip of photograph numbers. Collect through Export stay in order. Findings sits with All, Ready, and Needs attention. Full screen, the measurement line, Evidence, Pan, Fit, and Cancel analysis sit in one bar under the photograph. While originals are being analyzed, that progress is the strip directly above the photograph. The footer status is quieter. Ready is still the strict check. Nothing about a score, a threshold, or a release decision changed.
+
 
 
 

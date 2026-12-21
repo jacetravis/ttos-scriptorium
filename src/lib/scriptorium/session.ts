@@ -17,4 +17,6 @@ export function sessionSet(key:string,value:unknown):Promise<void>{return mutati
 export function sessionDelete(key:string):Promise<void>{return mutation(()=>transaction<void>('readwrite',(store,done)=>{store.delete(key);done(undefined);}));}
 export async function sessionKeys():Promise<string[]>{if(typeof indexedDB==='undefined')return [];await queue;return transaction<string[]>('readonly',(store,done)=>{const req=store.getAllKeys();req.onsuccess=()=>done(req.result.map(String));});}
 export function workspaceStorageKeys(keys:string[]):string[]{return keys.filter(key=>key==='ledger'||['bytes:','profile:','cache:','vision:'].some(prefix=>key.startsWith(prefix)));}
+/** Removed after a diagnostic archive is already a delivered blob. */
+export function deliveredOriginalKeys(sourceIds:string[]):string[]{return ['ledger',...sourceIds.map(id=>`bytes:${id}`)];}
 export function deleteWorkspaceStorage():Promise<string[]>{return mutation(()=>transaction<string[]>('readwrite',(store,done)=>{const req=store.getAllKeys();req.onsuccess=()=>{const keys=workspaceStorageKeys(req.result.map(String));for(const key of keys)store.delete(key);done(keys);};}));}

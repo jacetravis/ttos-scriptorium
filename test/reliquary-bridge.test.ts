@@ -20,6 +20,7 @@ import {
   partitionCollection,
   reliquaryCardRow,
   reliquaryEntryName,
+  reliquaryStructureIssues,
   stridePreview,
   type ReliquaryCard,
 } from "../src/lib/scriptorium/reliquary.ts";
@@ -47,6 +48,12 @@ function paint(width: number, height: number, red: number, transparent = false):
 function ids(count: number): string[] {
   return Array.from({ length: count }, (_, index) => `source-${String(index + 1).padStart(3, "0")}`);
 }
+
+test("a Reliquary archive is named only when deck.json, cards.csv, and images/ are present", () => {
+  assert.deepEqual(reliquaryStructureIssues(["cards.csv", "deck.json", "images/card-001.jpg"]), []);
+  assert.deepEqual(reliquaryStructureIssues(["cards.csv", "deck.json"]), ["images/ is missing."]);
+  assert.ok(reliquaryStructureIssues(["images/card-001.jpg"]).includes("deck.json is missing."));
+});
 
 type Built = {
   bytes: Uint8Array;

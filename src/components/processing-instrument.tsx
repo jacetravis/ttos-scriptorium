@@ -37,6 +37,7 @@ export function ProcessingInstrument({
   sourceIndex = 0,
   sourceTotal = 0,
   attempts = 0,
+  plain = false,
 }: {
   stage: PrepStage;
   fraction: number;
@@ -52,6 +53,8 @@ export function ProcessingInstrument({
   sourceIndex?: number;
   sourceTotal?: number;
   attempts?: number;
+  /** Ordinary path. Counts only. Stage names stay off the caption. */
+  plain?: boolean;
 }) {
   const [motion, setMotion] = useState<"static" | "animated">("animated");
   const rawId = useId().replace(/:/g, "");
@@ -119,7 +122,7 @@ export function ProcessingInstrument({
           <rect className="ss-vignette" x="28" y="24" width="304" height="202" rx="12" style={{ fill: `url(#${vig})` }} />
           <rect className="ss-scan" x="28" y="24" width="304" height="202" rx="12" style={{ fill: `url(#${scan})` }} />
           <ellipse className="ss-sheen" cx="180" cy="36" rx="100" ry="12" style={{ fill: `url(#${sheen})` }} />
-          <text className="ss-mode" x="40" y="42">{SCENE_WORD[scene]}</text>
+          <text className="ss-mode" x="40" y="42">{plain ? "" : SCENE_WORD[scene]}</text>
           <rect className="ss-frame" x="34" y="48" width="292" height="108" rx="8" />
           <g clipPath={`url(#${plot})`} filter={`url(#${glow})`}>
             {scene === "discover" && <Discover fraction={fraction} />}
@@ -133,20 +136,29 @@ export function ProcessingInstrument({
         </svg>
       </div>
       <div className="ss-readout" aria-label="Preparation telemetry">
-        <span>SOURCE {pad(sourceIndex)} / {pad(sourceTotal)}</span>
-        <span>PASS {pad(pass)}</span>
-        <span>EXAMINED {pad(examined)}</span>
-        <span>RESOLVED {pad(resolved)}</span>
-        <span>RECOVERY {pad(recovery)}</span>
-        <span>ATTEMPTS {pad(attempts)}</span>
-        <span>OVERALL {indeterminate ? "—" : `${String(percent).padStart(3, "0")}%`}</span>
+        {plain ? (
+          <>
+            <span>{sourceTotal ? `${pad(sourceIndex)} of ${pad(sourceTotal)}` : "Measuring"}</span>
+            <span>{indeterminate ? "Working" : `${percent}%`}</span>
+          </>
+        ) : (
+          <>
+            <span>SOURCE {pad(sourceIndex)} / {pad(sourceTotal)}</span>
+            <span>PASS {pad(pass)}</span>
+            <span>EXAMINED {pad(examined)}</span>
+            <span>RESOLVED {pad(resolved)}</span>
+            <span>RECOVERY {pad(recovery)}</span>
+            <span>ATTEMPTS {pad(attempts)}</span>
+            <span>OVERALL {indeterminate ? "—" : `${String(percent).padStart(3, "0")}%`}</span>
+          </>
+        )}
       </div>
       <figcaption>
         <div className={`ss-progress ${indeterminate ? "ss-indeterminate" : ""}`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={indeterminate ? undefined : percent} aria-valuetext={label}>
           <span style={indeterminate ? undefined : { width: `${percent}%` }} />
         </div>
         <strong>{label || "Working"}</strong>
-        <small className="ss-stage-fraction">{scene} · {indeterminate ? "measuring" : `${stagePercent}% of this stage`}</small>
+        {plain ? null : <small className="ss-stage-fraction">{scene} · {indeterminate ? "measuring" : `${stagePercent}% of this stage`}</small>}
       </figcaption>
     </figure>
   );

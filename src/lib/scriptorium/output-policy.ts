@@ -72,6 +72,19 @@ export function defaultOutputPolicy(): OutputPolicy {
   };
 }
 
+/** The only archive this session writes. Originals and the review ledger are included. Detection is unchanged. */
+export function diagnosticOutputPolicy(): OutputPolicy {
+  return normalizeOutputPolicy({
+    fidelity: "threshold",
+    thresholdProfile: "standard",
+    dimensions: "grouped",
+    package: "reliquary",
+    includeOriginals: true,
+    filename: "scriptorium-diagnostic.zip",
+    thresholdPadding: "neutral",
+  });
+}
+
 export function normalizeOutputPolicy(value: (Partial<Omit<OutputPolicy, "package">> & { package?: ArchivePackage | "deck" }) | null | undefined): OutputPolicy {
   const base = defaultOutputPolicy();
   if (!value) return base;
@@ -383,15 +396,14 @@ function box(item: { sourceId: string; width: number; height: number }, contentW
 }
 
 function fitGroup(items: Array<{ sourceId: string; width: number; height: number; aspect: number }>, group: string): PlannedOutput[] {
-  const commonW = Math.min(...items.map((item) => item.width));
-  const commonH = Math.min(...items.map((item) => item.height));
+  const commonW = Math.max(1, Math.round(median(items.map((item) => item.width))));
+  const commonH = Math.max(1, Math.round(median(items.map((item) => item.height))));
   return items.map((item) => {
-    const fit = Math.min(commonW / item.width, commonH / item.height);
-    let contentW = Math.max(1, Math.round(item.width * fit));
-    let contentH = Math.max(1, Math.round(item.height * fit));
-    if (Math.abs(contentW - commonW) <= 1 && Math.abs(contentH - commonH) <= 1) {
-      return box({ sourceId: item.sourceId, width: item.width, height: item.height }, commonW, commonH, commonW, commonH, 0, 0, false, group);
-    }
+    const fit = Math.min(1, commonW / item.width, commonH / item.height);
+    const contentW = Math.max(1, Math.round(item.width * fit));
+    const contentH = Math.max(1, Math.round(item.height * fit));
+    const padded = Math.abs(contentW - commonW) > 1 || Math.abs(contentH - commonH) > 1;
+    if (!padded) return box({ sourceId: item.sourceId, width: item.width, height: item.height }, commonW, commonH, commonW, commonH, 0, 0, false, group);
     const x = Math.max(0, Math.round((commonW - contentW) / 2));
     const y = Math.max(0, Math.round((commonH - contentH) / 2));
     return box({ sourceId: item.sourceId, width: item.width, height: item.height }, contentW, contentH, commonW, commonH, x, y, true, group);

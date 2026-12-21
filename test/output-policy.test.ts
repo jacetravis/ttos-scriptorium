@@ -14,6 +14,7 @@ import {
   assertEncodableFormat,
   defaultOutputPolicy,
   detailLabel,
+  diagnosticOutputPolicy,
   interpretSavePicker,
   isIdentityOutput,
   linearRetention,
@@ -397,4 +398,15 @@ test("preparation progress stays below ready until the collection is ready, and 
   assert.equal(migrateOperatingMode({ sourceCount: 3 }), "advanced");
   assert.equal(normalizeOutputPolicy({ fidelity: "optimized", strength: 50, filename: " My:File " }).format, "png");
   assert.match(normalizeOutputPolicy({ filename: "My File" }).filename, /\.zip$/);
+});
+
+test("the diagnostic archive is the only output policy", () => {
+  const policy = diagnosticOutputPolicy();
+  assert.equal(policy.package, "reliquary");
+  assert.equal(policy.fidelity, "threshold");
+  assert.equal(policy.thresholdProfile, "standard");
+  assert.equal(policy.dimensions, "grouped");
+  assert.equal(policy.includeOriginals, true);
+  assert.equal(policy.filename, "scriptorium-diagnostic.zip");
+  assert.equal(policy.sharedBackSourceId, null);
 });

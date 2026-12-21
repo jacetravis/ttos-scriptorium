@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { applyH, canonicalToView, fitView, screenToSource, sourceToScreen, viewDimensions, viewToCanonical, type View } from "@/lib/scriptorium/geometry.ts";
 import { getOriginal, getPreviewRaster, useScriptorium } from "@/lib/scriptorium/store.ts";
 import { anchorFor, evidenceForCandidate, latestCandidate, observationKind, primaryBoundary } from "@/lib/scriptorium/plan.ts";
@@ -37,7 +37,7 @@ function cssVar(name: string, fallback: string): string {
   return value || fallback;
 }
 
-export function Viewport() {
+export function Viewport({ leading, trailing }: { leading?: ReactNode; trailing?: ReactNode } = {}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewRef = useRef<View>({ scale: 1, tx: 0, ty: 0 });
   const pointers = useRef(new Map<number, { x: number; y: number }>());
@@ -417,13 +417,19 @@ export function Viewport() {
         </p>
       )}
       </div>
-      {activeId ? <div className="ss-viewport-status"><span>{title}</span><button type="button" className="ss-secondary" aria-pressed={showDiagnostics} onClick={()=>setShowDiagnostics(v=>!v)}>Evidence</button>{showDiagnostics&&<div className="flex flex-wrap gap-1">{EDGE_IDS.map(edge=>{const value=measured?shownEvidence?.support?.[edge]:null;return <span key={edge} className="edge-chip">{edge} {value==null||!Number.isFinite(value)?"not measured":value.toFixed(2)}</span>;})}<span>Scores belong to the solid outline.</span></div>}</div>:null}
-      {activeId ? (
-      <div className="ss-viewport-toolbar">
-        <button type="button" className="work-button" onClick={() => setTool(tool === "pan" ? "corners" : "pan")}>
+      {(leading || trailing || activeId) ? (
+      <div className="ss-optical-tools">
+        <div className="ss-tool-row">
+          {leading}
+          {activeId ? <span className="ss-measure">{title}</span> : null}
+          {activeId ? <button type="button" className="ss-secondary" aria-pressed={showDiagnostics} onClick={()=>setShowDiagnostics(v=>!v)}>Evidence</button> : null}
+        </div>
+        {activeId && showDiagnostics ? <div className="ss-evidence">{EDGE_IDS.map(edge=>{const value=measured?shownEvidence?.support?.[edge]:null;return <span key={edge} className="edge-chip">{edge} {value==null||!Number.isFinite(value)?"not measured":value.toFixed(2)}</span>;})}<span>Scores belong to the solid outline.</span></div> : null}
+        {(activeId || trailing) ? <div className="ss-tool-row">
+        {activeId ? <button type="button" className="work-button" onClick={() => setTool(tool === "pan" ? "corners" : "pan")}>
           {tool === "pan" ? "Corners" : "Pan"}
-        </button>
-        <button
+        </button> : null}
+        {activeId ? <button
           type="button"
           className="work-button"
           onClick={() => {
@@ -437,7 +443,9 @@ export function Viewport() {
           }}
         >
           Fit
-        </button>
+        </button> : null}
+        {trailing}
+        </div> : null}
       </div>
       ) : null}
     </div>

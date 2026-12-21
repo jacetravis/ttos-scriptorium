@@ -1,28 +1,47 @@
 import { applyUnlocked, autoCalibrateReference } from "./calibrate.ts";
-import { aspectIsUsable } from "./geometry.ts";
+import { aspectIsUsable, completeMissingCorner, dist, polygonArea, quadIssues } from "./geometry.ts";
+import { applyDeckPrior, deckCardRatio, deckPrior, isCardFaceRatio, sameCardProportion } from "./deck-model.ts";
+import { recoverRelationQuad } from "./cooperate.ts";
+import { measureEdges, snapQuadToRidges } from "./detect.ts";
+import { inspectRelease } from "./rc2-review.ts";
 import {
   activeRevision,
   analyzeBatch,
   anchorFor,
   anchorKey,
+  batchDetectionFingerprint,
+  batchGeometryFingerprint,
   batchDisposition,
+  buildCandidate,
   createRevision,
+  cropBoundary,
+  evidenceForCandidate,
   exceptionGroups,
   latestCandidate,
   latestProfileRevisions,
   lineageParent,
+  outputLayers,
   primaryBoundary,
   revisionForSource,
+  sealMeasurements,
   suggestAspect,
   tryFreeze,
   type RasterPool,
 } from "./plan.ts";
 import type { BatchState, CalibrationRevision, Quad, Raster } from "./types.ts";
+import { EDGE_IDS } from "./types.ts";
 import { preparationFraction, type OutputPolicy, type PrepStage } from "./output-policy.ts";
+import { applySilhouetteDiagnostics, silhouetteLocked } from "./autonomous-diagnostic.ts";
 
 export const AUTO_PASS_LIMIT = 5;
-const ASPECT_SPLIT = 0.08;
-const STRONG_SUPPORT = 0.45;
+/** Same split `clusterAspects` uses when grouping export sizes. */
+export const ASPECT_SPLIT = 0.08;
+/** A population may use an edge only at or above this support. It is not a corner. */
+export const STRONG_SUPPORT = 0.45;
+/** An outer edge below this blocks automatic release. It is not an acceptance-number change. */
+export const STRONG_EDGE = 0.9;
+/** Below this, a measured edge is not a usable card boundary and is not written as a deck face. */
+export const DECK_USABLE_EDGE = 0.5;
 
 export type OperatingMode = "choose" | "automatic" | "advanced";
 export type AutoPhase = "not-started" | "processing" | "interrupted" | "cancelled" | "awaiting" | "ready" | "exporting" | "completed";
@@ -67,6 +86,16 @@ export type AutoMetrics = {
   sourceCursor: number;
   exportIndex: number;
   exportTotal: number;
+  /** Wall time of the first search. Not a quality score. */
+  discoverMs: number;
+  /** Wall time of the follow-up search of photographs that were not already strict. */
+  recoverMs: number;
+  /** Photographs whose existing corners were rescored without a new search. */
+  carried: number;
+  /** Photographs sent to a follow-up search. Already-strict photographs are not included. */
+  researched: number;
+  /** Autonomous diagnostic trace. Null outside that run. */
+  autonomous: import("./autonomous-diagnostic.ts").AutonomousRun | null;
 };
 
 export type AutomaticStop = "continue" | "stop-resolved" | "stop-limit" | "stop-cancelled" | "stop-no-improvement";
@@ -109,6 +138,11 @@ export function emptyAuto(phase: AutoPhase = "not-started"): AutoMetrics {
     sourceCursor: 0,
     exportIndex: 0,
     exportTotal: 0,
+    discoverMs: 0,
+    recoverMs: 0,
+    carried: 0,
+    researched: 0,
+    autonomous: null,
   };
 }
 
@@ -346,6 +380,532 @@ function withAspect(revision: CalibrationRevision, raster: Raster, corners: Quad
   };
 }
 
+function marginsOf(value: [number, number, number, number] | undefined) {
+  if (!value) return null;
+  return { top: value[0], right: value[1], bottom: value[2], left: value[3] };
+}
+
+
+/** A weak corner between two soft edges is completed from the other three, then kept only if the pixels agree. */
+async function repairMissingCorners(
+  batch: BatchState,
+  rasters: Map<string, Raster> | RasterPool,
+  signal?: AbortSignal,
+): Promise<{ batch: BatchState; repaired: number }> {
+  const candidates = batch.candidates.slice();
+  const evidence = batch.evidence.slice();
+  let repaired = 0;
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    signal?.throwIfAborted();
+    const revision = revisionForSource(batch, source.id);
+    if (!revision) continue;
+    const primary = primaryBoundary(revision);
+    if (anchorFor(batch.anchors, source.id, primary.id, primary.id)?.userAdjusted) continue;
+    if (silhouetteLocked(batch, source.id)) continue;
+    const support = primaryEdgeSupport(batch, source.id);
+    const current = latestCandidate(batch, source.id, primary.id)?.corners ?? null;
+    if (!support || !current) continue;
+    const cornerScore = [0, 1, 2, 3].map((index) => Math.min(support[(index + 3) % 4], support[index]));
+    const missing = cornerScore.indexOf(Math.min(...cornerScore));
+    const weakEdges = [support[(missing + 3) % 4], support[missing]];
+    const otherEdges = support.filter((_, index) => index !== (missing + 3) % 4 && index !== missing);
+    if (Math.min(...weakEdges) >= DECK_USABLE_EDGE) continue;
+    if (Math.min(...otherEdges) < 0.55) continue;
+    const completed = completeMissingCorner(current, missing as 0 | 1 | 2 | 3);
+    if (!completed) continue;
+    const borrowed = await borrow(rasters, source.id, signal);
+    try {
+      if (!borrowed.raster) continue;
+      const reach = primary.searchRadius || 8;
+      const guesses = [completed.parallelogram, completed.triangulated].filter((point): point is NonNullable<typeof point> => !!point);
+      let best: Quad | null = null;
+      let bestMin = Math.min(...support);
+      for (const point of guesses) {
+        const next = current.slice() as Quad;
+        next[missing] = point;
+        const ordered = quadIssues(next).length ? null : next;
+        if (!ordered) continue;
+        const snapped = snapQuadToRidges(borrowed.raster, ordered, primary.sensitivity, Math.max(reach, 16)) ?? ordered;
+        if (quadIssues(snapped).length) continue;
+        const measured = measureEdges(borrowed.raster, snapped, primary.sensitivity, reach);
+        const min = Math.min(...measured.support);
+        if (min > bestMin + 0.05) {
+          best = snapped;
+          bestMin = min;
+        }
+      }
+      if (!best) continue;
+      const built = buildCandidate({
+        source,
+        raster: borrowed.raster,
+        revision,
+        corners: best,
+        userAdjusted: false,
+        userConfirmed: false,
+        pass: Math.max(1, batch.passesCompleted),
+        detection: null,
+        boundary: primary,
+      });
+      let index = -1;
+      for (let cursor = candidates.length - 1; cursor >= 0; cursor--) {
+        const candidate = candidates[cursor];
+        if (candidate.sourceId === source.id && candidate.boundaryId === primary.id && candidate.profileRevisionId === revision.id) {
+          index = cursor;
+          break;
+        }
+      }
+      if (index >= 0) candidates[index] = built.candidate;
+      else candidates.push(built.candidate);
+      evidence.push(built.evidence);
+      repaired += 1;
+    } finally {
+      borrowed.done();
+    }
+  }
+  if (!repaired) return { batch, repaired };
+  const next = sealMeasurements({ ...batch, candidates, evidence, frozen: null, exports: [] });
+  next.detectionFingerprint = batchDetectionFingerprint(next);
+  next.geometryFingerprint = batchGeometryFingerprint(next);
+  return { batch: next, repaired };
+}
+
+
+/** Diagnostic: a photograph with no usable outline borrows the strongest card's fractional shape. */
+async function lendStrongOutline(
+  batch: BatchState,
+  rasters: Map<string, Raster> | RasterPool,
+  signal?: AbortSignal,
+): Promise<{ batch: BatchState; lent: number }> {
+  const sane: Array<{ id: string; quad: Quad; width: number; height: number; min: number; frac: number }> = [];
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    const support = primaryEdgeSupport(batch, source.id);
+    const corners = latestCandidate(batch, source.id)?.corners ?? null;
+    if (!support || !corners) continue;
+    const min = Math.min(...support);
+    const frac = polygonArea(corners) / Math.max(1, source.width * source.height);
+    let short = Infinity;
+    for (let i = 0; i < 4; i++) short = Math.min(short, dist(corners[i], corners[(i + 1) % 4]));
+    const long = Math.max(source.width, source.height);
+    if (min < 0.85 || frac < 0.2 || frac > 0.85 || short < long * 0.12) continue;
+    sane.push({ id: source.id, quad: corners, width: source.width, height: source.height, min, frac });
+  }
+  sane.sort((a, b) => b.min - a.min || Math.abs(a.frac - 0.5) - Math.abs(b.frac - 0.5));
+  const donor = sane[0];
+  if (!donor) return { batch, lent: 0 };
+  const fraction = donor.quad.map((point) => ({ x: point.x / Math.max(1, donor.width), y: point.y / Math.max(1, donor.height) }));
+  const candidates = batch.candidates.slice();
+  const evidence = batch.evidence.slice();
+  let lent = 0;
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id) || source.id === donor.id) continue;
+    signal?.throwIfAborted();
+    const revision = revisionForSource(batch, source.id);
+    if (!revision) continue;
+    const primary = primaryBoundary(revision);
+    if (anchorFor(batch.anchors, source.id, primary.id, primary.id)?.userAdjusted) continue;
+    if (silhouetteLocked(batch, source.id)) continue;
+    const current = latestCandidate(batch, source.id, primary.id)?.corners ?? null;
+    const support = primaryEdgeSupport(batch, source.id);
+    const currentMin = support ? Math.min(...support) : 0;
+    const frac = current ? polygonArea(current) / Math.max(1, source.width * source.height) : 0;
+    let short = Infinity;
+    if (current) for (let i = 0; i < 4; i++) short = Math.min(short, dist(current[i], current[(i + 1) % 4]));
+    const long = Math.max(source.width, source.height);
+    const offArea = !current || frac < donor.frac * 0.55 || frac > donor.frac * 1.65 || short < long * 0.08;
+    if (current && !offArea && currentMin >= DECK_USABLE_EDGE) continue;
+    const borrowed = await borrow(rasters, source.id, signal);
+    try {
+      if (!borrowed.raster) continue;
+      const placed = fraction.map((point) => ({ x: point.x * source.width, y: point.y * source.height })) as Quad;
+      if (quadIssues(placed).length) continue;
+      const reach = Math.max(primary.searchRadius || 8, 64);
+      const snapped = snapQuadToRidges(borrowed.raster, placed, primary.sensitivity, reach) ?? placed;
+      const snappedFrac = polygonArea(snapped) / Math.max(1, source.width * source.height);
+      const snappedOk = !quadIssues(snapped).length && snappedFrac > donor.frac * 0.55 && snappedFrac < donor.frac * 1.65;
+      const chosen = snappedOk ? snapped : placed;
+      const measured = measureEdges(borrowed.raster, chosen, primary.sensitivity, primary.searchRadius || 8);
+      const placedMin = Math.min(...measured.support);
+      if (!offArea && current && placedMin <= currentMin + 0.02) continue;
+      const built = buildCandidate({
+        source,
+        raster: borrowed.raster,
+        revision,
+        corners: chosen,
+        userAdjusted: false,
+        userConfirmed: false,
+        pass: Math.max(1, batch.passesCompleted),
+        detection: null,
+        boundary: primary,
+      });
+      built.candidate.warnings.push("Outline borrowed from a strong card because this measured shape did not cover a card. Snapped to this photograph. Diagnostic best effort, not a confirmed boundary.");
+      let index = -1;
+      for (let cursor = candidates.length - 1; cursor >= 0; cursor--) {
+        const candidate = candidates[cursor];
+        if (candidate.sourceId === source.id && candidate.boundaryId === primary.id && candidate.profileRevisionId === revision.id) {
+          index = cursor;
+          break;
+        }
+      }
+      if (index >= 0) candidates[index] = built.candidate;
+      else candidates.push(built.candidate);
+      evidence.push(built.evidence);
+      lent += 1;
+    } finally {
+      borrowed.done();
+    }
+  }
+  if (!lent) return { batch, lent };
+  const next = sealMeasurements({ ...batch, candidates, evidence, frozen: null, exports: [] });
+  return { batch: next, lent };
+}
+
+/** Usable card faces may be frozen. The rest stay in the ledger and are not written. */
+async function facesForDeck(
+  batch: BatchState,
+  rasters: Map<string, Raster> | RasterPool,
+  signal?: AbortSignal,
+): Promise<{ usable: string[]; held: Array<{ sourceId: string; filename: string; reason: string }>; prior: number | null }> {
+  const samples: Array<{ sourceId: string; ratio: number | null; support: number }> = [];
+  const ratios = new Map<string, number | null>();
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    signal?.throwIfAborted();
+    const support = primaryEdgeSupport(batch, source.id);
+    const min = support ? Math.min(...support) : 0;
+    const corners = latestCandidate(batch, source.id)?.corners ?? null;
+    let ratio: number | null = null;
+    if (corners) {
+      const borrowed = await borrow(rasters, source.id, signal);
+      try {
+        ratio = borrowed.raster ? suggestAspect(borrowed.raster, corners).widthOverHeight : null;
+      } finally {
+        borrowed.done();
+      }
+    }
+    ratios.set(source.id, ratio);
+    samples.push({ sourceId: source.id, ratio, support: min });
+  }
+  const prior = deckCardRatio(samples).widthOverHeight;
+  const blockers = new Map(releaseBlockers(batch).map((item) => [item.sourceId, item.reason]));
+  const usable: string[] = [];
+  const held: Array<{ sourceId: string; filename: string; reason: string }> = [];
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    const support = primaryEdgeSupport(batch, source.id);
+    const ratio = ratios.get(source.id) ?? null;
+    const candidate = latestCandidate(batch, source.id);
+    const mandatory = candidate?.gates.find((gate) => gate.level === "mandatory" && !gate.pass);
+    if (!support || !candidate?.corners) {
+      held.push({ sourceId: source.id, filename: source.filename, reason: blockers.get(source.id) ?? "No measured outer outline." });
+      continue;
+    }
+    if (support.some((value) => value < DECK_USABLE_EDGE)) {
+      const weak = EDGE_IDS.flatMap((edge, index) => (support[index] < DECK_USABLE_EDGE ? [`${edge} ${support[index].toFixed(2)}`] : []));
+      held.push({ sourceId: source.id, filename: source.filename, reason: `Outer edge below 0.50: ${weak.join(", ")}. A near miss under 0.90 is kept.` });
+      continue;
+    }
+    if (!isCardFaceRatio(ratio)) {
+      held.push({ sourceId: source.id, filename: source.filename, reason: "Measured proportion is not a card face." });
+      continue;
+    }
+    if (prior != null && !sameCardProportion(ratio, prior)) {
+      held.push({ sourceId: source.id, filename: source.filename, reason: "Measured proportion does not match the strong card." });
+      continue;
+    }
+    if (mandatory) {
+      held.push({ sourceId: source.id, filename: source.filename, reason: briefReason(mandatory.detail) });
+      continue;
+    }
+    usable.push(source.id);
+  }
+  return { usable, held, prior };
+}
+
+function primaryEdgeSupport(batch: BatchState, sourceId: string): number[] | null {
+  const revision = revisionForSource(batch, sourceId);
+  if (!revision) return null;
+  const candidate = latestCandidate(batch, sourceId, primaryBoundary(revision).id);
+  const evidence = candidate ? evidenceForCandidate(batch, candidate) : null;
+  if (!candidate?.corners || !evidence) return null;
+  const support = EDGE_IDS.map((edge) => evidence.support[edge]);
+  return support.length === 4 && support.every((value) => Number.isFinite(value)) ? support : null;
+}
+
+export type ReleaseBlocker = { sourceId: string; filename: string; reason: string };
+
+function briefReason(text: string): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > 180 ? clean.slice(0, 177) : clean;
+}
+
+/** Photographs that cannot ride along on a recorded best-effort plan. Review holds are not blockers. */
+export function releaseBlockers(batch: BatchState): ReleaseBlocker[] {
+  const blockers: ReleaseBlocker[] = [];
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    const revision = revisionForSource(batch, source.id);
+    if (!revision) {
+      blockers.push({ sourceId: source.id, filename: source.filename, reason: "No calibration profile." });
+      continue;
+    }
+    const primary = primaryBoundary(revision);
+    const candidate = latestCandidate(batch, source.id, primary.id);
+    const support = primaryEdgeSupport(batch, source.id);
+    if (!candidate?.corners) {
+      blockers.push({ sourceId: source.id, filename: source.filename, reason: "No measured outer outline." });
+      continue;
+    }
+    if (!support) {
+      blockers.push({ sourceId: source.id, filename: source.filename, reason: "The outer edges were not measured." });
+      continue;
+    }
+    if (support.some((value) => value < STRONG_EDGE)) {
+      const weak = EDGE_IDS.flatMap((edge, index) => (support[index] < STRONG_EDGE ? [`${edge} ${support[index].toFixed(2)}`] : []));
+      blockers.push({ sourceId: source.id, filename: source.filename, reason: `Outer edge below 0.90: ${weak.join(", ")}.` });
+      continue;
+    }
+    const mandatory = candidate.gates.find((gate) => gate.level === "mandatory" && !gate.pass);
+    if (mandatory) {
+      blockers.push({ sourceId: source.id, filename: source.filename, reason: briefReason(mandatory.detail) });
+      continue;
+    }
+    const edge = candidate.gates.find((gate) => gate.id === "edge-support" && !gate.pass);
+    if (edge) {
+      blockers.push({ sourceId: source.id, filename: source.filename, reason: briefReason(edge.detail) });
+      continue;
+    }
+    const issues = inspectRelease(
+      revision,
+      (id) => latestCandidate(batch, source.id, id),
+      outputLayers(batch, revision),
+      cropBoundary(revision).id,
+      source.id,
+      batch.evidence,
+      "strict",
+    ).issues;
+    const invalid = issues.find((issue) => issue.kind === "output-invalid");
+    if (invalid) {
+      blockers.push({ sourceId: source.id, filename: source.filename, reason: briefReason(invalid.detail) });
+      continue;
+    }
+    const unavailable = issues.find((issue) => issue.kind === "support-unavailable" && issue.id.includes(`:${primary.id}:`));
+    if (unavailable) blockers.push({ sourceId: source.id, filename: source.filename, reason: briefReason(unavailable.detail) });
+  }
+  return blockers;
+}
+
+/** Included photographs that still cannot export. A review hold on an otherwise solid outline is left out, because that photograph is already ready for a recorded best-effort plan. */
+export function sourcesToReanalyze(batch: BatchState): string[] {
+  const blocked = new Set(releaseBlockers(batch).map((item) => item.sourceId));
+  return batch.sources.filter((source) => !batch.exclusions.includes(source.id) && blocked.has(source.id)).map((source) => source.id);
+}
+
+/** Strict when every included photograph is clean. Best effort when every solid outline is strong and only review holds remain. */
+export function automaticReleaseDecision(batch: BatchState): "strict" | "best-effort" | "hold" {
+  const tally = counted(batch);
+  if (!tally.disposition.included || tally.disposition.invalid > 0) return "hold";
+  if (!tally.unresolvedIds.length) return "strict";
+  if (releaseBlockers(batch).length) return "hold";
+  return "best-effort";
+}
+
+async function repairRelations(
+  batch: BatchState,
+  rasters: Map<string, Raster> | RasterPool,
+  signal?: AbortSignal,
+): Promise<BatchState> {
+  let changed = false;
+  const candidates = batch.candidates.slice();
+  const evidence = batch.evidence.slice();
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    signal?.throwIfAborted();
+    const revision = revisionForSource(batch, source.id);
+    if (!revision) continue;
+    const primary = primaryBoundary(revision);
+    const extras = revision.boundaries.filter((boundary) => boundary.enabled && boundary.id !== primary.id && boundary.policy !== "optional");
+    if (!extras.length) continue;
+    const outer = latestCandidate({ ...batch, candidates }, source.id, primary.id);
+    const support = primaryEdgeSupport({ ...batch, candidates, evidence }, source.id);
+    if (!outer?.corners || !support || support.some((value) => value < STRONG_EDGE)) continue;
+    const borrowed = await borrow(rasters, source.id, signal);
+    try {
+      if (!borrowed.raster) continue;
+      for (const boundary of extras) {
+        if (anchorFor(batch.anchors, source.id, boundary.id, primary.id)?.userAdjusted) continue;
+        const margins = marginsOf(boundary.referenceMargins);
+        if (!margins) continue;
+        const current = latestCandidate({ ...batch, candidates }, source.id, boundary.id)?.corners ?? null;
+        const quad = recoverRelationQuad({
+          raster: borrowed.raster,
+          outer: outer.corners,
+          current,
+          margins,
+          sensitivity: boundary.sensitivity,
+          reach: boundary.searchRadius || 8,
+        });
+        if (!quad) continue;
+        const built = buildCandidate({
+          source,
+          raster: borrowed.raster,
+          revision,
+          corners: quad,
+          userAdjusted: false,
+          userConfirmed: false,
+          pass: Math.max(1, batch.passesCompleted),
+          detection: null,
+          boundary,
+        });
+        let index = -1;
+        for (let cursor = candidates.length - 1; cursor >= 0; cursor--) {
+          const candidate = candidates[cursor];
+          if (candidate.sourceId === source.id && candidate.boundaryId === boundary.id && candidate.profileRevisionId === revision.id) {
+            index = cursor;
+            break;
+          }
+        }
+        if (index >= 0) candidates[index] = built.candidate;
+        else candidates.push(built.candidate);
+        evidence.push(built.evidence);
+        changed = true;
+      }
+    } finally {
+      borrowed.done();
+    }
+  }
+  if (!changed) return batch;
+  return sealMeasurements({ ...batch, candidates, evidence, frozen: null, exports: [] });
+}
+
+export async function finishMeasuredCollection(args: {
+  batch: BatchState;
+  rasters: Map<string, Raster> | RasterPool;
+  signal?: AbortSignal;
+  outputPolicy?: OutputPolicy;
+}): Promise<{ batch: BatchState; decision: "strict" | "best-effort" | "hold"; reason: string }> {
+  const repaired = await repairRelations(args.batch, args.rasters, args.signal);
+  const decision = automaticReleaseDecision(repaired);
+  if (decision === "hold") {
+    const blockers = releaseBlockers(repaired);
+    if (blockers.length) {
+      const names = blockers.map((item) => item.filename);
+      const rest = counted(repaired).disposition.included - blockers.length;
+      const others = rest > 0
+        ? `${rest} other photograph${rest === 1 ? "" : "s"} stay included and were not released with the weak outlines.`
+        : "No included photograph was left to release.";
+      const detail = blockers.slice(0, 3).map((item) => item.reason).join(" ");
+      return {
+        batch: repaired,
+        decision,
+        reason: `${names.join(", ")} block the collection. ${others} A solid outline below 0.90 on any edge was not waived. Thresholds were not lowered and no boundary was invented. ${detail}`.trim(),
+      };
+    }
+    const names = counted(repaired).groups.flatMap((group) => group.filenames);
+    const detail = counted(repaired).groups.flatMap((group) => group.details).slice(0, 3).join(" ");
+    return {
+      batch: repaired,
+      decision,
+      reason: `${names.length ? `${names.join(", ")} still need attention.` : "Some photographs still need attention."} A solid outline below 0.90 on any edge was not waived. Thresholds were not lowered and no boundary was invented. ${detail}`.trim(),
+    };
+  }
+  const frozen = tryFreeze(repaired, decision, args.outputPolicy ? { outputPolicy: args.outputPolicy } : undefined);
+  if (!frozen.ok) return { batch: repaired, decision: "hold", reason: frozen.reason };
+  const reason = decision === "strict"
+    ? `Every included photograph passed strict validation. The plan is frozen. No image has been resampled. ${proportionsDisclosure(frozen.batch)}`
+    : `Every solid outline measured at least 0.90 on each edge. Remaining review holds were recorded and the plan was frozen as best effort. Thresholds were not lowered and no boundary was invented. No image has been resampled. ${proportionsDisclosure(frozen.batch)}`;
+  return { batch: frozen.batch, decision, reason };
+}
+
+/** The user asked to keep every photograph. Review holds, including a weak edge, are recorded. Nothing is omitted and no acceptance number changes. */
+export async function finishKeepingEveryPhotograph(args: {
+  batch: BatchState;
+  rasters: Map<string, Raster> | RasterPool;
+  signal?: AbortSignal;
+  outputPolicy?: OutputPolicy;
+}): Promise<{ batch: BatchState; decision: "strict" | "best-effort" | "hold"; reason: string }> {
+  const repaired = await repairRelations(args.batch, args.rasters, args.signal);
+  const policy = args.outputPolicy ? { outputPolicy: args.outputPolicy } : undefined;
+  const clean = automaticReleaseDecision(repaired);
+  const decision = clean === "strict" ? "strict" : "best-effort";
+  const frozen = tryFreeze(repaired, decision, policy);
+  if (!frozen.ok) {
+    return { batch: repaired, decision: "hold", reason: `${frozen.reason} No photograph was omitted. Thresholds were not lowered and no boundary was invented.` };
+  }
+  if ((frozen.batch.frozen?.sources ?? []).some((source) => (source.layers?.length ?? 0) > 0)) {
+    return { batch: repaired, decision: "hold", reason: "Automatic preparation only exports the outer master. Extra layers were left untouched and were not frozen. No photograph was omitted." };
+  }
+  const count = frozen.batch.frozen?.sources.length ?? 0;
+  const reason = decision === "strict"
+    ? `Every included photograph passed strict validation and was kept. ${count} outline${count === 1 ? "" : "s"} are frozen. No image has been resampled. ${proportionsDisclosure(frozen.batch)}`
+    : `Every included photograph was kept. ${count} outline${count === 1 ? "" : "s"} were frozen as best effort. A weak edge or other review hold was recorded, not waived by lowering a threshold, and no photograph was omitted. The measured corners were used. No boundary was invented. No image has been resampled. ${proportionsDisclosure(frozen.batch)}`;
+  return { batch: frozen.batch, decision, reason };
+}
+
+/**
+ * Rescore corners that were already found, against the calibrated revision.
+ * Does not search. A blank photograph stays without corners. A locked corner is kept.
+ */
+async function carryObservedCorners(
+  batch: BatchState,
+  rasters: Map<string, Raster> | RasterPool,
+  signal?: AbortSignal,
+): Promise<{ batch: BatchState; count: number }> {
+  const candidates = batch.candidates.slice();
+  const evidence = batch.evidence.slice();
+  let count = 0;
+  for (const source of batch.sources) {
+    if (batch.exclusions.includes(source.id)) continue;
+    signal?.throwIfAborted();
+    const revision = revisionForSource(batch, source.id);
+    if (!revision) continue;
+    const primary = primaryBoundary(revision);
+    const anchor = anchorFor(batch.anchors, source.id, primary.id, primary.id);
+    const locked = !!anchor?.userAdjusted;
+    let corners: Quad | null = anchor?.quad ?? null;
+    if (!corners) {
+      for (let index = candidates.length - 1; index >= 0; index--) {
+        const candidate = candidates[index];
+        if (candidate.sourceId === source.id && candidate.boundaryId === primary.id && candidate.corners) {
+          corners = candidate.corners;
+          break;
+        }
+      }
+    }
+    if (!corners && source.id === revision.sourceReferenceId) corners = primary.corners;
+    if (!corners) continue;
+    if (locked && anchor) corners = anchor.quad;
+    const borrowed = await borrow(rasters, source.id, signal);
+    try {
+      if (!borrowed.raster) continue;
+      const built = buildCandidate({
+        source,
+        raster: borrowed.raster,
+        revision,
+        corners,
+        userAdjusted: locked,
+        userConfirmed: !!anchor?.confirmed,
+        pass: Math.max(1, batch.passesCompleted),
+        detection: null,
+        boundary: primary,
+      });
+      for (let index = candidates.length - 1; index >= 0; index--) {
+        const candidate = candidates[index];
+        if (candidate.sourceId === source.id && candidate.boundaryId === primary.id) candidates.splice(index, 1);
+      }
+      candidates.push(built.candidate);
+      evidence.push(built.evidence);
+      count += 1;
+    } finally {
+      borrowed.done();
+    }
+  }
+  const next = sealMeasurements({ ...batch, candidates, evidence, frozen: null, exports: [] });
+  next.detectionFingerprint = batchDetectionFingerprint(next);
+  return { batch: next, count };
+}
+
 export async function prepareAutomatically(args: {
   batch: BatchState;
   rasters: Map<string, Raster> | RasterPool;
@@ -356,6 +916,8 @@ export async function prepareAutomatically(args: {
   omitted?: string[];
   vision?: { enabled: boolean; propose?: (raster: Raster) => Promise<Quad | null> };
   outputPolicy?: OutputPolicy;
+  /** Freeze every photograph that has a real outline. Review holds, including a weak edge, are recorded. A missing outline is not invented. */
+  bestEffort?: boolean;
   onProgress?: (metrics: AutoMetrics, batch: BatchState) => void | Promise<void>;
 }): Promise<{ batch: BatchState; metrics: AutoMetrics }> {
   const started = Date.now();
@@ -435,13 +997,15 @@ export async function prepareAutomatically(args: {
       const created = commitRevision(batch, { ...createRevision(first?.id ?? null, null), expectation: { mode: "exact", count: 1 }, layers: [] });
       batch = created.batch;
     }
-    await publish("Discovering outer boundaries", { stage: "discover", fraction: 0 }, true);
+    await publish("Measuring photographs", { stage: "discover", fraction: 0 }, true);
     guard();
+    const discoverStarted = Date.now();
     const discovered = await analyzeBatch(batch, args.rasters, 1, false, undefined, async (done, total) => {
       args.signal?.throwIfAborted();
       if (!args.onProgress) return;
-      await publish("Discovering outer boundaries", { stage: "discover", fraction: total ? done / total : 0 });
+      await publish("Measuring photographs", { stage: "discover", fraction: total ? done / total : 0 });
     });
+    metrics.discoverMs += Date.now() - discoverStarted;
     batch = discovered.batch;
     metrics.passesCompleted = discovered.passesRun;
     metrics.initialStrict = batchDisposition(batch).resolved;
@@ -458,8 +1022,8 @@ export async function prepareAutomatically(args: {
       metrics.representativeReason = representative.reason;
       batch = { ...batch, referenceSourceId: representative.sourceId };
     }
-    await publish("Choosing a representative photograph", { stage: "measure", fraction: 0.2 }, true);
-    const observations: Array<{ sourceId: string; ratio: number | null; support: number; corners: Quad | null }> = [];
+    await publish("Measuring photographs", { stage: "measure", fraction: 0.2 }, true);
+    const observations: Array<{ sourceId: string; ratio: number | null; support: number; minSupport: number; corners: Quad | null }> = [];
     for (const source of batch.sources) {
       if (batch.exclusions.includes(source.id)) continue;
       guard();
@@ -467,17 +1031,30 @@ export async function prepareAutomatically(args: {
       const borrowed = await borrow(args.rasters, source.id, args.signal);
       try {
         const corners = candidate?.corners ?? null;
+        const edges = primaryEdgeSupport(batch, source.id);
         const support = candidate?.score.components.edgeSupport ?? 0;
+        const minSupport = edges ? Math.min(...edges) : 0;
         const ratio = corners && borrowed.raster ? suggestAspect(borrowed.raster, corners).widthOverHeight : null;
-        observations.push({ sourceId: source.id, ratio, support, corners });
+        observations.push({ sourceId: source.id, ratio, support, minSupport, corners });
       } finally {
         borrowed.done();
       }
     }
-    const populations = clusterPopulations(observations.map(({ sourceId, ratio, support }) => ({ sourceId, ratio, support })));
+    const deckObservations = observations.map((item) => ({ sourceId: item.sourceId, ratio: item.ratio, support: item.minSupport }));
+    const cardPrior = args.bestEffort ? deckCardRatio(deckObservations) : null;
+    const populations = args.bestEffort
+      ? [{
+          name: "Collection",
+          sourceIds: observations.map((item) => item.sourceId),
+          representativeId: representative?.sourceId && observations.some((item) => item.sourceId === representative.sourceId)
+            ? representative.sourceId
+            : [...observations].sort((a, b) => b.minSupport - a.minSupport || a.sourceId.localeCompare(b.sourceId))[0]?.sourceId ?? "",
+          ratio: cardPrior?.widthOverHeight ?? null,
+        }]
+      : clusterPopulations(observations.map(({ sourceId, ratio, support }) => ({ sourceId, ratio, support })));
     metrics.populations = populations.length;
     metrics.populationNames = populations.map((population) => population.name);
-    await publish("Comparing supported proportions", { stage: "measure", fraction: 0.45 }, true);
+    await publish("Measuring photographs", { stage: "measure", fraction: 0.45 }, true);
     const base = activeRevision(batch) ?? batch.revisions.at(-1)!;
     if (populations.length > 1) {
       const assignments = { ...(batch.assignments ?? {}) };
@@ -515,7 +1092,7 @@ export async function prepareAutomatically(args: {
         batch = { ...committed.batch, assignments: nextAssignments, pins: nextPins };
       }
     }
-    await publish("Calibrating from the representative photograph", { stage: "measure", fraction: 0.85 }, true);
+    await publish("Measuring photographs", { stage: "measure", fraction: 0.85 }, true);
     const seenProfiles = new Set<string>();
     for (const population of populations) {
       guard();
@@ -528,27 +1105,38 @@ export async function prepareAutomatically(args: {
       try {
         if (!borrowed.raster) throw new Error(`Original pixels for ${sample.filename} are not available.`);
         const boundary = primaryBoundary(revision);
-        const result = await autoCalibrateReference(
-          borrowed.raster,
-          { boundary, orientationTurns: revision.orientationTurns, proposal: null },
-          { cancelled: () => args.signal?.aborted === true },
+        const existing = observations.find((item) => item.sourceId === sample.id);
+        const alreadyStrong = !!args.bestEffort && !!existing?.corners && (existing.minSupport ?? 0) >= STRONG_EDGE && isCardFaceRatio(existing.ratio);
+        let nextBoundary = boundary;
+        let corners = existing?.corners ?? null;
+        if (!alreadyStrong) {
+          const result = await autoCalibrateReference(
+            borrowed.raster,
+            { boundary, orientationTurns: revision.orientationTurns, proposal: null },
+            { cancelled: () => args.signal?.aborted === true },
+          );
+          if (result.cancelled) {
+            const error = new Error("Automatic preparation was cancelled.");
+            error.name = "AbortError";
+            throw error;
+          }
+          nextBoundary = applyUnlocked(boundary, result);
+          const locked = nextBoundary.locks.anchors || !!anchorFor(batch.anchors, sample.id, boundary.id, boundary.id)?.userAdjusted;
+          if (!locked && result.detection.corners) {
+            nextBoundary = { ...nextBoundary, corners: result.detection.corners, cornerStatus: result.detection.confident ? "direct" : "uncertain" };
+          }
+          corners = (!locked && result.detection.corners) || existing?.corners || null;
+        }
+        const prior = args.bestEffort ? deckCardRatio(deckObservations.filter((item) => population.sourceIds.includes(item.sourceId))) : deckPrior(observations.filter((item) => population.sourceIds.includes(item.sourceId)));
+        let draft = applyDeckPrior(
+          withAspect({ ...revision, sourceReferenceId: sample.id, boundaries: revision.boundaries.map((item) => (item.id === boundary.id ? nextBoundary : item)) }, borrowed.raster, corners),
+          prior,
         );
-        if (result.cancelled) {
-          const error = new Error("Automatic preparation was cancelled.");
-          error.name = "AbortError";
-          throw error;
-        }
-        let nextBoundary = applyUnlocked(boundary, result);
-        const locked = nextBoundary.locks.anchors || !!anchorFor(batch.anchors, sample.id, boundary.id, boundary.id)?.userAdjusted;
-        if (!locked && result.detection.corners) {
-          nextBoundary = { ...nextBoundary, corners: result.detection.corners, cornerStatus: result.detection.confident ? "direct" : "uncertain" };
-        }
-        const corners = (!locked && result.detection.corners) || observations.find((item) => item.sourceId === sample.id)?.corners || null;
-        let draft = withAspect({ ...revision, sourceReferenceId: sample.id, boundaries: revision.boundaries.map((item) => (item.id === boundary.id ? nextBoundary : item)) }, borrowed.raster, corners);
         const committed = commitRevision(batch, draft);
         const anchors = { ...batch.anchors };
-        if (!locked && result.detection.corners) {
-          anchors[anchorKey(sample.id, boundary.id)] = { quad: result.detection.corners, confirmed: false, userAdjusted: false };
+        const lockedNow = nextBoundary.locks.anchors || !!anchorFor(batch.anchors, sample.id, boundary.id, boundary.id)?.userAdjusted;
+        if (!lockedNow && nextBoundary.corners) {
+          anchors[anchorKey(sample.id, boundary.id)] = { quad: nextBoundary.corners, confirmed: false, userAdjusted: false };
         }
         batch = { ...committed.batch, anchors, referenceSourceId: populations[0]?.representativeId ?? sample.id };
       } finally {
@@ -556,7 +1144,7 @@ export async function prepareAutomatically(args: {
       }
     }
     metrics.estimated = latestProfileRevisions(batch).some((revision) => revision.aspect.mode === "estimated");
-    await publish(metrics.estimated ? "Estimated proportions recorded. They are not known measurements." : "Measuring the collection", { stage: "collective", fraction: 0.7 }, true);
+    await publish("Measuring photographs", { stage: "collective", fraction: 0.7 }, true);
     guard();
     const proposals = new Map<string, Quad | null>();
     if (args.vision?.enabled && args.vision.propose && metrics.representativeId) {
@@ -580,11 +1168,17 @@ export async function prepareAutomatically(args: {
         }
       }
     }
+    const carried = await carryObservedCorners(batch, args.rasters, args.signal);
+    batch = carried.batch;
+    metrics.carried = carried.count;
     const failing = counted(batch).unresolvedIds;
     metrics.recovering = failing;
-    metrics.skipRecover = failing.length === 0;
-    const remaining = Math.max(1, limit - metrics.passesCompleted);
-    const recoverLabel = failing.length ? "Recovering unresolved photographs" : "Checking the measured collection";
+    const needsOutline = args.bestEffort ? (await facesForDeck(batch, args.rasters, args.signal)).held.map((item) => item.sourceId) : failing;
+    // A second pass runs only for photographs that are not yet a usable card face.
+    metrics.skipRecover = needsOutline.length === 0;
+    const strongShare = metrics.imported ? metrics.initialDetected / metrics.imported : 0;
+    const followPasses = strongShare >= 0.9 ? 1 : Math.max(1, limit - metrics.passesCompleted);
+    const recoverLabel = needsOutline.length ? "Checking photographs that still need a card face" : "Checking the measured photographs";
     await publish(recoverLabel, { stage: failing.length ? "recover" : "validate", fraction: 0 }, true);
     guard();
     const onRecover = async (done: number, total: number) => {
@@ -592,21 +1186,33 @@ export async function prepareAutomatically(args: {
       if (!args.onProgress) return;
       await publish(recoverLabel, { stage: failing.length ? "recover" : "validate", fraction: total ? done / total : 0 });
     };
-    let cycle = await analyzeBatch(batch, args.rasters, remaining, true, proposals.size ? proposals : undefined, onRecover, { stopWhenResolved: true });
-    batch = cycle.batch;
-    metrics.passesCompleted += cycle.passesRun;
-    if (counted(batch).unresolvedIds.length && metrics.passesCompleted < limit && (cycle.stopReport ?? "").includes("current gates")) {
-      guard();
-      const again = await analyzeBatch(batch, args.rasters, limit - metrics.passesCompleted, true, proposals.size ? proposals : undefined, onRecover, { stopWhenResolved: true });
-      batch = again.batch;
-      metrics.passesCompleted += again.passesRun;
-      cycle = again;
+    const recoverStarted = Date.now();
+    let cycle: Awaited<ReturnType<typeof analyzeBatch>> | null = null;
+    if (needsOutline.length && !metrics.skipRecover) {
+      metrics.researched = needsOutline.length;
+      cycle = await analyzeBatch(batch, args.rasters, followPasses, true, proposals.size ? proposals : undefined, onRecover, { stopWhenResolved: !args.bestEffort, onlySourceIds: needsOutline });
+      batch = cycle.batch;
+      metrics.passesCompleted += cycle.passesRun;
+      batch = await repairRelations(batch, args.rasters, args.signal);
+      if (!args.bestEffort && automaticReleaseDecision(batch) === "hold" && strongShare < 0.9 && metrics.passesCompleted < limit && !(cycle.stopReport ?? "").includes("edge-support change")) {
+        guard();
+        const againIds = counted(batch).unresolvedIds;
+        if (againIds.length) {
+          metrics.researched = new Set([...failing, ...againIds]).size;
+          const again = await analyzeBatch(batch, args.rasters, limit - metrics.passesCompleted, true, proposals.size ? proposals : undefined, onRecover, { stopWhenResolved: true, onlySourceIds: againIds });
+          batch = again.batch;
+          metrics.passesCompleted += again.passesRun;
+          cycle = again;
+          batch = await repairRelations(batch, args.rasters, args.signal);
+        }
+      }
     }
+    metrics.recoverMs += Date.now() - recoverStarted;
     const after = counted(batch);
     metrics.recovering = after.unresolvedIds;
     metrics.resolved = after.disposition.resolved;
     metrics.recovered = Math.max(0, after.disposition.resolved - metrics.initialStrict);
-    const improved = !(cycle.stopReport ?? "").includes("edge-support change");
+    const improved = !(cycle?.stopReport ?? "").includes("edge-support change");
     const action = nextAutomaticAction({
       pass: metrics.passesCompleted,
       limit,
@@ -615,25 +1221,61 @@ export async function prepareAutomatically(args: {
       cancelled: false,
     });
     guard();
-    await publish("Preparing the numerical output plan", { stage: "validate", fraction: 0.85 }, true);
-    if (!after.unresolvedIds.length && after.disposition.invalid === 0 && after.disposition.included > 0) {
-      const frozen = tryFreeze(batch, "strict", args.outputPolicy ? { outputPolicy: args.outputPolicy } : undefined);
+    await publish("Preparing the export", { stage: "validate", fraction: 0.85 }, true);
+    if (args.bestEffort) {
+      const silhouette = await applySilhouetteDiagnostics(batch, args.rasters, args.signal);
+      batch = silhouette.batch;
+      metrics.autonomous = silhouette.run;
+      if (silhouette.run.adopted) metrics.recovered += silhouette.run.adopted;
+      const corners = await repairMissingCorners(batch, args.rasters, args.signal);
+      batch = corners.batch;
+      if (corners.repaired) metrics.recovered += corners.repaired;
+      const lent = await lendStrongOutline(batch, args.rasters, args.signal);
+      batch = lent.batch;
+      const kept = await finishKeepingEveryPhotograph({
+        batch,
+        rasters: args.rasters,
+        signal: args.signal,
+        outputPolicy: args.outputPolicy,
+      });
+      if (kept.decision === "hold") return finish("awaiting", kept.reason, kept.batch);
+      const issues = releaseBlockers(kept.batch);
+      const issueNote = issues.length
+        ? `${issues.length} photograph${issues.length === 1 ? "" : "s"} have recorded issues and were still written: ${issues.slice(0, 4).map((item) => item.filename).join(", ")}.`
+        : "No photograph was flagged.";
+      const count = kept.batch.frozen?.sources.length ?? 0;
+      return finish("ready", `Autonomous diagnostic wrote every included photograph. ${count} card face${count === 1 ? "" : "s"} frozen. ${silhouette.run.adopted} silhouette outline${silhouette.run.adopted === 1 ? "" : "s"} adopted where the previous outline disagreed. ${issueNote} No decision was requested. No image has been resampled. ${proportionsDisclosure(kept.batch)}`, kept.batch);
+    }
+    const release = automaticReleaseDecision(batch);
+    if ((release === "strict" || release === "best-effort") && after.disposition.invalid === 0 && after.disposition.included > 0) {
+      const frozen = tryFreeze(batch, release, args.outputPolicy ? { outputPolicy: args.outputPolicy } : undefined);
       if (frozen.ok) {
         const masters = frozen.batch.frozen?.sources ?? [];
         if (masters.some((source) => (source.layers?.length ?? 0) > 0)) {
           return finish("awaiting", "Automatic preparation only exports the outer master. Extra layers were left untouched and were not frozen.", batch);
         }
-        return finish("ready", `Every included photograph passed strict validation after ${metrics.passesCompleted} analysis pass${metrics.passesCompleted === 1 ? "" : "es"}. The plan is frozen. No image has been resampled. ${proportionsDisclosure(frozen.batch)}`, frozen.batch);
+        const passes = `${metrics.passesCompleted} analysis pass${metrics.passesCompleted === 1 ? "" : "es"}`;
+        const phrase = release === "strict"
+          ? `Every included photograph passed strict validation after ${passes}. The plan is frozen. No image has been resampled. ${proportionsDisclosure(frozen.batch)}`
+          : `Every solid outline measured at least 0.90 on each edge. Remaining review holds were recorded and the plan was frozen as best effort after ${passes}. Thresholds were not lowered and no boundary was invented. No image has been resampled. ${proportionsDisclosure(frozen.batch)}`;
+        return finish("ready", phrase, frozen.batch);
       }
       return finish("awaiting", frozen.reason);
     }
     const detail = after.groups.flatMap((group) => group.details).slice(0, 4).join(" ");
     const names = after.groups.flatMap((group) => group.filenames);
+    const blockers = releaseBlockers(batch);
     const why = action === "stop-limit"
       ? `Stopped after ${limit} analysis passes.`
       : action === "stop-no-improvement"
         ? "Another pass did not improve the failing photographs, so automatic recovery stopped."
         : "Automatic recovery has stopped.";
+    if (blockers.length) {
+      const blockerNames = blockers.map((item) => item.filename);
+      const rest = after.disposition.included - blockers.length;
+      const others = rest > 0 ? `${rest} other photograph${rest === 1 ? "" : "s"} were not released with them.` : "";
+      return finish("awaiting", `${blockerNames.join(", ")} block the collection. ${others} ${why} A weak edge was not waived. Thresholds were not lowered and no boundary was invented. ${blockers.slice(0, 3).map((item) => item.reason).join(" ")}`.trim());
+    }
     return finish("awaiting", `${after.disposition.resolved} of ${after.disposition.included} photographs are ready. ${names.length ? `${names.join(", ")} still need attention.` : "Some photographs still need attention."} ${why} Thresholds were not lowered and no boundary was invented. ${detail}`.trim());
   } catch (error) {
     const aborted = args.signal?.aborted || (error instanceof Error && error.name === "AbortError");

@@ -12,7 +12,7 @@ import { augmentDetection, cohortScales, collectiveBaseline, marginFractions, me
 import { visionRequestPlan } from "../src/lib/scriptorium/vision-plan.ts";
 import { applyUnlocked, autoCalibrateReference, sampleAcrossEdges } from "../src/lib/scriptorium/calibrate.ts";
 import { findingModel, loupeGeometry, readMeter, stepLoupe } from "../src/lib/scriptorium/present.ts";
-import { workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
+import { deliveredOriginalKeys, workspaceStorageKeys } from "../src/lib/scriptorium/session.ts";
 import { executeFrozenPlan } from "../src/lib/scriptorium/execute.ts";
 import { evictRasters, retainedRasterBytes } from "../src/lib/scriptorium/cache.ts";
 import { carveLayers, carveMask, complementaryCoverage, compositeOver, compositePartition, exactPartition, rgbaEqual, sourceLayerPolygons, tightCrop } from "../src/lib/scriptorium/layers.ts";
@@ -1048,6 +1048,10 @@ test("exact three with four credible quads flags the extra instead of silently d
 test("workspace reset keys do not include unrelated storage", () => {
   const keys = workspaceStorageKeys(["ledger", "bytes:abc", "profile:one", "cache:preview", "vision:x", "auth-session", "ttos-deck"]);
   assert.deepEqual(keys, ["ledger", "bytes:abc", "profile:one", "cache:preview", "vision:x"]);
+});
+
+test("a delivered diagnostic drops original bytes and the reload ledger only", () => {
+  assert.deepEqual(deliveredOriginalKeys(["src_a", "src_b"]), ["ledger", "bytes:src_a", "bytes:src_b"]);
 });
 
 test("a weak bottom edge fails review even when the other edges are strong", async () => {

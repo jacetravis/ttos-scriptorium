@@ -78,6 +78,17 @@ export function reliquaryEntryName(layout: ReliquaryLayout, sourceId: string, ex
   return { path: `images/${filename}`, filename, role: "card-face", faceNumber };
 }
 
+/** Names a Reliquary zip must contain before it can be offered. Does not invent a file. */
+export function reliquaryStructureIssues(names: readonly string[]): string[] {
+  const has = (suffix: string) => names.some((name) => name === suffix || name.endsWith(`/${suffix}`));
+  const issues: string[] = [];
+  if (!has("deck.json")) issues.push("deck.json is missing.");
+  if (!has("cards.csv")) issues.push("cards.csv is missing.");
+  const hasImages = names.some((name) => name === "images" || name.startsWith("images/"));
+  if (!hasImages) issues.push("images/ is missing.");
+  return issues;
+}
+
 export function reliquaryCardRow(faceNumber: number, image: string): ReliquaryCard {
   return {
     name: `Card ${String(faceNumber).padStart(3, "0")}`,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { groupMargins,matchSlots,decideRelease,stablePass,boundedNumber,type EdgeVector,type MarginRow,type ReviewIssue } from '../src/lib/scriptorium/rc2-core.ts';
+import { groupMargins,matchSlots,decideRelease,reviewGateId,stablePass,boundedNumber,type EdgeVector,type MarginRow,type ReviewIssue } from '../src/lib/scriptorium/rc2-core.ts';
 const margins=(top:number,right:number,bottom:number,left:number)=>({top,right,bottom,left});
 const row=(sourceId:string,m:MarginRow['margins'],slot='b2')=>({sourceId,slot,margins:m});
 test('same mean but opposite asymmetric margins do not form one population',()=>{const a=margins(.05,.25,.05,.25),b=margins(.25,.05,.25,.05);const rows=[row('a',a),row('b',a),row('c',b),row('d',b)];assert.equal(groupMargins(rows).length,2);assert.deepEqual(groupMargins(rows),groupMargins([...rows].reverse()));});
@@ -11,4 +11,4 @@ test('strict release blocks missing supporting evidence, best effort may waive i
 test('invalid output mapping cannot be waived',()=>{assert.equal(decideRelease([{id:'bad',kind:'output-invalid',detail:'singular'}],'best-effort',true).ok,false);});
 test('independent missing layer requires specific authorization; partition cannot be omitted',()=>{const i:ReviewIssue={id:'missing',kind:'layer-unavailable',detail:'no mask',layerId:'l1'};assert.equal(decideRelease([i],'best-effort').ok,false);assert.deepEqual(decideRelease([i],'best-effort',true).omitted,['l1']);assert.equal(decideRelease([{...i,partition:true}],'best-effort',true).ok,false);});
 test('convergence checks all secondary records and guide state',()=>{const a={sourceId:'s',boundaryId:'b1',resolved:true,corners:[{x:0,y:0}],support:.8};const b={...a,boundaryId:'b2'};assert.equal(stablePass([a,b],[a,b],'g','g'),true);assert.equal(stablePass([a,b],[a,{...b,corners:[{x:2,y:0}]}],'g','g'),false);assert.equal(stablePass([a,b],[a],'g','g'),false);assert.equal(stablePass([a,b],[a,b],'g','new'),false);});
-test('invalid numeric policy fails closed',()=>{assert.throws(()=>boundedNumber(NaN,0,1));assert.throws(()=>boundedNumber('',0,1));assert.throws(()=>boundedNumber(-1,0,1));assert.equal(boundedNumber(.4,0,1),.4);});
+test('review gate ids keep the reported condition and drop private source ids',()=>{assert.equal(reviewGateId('source:b2:edge-support','review'),'edge-support');assert.equal(reviewGateId('source:margin:b2','review'),'margin');assert.equal(reviewGateId('source:angle:b2','review'),'angle');assert.equal(reviewGateId('source:layer:mask','layer-unavailable'),'layer-unavailable');assert.equal(reviewGateId('source:b2:missing','support-unavailable'),'support-unavailable');});

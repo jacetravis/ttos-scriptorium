@@ -28,6 +28,8 @@ export type DetectParams = {
   lockDetection?: boolean;
   /** support-area is the previous ranker, kept so accuracy can be compared. */
   rank?: "quality" | "support-area";
+  /** When set, a quad far from this width/height is ranked down. It does not create corners. */
+  aspectHint?: number | null;
 };
 
 export type RankedQuad = {
@@ -1047,6 +1049,13 @@ function* detectionSteps(raster: Raster, params: DetectParams): Generator<number
       ? maskAgreement(solid, raster.width, raster.height, turned)
       : { coverage: 1, precision: 1 };
     quality = penalizeObjectMismatch(quality, agreement.coverage, agreement.precision, objectLike);
+    if (params.aspectHint && params.aspectHint > 0) {
+      const widthPx = (dist(turned[0], turned[1]) + dist(turned[3], turned[2])) / 2;
+      const heightPx = (dist(turned[0], turned[3]) + dist(turned[1], turned[2])) / 2;
+      const raw = widthPx / Math.max(heightPx, 1e-6);
+      const gap = Math.abs(raw - params.aspectHint) / Math.max(raw, params.aspectHint, 1e-6);
+      if (gap > 0.08) quality *= Math.max(0.5, 1 - (gap - 0.08) * 1.5);
+    }
     choices.push({
       quad: turned,
       lines: refined.lines.length === 4 ? refined.lines : [],
@@ -1152,7 +1161,9 @@ function detectionAcceptable(detection: Detection): boolean {
   return strength.mean >= 0.34 && strength.min >= 0.12;
 }
 
-function downscaleRaster(raster: Raster, maxSide: number): Raster {
+export const SEARCH_LONG_EDGE = 1200;
+
+export function downscaleRaster(raster: Raster, maxSide: number): Raster {
   const scale = Math.min(1, maxSide / Math.max(raster.width, raster.height));
   if (scale >= 0.999) return raster;
   const width = Math.max(1, Math.round(raster.width * scale));
@@ -1188,7 +1199,7 @@ export async function detectReporting(
   onProgress: (fraction: number) => void | Promise<void>,
 ): Promise<Detection> {
   const long = Math.max(raster.width, raster.height);
-  const working = long <= 1200 ? raster : downscaleRaster(raster, 1200);
+  const working = long <= SEARCH_LONG_EDGE ? raster : downscaleRaster(raster, SEARCH_LONG_EDGE);
   let found = await detectReportingRaw(working, params, onProgress);
   if (!params.lockDetection && !detectionAcceptable(found)) {
     const trials: Array<Partial<DetectParams>> = [];
@@ -1211,11 +1222,21 @@ export async function detectReporting(
     }
   }
   if (working === raster) return found;
+  return acceptSearchedDetection(raster, found, params, raster.width / working.width, raster.height / working.height);
+}
+
+/** Corners from a reduced search, accepted only when the original pixels still support them. */
+export function acceptSearchedDetection(
+  raster: Raster,
+  found: Detection,
+  params: DetectParams,
+  scaleX: number,
+  scaleY: number,
+): Detection {
+  if (Math.abs(scaleX - 1) < 1e-9 && Math.abs(scaleY - 1) < 1e-9) return found;
   if (!found.corners) return found;
-  const sx = raster.width / working.width;
-  const sy = raster.height / working.height;
-  const quad = scaleQuadBy(found.corners, sx, sy);
-  const reach = clamp(Math.round((params.searchRadius ?? 8) * Math.max(sx, sy)), 4, 80);
+  const quad = scaleQuadBy(found.corners, scaleX, scaleY);
+  const reach = clamp(Math.round((params.searchRadius ?? 8) * Math.max(scaleX, scaleY)), 4, 80);
   const snappedRaw = snapQuadToRidges(raster, quad, params.sensitivity, reach);
   let snapped = snappedRaw ?? quad;
   if (snappedRaw) {
@@ -1231,7 +1252,10 @@ export async function detectReporting(
     return { ...found, corners: null, warnings: [...found.warnings, "The scaled candidate was not a usable quadrilateral on the original."] };
   }
   const measured = measureEdges(raster, snapped, params.sensitivity, reach);
-  if (Math.max(...measured.support) < 0.08) {
+  const coarseMin = found.support && found.support.length === 4 ? Math.min(...found.support) : 0;
+  const fullMin = Math.min(...measured.support);
+  const lostOnRefine = coarseMin >= 0.34 && fullMin < 0.12;
+  if (Math.max(...measured.support) < 0.08 || lostOnRefine) {
     return {
       ...found,
       corners: null,
@@ -1245,8 +1269,8 @@ export async function detectReporting(
     corners: snapped,
     support: measured.support,
     residualPx: measured.residualPx,
-    alternateQuads: (found.alternateQuads ?? []).map((item) => scaleQuadBy(item, sx, sy)),
-    overlayPoints: found.overlayPoints.map((point) => scalePoint(point, sx, sy)),
+    alternateQuads: (found.alternateQuads ?? []).map((item) => scaleQuadBy(item, scaleX, scaleY)),
+    overlayPoints: found.overlayPoints.map((point) => scalePoint(point, scaleX, scaleY)),
   };
 }
 
