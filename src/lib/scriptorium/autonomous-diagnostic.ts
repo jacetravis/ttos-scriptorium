@@ -4,6 +4,7 @@ import { SCRIPTORIUM_VERSION } from "./release.ts";
 import {
   anchorFor,
   buildCandidate,
+  evidenceForCandidate,
   latestCandidate,
   primaryBoundary,
   revisionForSource,
@@ -11,6 +12,7 @@ import {
   type RasterPool,
 } from "./plan.ts";
 import type { BatchState, FrozenPlan, Quad, Raster } from "./types.ts";
+import { EDGE_IDS } from "./types.ts";
 import { compareQuads, diagnoseSilhouette, toSourceQuad } from "./reference/silhouette-candidate.mjs";
 import { finalizeDiagnosticLedger } from "./reference/diagnostic-ledger.mjs";
 
@@ -36,6 +38,8 @@ export type AutonomousTrace = {
   sourceQuad: Quad | null;
   analysisSize: [number, number] | null;
   attempts: unknown[];
+  recoveryTrigger: string | null;
+  selectedCue: string | null;
 };
 
 export type AutonomousRun = {
@@ -61,9 +65,23 @@ type SilhouetteResult = {
   decision?: string;
 };
 
-function asQuad(points: Array<{ x: number; y: number }> | null): Quad | null {
-  if (!points || points.length !== 4) return null;
-  return canonicalizeQuad(points, 0);
+type CueAttempt = {
+  cue?: string;
+  status?: string;
+  selected?: (SilhouetteSelected & { advisoryPass?: boolean }) | null;
+};
+
+function attemptByCue(diagnosed: SilhouetteResult, cue: string): CueAttempt | null {
+  const attempt = (diagnosed.attempts as CueAttempt[]).find((item) => item.cue === cue);
+  return attempt ?? null;
+}
+
+function incumbentSupport(batch: BatchState, sourceId: string): number[] | null {
+  const candidate = latestCandidate(batch, sourceId);
+  const evidence = candidate ? evidenceForCandidate(batch, candidate) : null;
+  if (!candidate?.corners || !evidence) return null;
+  const support = EDGE_IDS.map((edge) => evidence.support[edge]);
+  return support.every((value) => Number.isFinite(value)) ? support : null;
 }
 
 async function takeRaster(
@@ -76,6 +94,11 @@ async function takeRaster(
   rasters.signal?.throwIfAborted();
   const raster = await rasters.acquire(id);
   return { raster, done: () => rasters.release?.(id) };
+}
+
+function asQuad(points: Array<{ x: number; y: number }> | null): Quad | null {
+  if (!points || points.length !== 4) return null;
+  return canonicalizeQuad(points, 0);
 }
 
 function frameFraction(quad: Quad, width: number, height: number): number {
@@ -128,17 +151,30 @@ export async function applySilhouetteDiagnostics(
       sourceQuad: null,
       analysisSize: null,
       attempts: [],
+      recoveryTrigger: null,
+      selectedCue: null,
     };
     try {
       if (!borrowed.raster || !revision || !primary || locked) {
         if (locked) trace.reason = "A user-adjusted corner was left untouched. Autonomous mode did not apply it as a hint.";
       } else {
       const thumb = downscaleRaster(borrowed.raster, ANALYSIS_LONG_EDGE);
-      const diagnosed = diagnoseSilhouette(thumb.data, thumb.width, thumb.height, { channels: 4 }) as SilhouetteResult;
+      const support = incumbentSupport(batch, source.id);
+      const existingFractionNow = existing ? frameFraction(existing, source.width, source.height) : 0;
+      const looksSolid = !!existing && quadIssues(existing).length === 0 && !!support && Math.min(...support) >= 0.9 && existingFractionNow >= 0.25 && existingFractionNow <= 0.8;
+      let diagnosed = diagnoseSilhouette(thumb.data, thumb.width, thumb.height, { channels: 4 }) as SilhouetteResult;
+      const firstFourth = attemptByCue(diagnosed, "value-smoothed-wide");
+      if (firstFourth?.status === "skipped" && !looksSolid) {
+        trace.recoveryTrigger = !existing ? "incumbent-missing" : quadIssues(existing).length ? "incumbent-invalid" : "incumbent-not-solid";
+        diagnosed = diagnoseSilhouette(thumb.data, thumb.width, thumb.height, { channels: 4, forceRecovery: true }) as SilhouetteResult;
+      } else if (firstFourth?.status !== "skipped") {
+        trace.recoveryTrigger = "no-primary-advisory";
+      }
       trace.status = diagnosed.status;
       trace.findings = diagnosed.findings ?? [];
       trace.decision = diagnosed.decision ?? null;
       trace.attempts = diagnosed.attempts ?? [];
+      trace.selectedCue = diagnosed.selected?.cue ?? null;
       trace.analysisSize = diagnosed.selected?.analysisSize ?? [thumb.width, thumb.height];
       const mapped = diagnosed.selected
         ? asQuad(toSourceQuad(diagnosed.selected, source.width, source.height) as Array<{ x: number; y: number }> | null)
@@ -149,10 +185,10 @@ export async function applySilhouetteDiagnostics(
         trace.comparison = compared ? { iou: compared.iou, maxCornerDeltaPx: compared.maxCornerDeltaPx } : null;
       }
       const agree = (trace.comparison?.iou ?? 0) >= 0.92;
-      const existingFraction = existing ? frameFraction(existing, source.width, source.height) : 0;
       const proposedFraction = mapped ? frameFraction(mapped, source.width, source.height) : 0;
-      const existingBroken = !existing || existingFraction < proposedFraction * 0.55 || existingFraction > proposedFraction * 1.65 || quadIssues(existing).length > 0;
-      const adopt = !!mapped && quadIssues(mapped).length === 0 && (existingBroken || !agree);
+      const existingBroken = !existing || existingFractionNow < proposedFraction * 0.55 || existingFractionNow > proposedFraction * 1.65 || quadIssues(existing).length > 0;
+      const satisfactory = looksSolid && agree;
+      const adopt = !!mapped && quadIssues(mapped).length === 0 && !satisfactory && (existingBroken || !agree);
       if (!mapped) {
         trace.reason = "No silhouette candidate. Existing geometry, if any, is unchanged.";
       } else if (!adopt && agree) {

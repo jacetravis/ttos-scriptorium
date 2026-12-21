@@ -28,7 +28,7 @@ export function silhouetteCandidate(pixels,w,h,{channels=4, maxArea=.88,minArea=
  * A proposal is not permission to warp: the existing full-resolution geometry,
  * homography, source bounds, and sampling safety checks must still run.
  */
-export function diagnoseSilhouette(pixels,w,h,{channels=4,maxArea=.88,minArea=.18,minRatio=.35,maxRatio=.85}={}) {
+export function diagnoseSilhouette(pixels,w,h,{channels=4,maxArea=.88,minArea=.18,minRatio=.35,maxRatio=.85,forceRecovery=false}={}) {
   if (!Number.isInteger(w)||!Number.isInteger(h)||w<16||h<16||w*h>1500000||
       ![3,4].includes(channels)||pixels.length!==w*h*channels) {
     return {schema:"scriptorium-silhouette-diagnostic/2",status:"no-candidate",selected:null,
@@ -49,6 +49,21 @@ export function diagnoseSilhouette(pixels,w,h,{channels=4,maxArea=.88,minArea=.1
     }catch(e){trace.status="error";trace.error=String(e?.message??e);findings.push("cue-error:"+cue);}
     trace.durationMs=performance.now()-started;attempts.push(trace);
   }
+  // Smoothed wider contrast sweep: diagnostic-only extra attempt after weak/missing primary hypotheses.
+  // Separate method trace; no changes to production pixels or other geometry candidates.
+  const strong=proposals.find(c=>c.advisoryPass);
+  if(!strong||forceRecovery){
+    const started=performance.now(),cue="value-smoothed-wide",offsets=[-18,-9,0,9,18,27,36,45,54,63];
+    const trace={cue,trigger:forceRecovery?"explicit-diagnostic-replay":"no-primary-advisory",options:{...opts,smoothing:"separable-binomial-7",offsets},thresholds:[]};
+    try{
+      const c=detectCue(smoothValue(value,w,h),w,h,opts,cue,trace,offsets);
+      trace.status=c?"candidate":"no-candidate";trace.selected=c??null;
+      if(c)proposals.push(c);
+    }catch(e){trace.status="error";trace.error=String(e?.message??e);findings.push("cue-error:"+cue);}
+    trace.durationMs=performance.now()-started;attempts.push(trace);
+  }else{
+    attempts.push({cue:"value-smoothed-wide",status:"skipped",reason:"existing-advisory-candidate",thresholds:[],durationMs:0});
+  }
   // Preserve the original tested value -> chroma priority if locally supported.
   // Inverted-value adds dark-on-light recovery; it does not displace a valid baseline by score alone.
   let chosen=proposals.find(c=>c.advisoryPass)??proposals.reduce((a,b)=>!a||b.score>a.score?b:a,null);
@@ -63,6 +78,19 @@ export function diagnoseSilhouette(pixels,w,h,{channels=4,maxArea=.88,minArea=.1
   const status=chosen.advisoryPass&&!incompatible?"advisory-candidate":"best-effort-candidate";
   return {schema:"scriptorium-silhouette-diagnostic/2",analysisSize:[w,h],status,selected:chosen,
     attempts,agreements,findings,decision:"Render the selected candidate only if full-resolution technical safety checks pass; diagnostic status is not verified card quality."};
+}
+// 7-tap binomial blur, sigma ~1.22 at 960-pixel thumbnail scale, clamped border.
+function smoothValue(value,w,h){
+  const weights=[1,6,15,20,15,6,1],tmp=new Float32Array(value.length),out=new Uint8Array(value.length);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    let acc=0;for(let k=-3;k<=3;k++)acc+=weights[k+3]*value[y*w+Math.max(0,Math.min(w-1,x+k))];
+    tmp[y*w+x]=acc/64;
+  }
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    let acc=0;for(let k=-3;k<=3;k++)acc+=weights[k+3]*tmp[Math.max(0,Math.min(h-1,y+k))*w+x];
+    out[y*w+x]=Math.round(acc/64);
+  }
+  return out;
 }
 function otsu(a){
   const bins=new Float64Array(256); for(const t of a)bins[t]++;
@@ -140,8 +168,8 @@ function bilinear(a,w,h,x,y){
   x=Math.max(0,Math.min(w-1.001,x));y=Math.max(0,Math.min(h-1.001,y));let i=Math.floor(x),j=Math.floor(y),u=x-i,v=y-j,k=j*w+i;
   return (1-v)*((1-u)*a[k]+u*a[k+1])+v*((1-u)*a[k+w]+u*a[k+w+1]);
 }
-function detectCue(value,w,h,opts,cue,trace){
-  let t=otsu(value),ts=[...new Set([-18,-9,0,9,18].map(d=>Math.max(30,Math.min(225,t+d))))].sort((a,b)=>a-b),cs=[];
+function detectCue(value,w,h,opts,cue,trace,offsets=[-18,-9,0,9,18]){
+  let t=otsu(value),ts=[...new Set(offsets.map(d=>Math.max(30,Math.min(225,t+d))))].sort((a,b)=>a-b),cs=[];
   if(trace)trace.otsu=t;
   for(let threshold of ts){
     const thresholdTrace=trace?{threshold,components:[],componentSummary:{totalComponents:0,smallComponents:0,smallComponentPixels:0,largestSmallComponent:0}}:null;
