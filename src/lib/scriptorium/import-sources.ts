@@ -1,4 +1,5 @@
 import { crc32 } from "./io.ts";
+import type { ImportCensusEntry } from "./types.ts";
 
 /**
  * Photographs, or one zip that contains them.
@@ -15,9 +16,9 @@ const ENTRY_BYTE_LIMIT = 40 * 1024 * 1024;
 const ARCHIVE_BYTE_LIMIT = 1024 * 1024 * 1024;
 const IMAGE_LIMIT = 2000;
 
-export type ZipImage = { name: string; type: string; data: Uint8Array };
+export type ZipImage = { name: string; type: string; data: Uint8Array; originalPath: string; ordinal: number; entryId: string };
 
-export type ZipRead = { images: ZipImage[]; skipped: number; failures: string[] };
+export type ZipRead = { images: ZipImage[]; skipped: number; failures: string[]; census: ImportCensusEntry[]; censusComplete: boolean };
 
 export function isZipUpload(file: { name: string; type?: string }): boolean {
   const name = file.name.toLowerCase();
@@ -125,9 +126,11 @@ export async function imagesInZip(bytes: Uint8Array, onProgress?: (message: stri
   if (count === 0xffff || directoryOffset === 0xffffffff) throw new Error("That zip is too large to open here.");
   const images: ZipImage[] = [];
   const failures: string[] = [];
+  const census: ImportCensusEntry[] = [];
   const used = new Set<string>();
   let skipped = 0;
   let unpacked = 0;
+  let censusComplete = true;
   let cursor = directoryOffset;
   for (let index = 0; index < count; index++) {
     if (cursor + 46 > bytes.length || u32(bytes, cursor) !== 0x02014b50) throw new Error("That zip is incomplete.");
@@ -151,22 +154,28 @@ export async function imagesInZip(bytes: Uint8Array, onProgress?: (message: stri
     }
     if ((flags & 1) !== 0) {
       failures.push(`${basenameOf(name)} is encrypted and was not unpacked.`);
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "unpack-failed", reason: "encrypted" });
       continue;
     }
     if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff) {
       failures.push(`${basenameOf(name)} is too large to open here.`);
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "unpack-failed", reason: "zip64" });
       continue;
     }
     if (uncompressedSize > ENTRY_BYTE_LIMIT || (method === 0 && compressedSize > ENTRY_BYTE_LIMIT)) {
       failures.push(`${basenameOf(name)} is over 40 MB and was not imported.`);
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "unpack-failed", reason: "over-40mb" });
       continue;
     }
     if (method !== 0 && method !== 8) {
       failures.push(`${basenameOf(name)} uses an unsupported zip method and was not unpacked.`);
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "unpack-failed", reason: "unsupported-method" });
       continue;
     }
     if (images.length >= IMAGE_LIMIT) {
       failures.push(`Only the first ${IMAGE_LIMIT} photographs in a zip are imported.`);
+      censusComplete = false;
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "limit", reason: "image-limit" });
       break;
     }
     if (localOffset + 30 > bytes.length || u32(bytes, localOffset) !== 0x04034b50) throw new Error("That zip is incomplete.");
@@ -183,23 +192,29 @@ export async function imagesInZip(bytes: Uint8Array, onProgress?: (message: stri
     } catch (error) {
       const reason = error instanceof Error ? error.message : "could not be unpacked";
       failures.push(`${basenameOf(name)} ${reason}.`);
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "unpack-failed", reason });
       continue;
     }
     if (data.byteLength > ENTRY_BYTE_LIMIT) {
       failures.push(`${basenameOf(name)} is over 40 MB and was not imported.`);
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "unpack-failed", reason: "over-40mb" });
       continue;
     }
     if (uncompressedSize !== 0 && data.byteLength !== uncompressedSize) {
       failures.push(`${basenameOf(name)} unpacked to an unexpected size and was not imported.`);
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "unpack-failed", reason: "size-mismatch" });
       continue;
     }
     if (expectedCrc !== 0 && crc32(data) !== expectedCrc) {
       failures.push(`${basenameOf(name)} did not match its checksum and was not imported.`);
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "unpack-failed", reason: "checksum" });
       continue;
     }
     unpacked += data.byteLength;
     if (unpacked > ARCHIVE_BYTE_LIMIT) {
       failures.push("The zip is larger than 1 GB uncompressed. Later photographs were not imported.");
+      censusComplete = false;
+      census.push({ entryId: `zip:${index}`, originalPath: name, ordinal: index, filename: null, sourceId: null, status: "limit", reason: "archive-byte-limit" });
       break;
     }
     let filename = basenameOf(name);
@@ -213,35 +228,48 @@ export async function imagesInZip(bytes: Uint8Array, onProgress?: (message: stri
       filename = `${stem}-${n}${suffix}`;
     }
     used.add(filename.toLowerCase());
-    images.push({ name: filename, type: mimeFor(ext), data });
+    const entryId = `zip:${index}`;
+    census.push({ entryId, originalPath: name, ordinal: index, filename, sourceId: null, status: "imported", reason: null });
+    images.push({ name: filename, type: mimeFor(ext), data, originalPath: name, ordinal: index, entryId });
   }
-  return { images, skipped, failures };
+  return { images, skipped, failures, census, censusComplete };
 }
 
-export async function filesForImport(files: File[], onProgress?: (message: string) => void): Promise<{ files: File[]; notices: string[]; failures: string[] }> {
+export async function filesForImport(files: File[], onProgress?: (message: string) => void): Promise<{ files: File[]; notices: string[]; failures: string[]; census: ImportCensusEntry[]; origins: ImportCensusEntry[]; censusComplete: boolean; stem: string | null }> {
   const opened: File[] = [];
+  const origins: ImportCensusEntry[] = [];
   const notices: string[] = [];
   const failures: string[] = [];
+  const census: ImportCensusEntry[] = [];
+  let censusComplete = true;
+  let stem: string | null = null;
   for (const file of files) {
     if (!isZipUpload(file)) {
       opened.push(file);
+      origins.push({ entryId: `file:${opened.length}`, originalPath: file.name, ordinal: opened.length - 1, filename: file.name, sourceId: null, status: "imported", reason: null });
       continue;
     }
     onProgress?.(`Opening ${file.name}`);
+    if (!stem) stem = file.name.replace(/\.zip$/i, "");
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const read = await imagesInZip(bytes, onProgress);
+      if (!read.censusComplete) censusComplete = false;
       if (!read.images.length && !read.failures.length) {
         failures.push(`${file.name} does not contain a JPEG, PNG, or WebP.`);
       }
       if (read.skipped) notices.push(`${file.name}: left ${read.skipped} file${read.skipped === 1 ? "" : "s"} that ${read.skipped === 1 ? "is" : "are"} not a photograph.`);
       failures.push(...read.failures.map((item) => `${file.name}: ${item}`));
+      census.push(...read.census);
       for (const image of read.images) {
         opened.push(new File([bytesCopy(image.data)], image.name, { type: image.type }));
+        const origin = read.census.find((entry) => entry.entryId === image.entryId);
+        if (origin) origins.push(origin);
       }
     } catch (error) {
       failures.push(`${file.name}: ${error instanceof Error ? error.message : "could not be opened"}`);
+      censusComplete = false;
     }
   }
-  return { files: opened, notices, failures };
+  return { files: opened, notices, failures, census, origins, censusComplete, stem };
 }

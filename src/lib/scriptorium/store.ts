@@ -55,6 +55,7 @@ import { resampleMaster, telemetry } from "./resample.ts";
 import { deleteWorkspaceStorage, deliveredOriginalKeys, sessionDelete, sessionGet, sessionKeys, sessionSet } from "./session.ts";
 import {
   diagnosticOutputPolicy,
+  forgeOutputPolicy,
   interpretSavePicker,
   isIdentityOutput,
   normalizeOutputPolicy,
@@ -577,7 +578,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       .catch(() => null);
     try {
       const saved = await sessionGet<Persisted>("ledger");
-      const outputPolicy = diagnosticOutputPolicy();
+      const outputPolicy = saved?.batch?.sources?.length
+        ? forgeOutputPolicy({ sources: saved.batch.sources, stem: saved.batch.archiveStem ?? null })
+        : diagnosticOutputPolicy();
       if (gen !== workspaceGeneration) return;
       if (!saved?.batch) {
         set({ restored: true, mode: "automatic", auto: emptyAuto(), outputPolicy });
@@ -746,7 +749,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       return;
     }
     let batch = state.batch;
-    const policy = diagnosticOutputPolicy();
+    const policy = forgeOutputPolicy({ sources: batch.sources, stem: batch.archiveStem ?? null });
     const frozen = batch.frozen;
     const currentKey = frozen?.outputPolicy ? pixelPolicyKey(normalizeOutputPolicy(frozen.outputPolicy)) : null;
     const needsPlan = !frozen || (currentKey ? currentKey !== pixelPolicyKey(policy) : !isIdentityOutput(policy));
@@ -1074,15 +1077,25 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     for (let i = 0; i < Math.min(2, sources.length); i++) pumps.push(pump());
     await Promise.all(pumps);
     if (gen !== workspaceGeneration) return;
+    const census = opened.census.map((entry) => ({ ...entry }));
     for (let index = 0; index < sources.length; index++) {
       const result = decodedResults[index];
       if (!result) continue;
+      const origin = opened.origins[index];
       if ("error" in result) {
         errors.push(`${result.file.name}: ${result.error}`);
+        const row = origin ? census.find((entry) => entry.entryId === origin.entryId) : undefined;
+        if (row) {
+          row.status = "decode-failed";
+          row.reason = result.error;
+          row.sourceId = null;
+        }
         continue;
       }
       const { file, bytes, sha, decoded } = result;
       const id = sourceId(sha, batch.sources.length + 1);
+      const row = origin ? census.find((entry) => entry.entryId === origin.entryId) : undefined;
+      if (row) row.sourceId = id;
       await rememberBytes(gen, id, bytes);
       if (gen !== workspaceGeneration) return;
       originals.set(id, { raster: decoded.raster, filename: file.name });
@@ -1105,6 +1118,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
             viewTurns: 0,
             orientationPipeline: ORIENTATION_PIPELINE,
             importOrder: batch.sources.length + 1,
+            originalPath: origin?.originalPath,
+            archiveOrdinal: origin?.ordinal,
+            entryId: origin?.entryId,
           },
         ],
         referenceSourceId: batch.referenceSourceId ?? id,
@@ -1118,6 +1134,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ busy: null, error: problems.join(" ") || "No images were imported." });
       return;
     }
+    batch = { ...batch, importCensus: census, archiveStem: opened.stem, censusComplete: opened.censusComplete };
     const committed = commit(batch, draft);
     if (get().mode === "automatic") {
       const activeId = firstNew ?? committed.batch.referenceSourceId;
@@ -1769,8 +1786,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
             busy: null,
             stage: "export",
             error: null,
-            note: `${reliquary ? "Your deck is ready for the Reliquary. " : ""}Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. Original bytes were not changed.${measured}${reviewNote} Original copies were removed from this browser after the archive was built. Files on your device were not deleted.`,
-            auto: { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: reliquary ? `Your deck is ready for the Reliquary.${measured}${reviewNote}` : `Archive saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}.${measured}${reviewNote}` },
+            note: `${reliquary ? (result.importerCompatible ? "Your deck is ready for the Reliquary. " : "The archive was verified. It is not marked ready to import. ") : ""}Saved the verified archive${saveHandle.name ? ` to ${saveHandle.name}` : ""}. Original bytes were not changed.${measured}${reviewNote} Original copies were removed from this browser after the archive was built. Files on your device were not deleted.`,
+            auto: { ...get().auto, phase: "completed", ready: true, importReady: result.importerCompatible === true, exportFraction: 1, stage: "Export completed", termination: reliquary ? `${result.importerCompatible ? "Your deck is ready for the Reliquary." : "The archive was verified. It is not marked ready to import."}${measured}${reviewNote}` : `Archive saved${saveHandle.name ? ` to ${saveHandle.name}` : ""}.${measured}${reviewNote}` },
           });
           await persist(get());
           await releaseDeliveredOriginals(next.sources.map((source) => source.id)).catch(() => {});
@@ -1779,15 +1796,15 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         offerStagedArchive(result, filename);
         retainedArchive = { blob: result.blob, filename, dispose: async () => {} };
         offered = true;
-        const diagnostic = imagePackage;
-        const downloadNote = diagnostic
+        const readyToImport = result.importerCompatible === true;
+        const downloadNote = reliquary
+          ? `${readyToImport ? "Your deck is ready for the Reliquary. Import this ZIP there. Card information can be added in the Reliquary." : "The archive was verified. It is not marked ready to import."} The browser chooses the download folder. This app cannot see that folder. The deck was not installed.${measured}${reviewNote} Original copies were removed from this browser after the archive was built. Files on your device were not deleted.`
+          : imagePackage
           ? `The diagnostic archive is ready. It contains the corrected images and the review ledger, not the original photographs. Open review/index.json first. The browser chooses the download folder. This app cannot see that folder. Original copies were removed from this browser after the archive was built. Files on your device were not deleted.${measured}`
           : state.mode === "automatic"
-          ? reliquary
-            ? `Your deck is ready for the Reliquary. The browser chooses the download folder. This app cannot see that folder. The deck was not installed.${measured}${reviewNote} Original copies were removed from this browser after the archive was built. Files on your device were not deleted.`
-            : `Archive verified. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.${measured}${reviewNote} Original copies were removed from this browser after the archive was built. Files on your device were not deleted.`
+          ? `Archive verified. The browser chooses the download folder. This app cannot see that folder. Original bytes were not changed.${measured}${reviewNote} Original copies were removed from this browser after the archive was built. Files on your device were not deleted.`
           : `Archive verified; browser download requested. Original bytes were not changed.${measured}${reviewNote}${reliquary ? " The deck was not installed." : ""} Original copies were removed from this browser after the archive was built. Files on your device were not deleted.`;
-        set({ batch: next, hasStagedArchive: true, hasEncodingReport: !!encodingReport, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, exportFraction: 1, stage: "Export completed", termination: downloadNote } : get().auto, note: downloadNote });
+        set({ batch: next, hasStagedArchive: true, hasEncodingReport: !!encodingReport, busy: null, stage: "export", auto: get().mode === "automatic" ? { ...get().auto, phase: "completed", ready: true, importReady: readyToImport, exportFraction: 1, stage: "Export completed", termination: downloadNote } : get().auto, note: downloadNote });
         await persist(get());
         await releaseDeliveredOriginals(next.sources.map((source) => source.id)).catch(() => {});
       } catch (err) {
@@ -2253,7 +2270,7 @@ async function runAutomaticPrepare(): Promise<void> {
   if (analysisAbort.signal.aborted) analysisAbort = new AbortController();
   const signal = analysisAbort.signal;
   try {
-    const policy = diagnosticOutputPolicy();
+    const policy = forgeOutputPolicy({ sources: state.batch.sources, stem: state.batch.archiveStem ?? null });
     useScriptorium.setState({ outputPolicy: policy });
     const result = await prepareAutomatically({
       batch: useScriptorium.getState().batch,

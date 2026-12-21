@@ -37,7 +37,7 @@ export type ReviewOutput = {
   census: unknown;
   encoderSetting: number | null;
   chroma: string | null;
-  role: "card-face" | "shared-back" | "collection";
+  role: "card-face" | "shared-back" | "collection" | "reserved-back";
   faceNumber: number | null;
 };
 

@@ -1,4 +1,5 @@
 import { createArchiveStage, type StagedArchive } from './archive-stage.ts';
+import { quadIssues } from './geometry.ts';
 import { runSource } from './source-worker-client.ts';
 import { claimArchivePath, sha256Hex } from './io.ts';
 import { decodeOriginal } from './decode.ts';
@@ -57,17 +58,24 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
   const packageMode=req.packageMode==='current'?'current':req.packageMode==='reliquary'?'reliquary':req.packageMode==='future'||req.packageMode==='deck'?'future':'studio';
   const imagePackage=packageMode!=='studio';
   const deliveries:DeliveryRecord[]=[];
-  const staged:Array<DeliveryRecord&{sourceId:string;role:'card-face'|'shared-back'|'collection';faceNumber:number|null;basename:string;filename:string}>=[];
+  const staged:Array<DeliveryRecord&{sourceId:string;role:'card-face'|'shared-back'|'collection'|'reserved-back';faceNumber:number|null;basename:string;filename:string}>=[];
   let resamples=0,completed=0,order=0,unpacked=0;
   const jpegPackage=imagePackage&&req.plan.outputPolicy?.fidelity==='threshold'&&thresholdProfile(req.plan.outputPolicy.thresholdProfile).encoding==='jpeg';
   const sourceTimings:SourceTiming[]=[];
   const collectionIds=req.plan.sources.map(source=>source.sourceId);
-  const layout:ReliquaryLayout|null=packageMode==='reliquary'?partitionCollection(collectionIds,req.cardOrder??req.plan.outputPolicy?.cardOrder??[],req.sharedBackSourceId??req.plan.outputPolicy?.sharedBackSourceId??null):null;
+  const explicitBack=req.sharedBackSourceId!==undefined?req.sharedBackSourceId:(req.plan.outputPolicy?.sharedBackSourceId??null);
+  const reserved=new Set(req.plan.outputPolicy?.reservedSourceIds??[]);
+  const blocked=new Set(req.plan.sources.filter(source=>quadIssues(source.corners).length>0||source.inverseHomography.length!==9||source.inverseHomography.some(value=>!Number.isFinite(value))).map(source=>source.sourceId));
+  const quarantine=new Set([...reserved].filter(id=>id!==explicitBack&&!blocked.has(id)));
+  const backBlocked=!!explicitBack&&blocked.has(explicitBack);
+  const effectiveBack=backBlocked?null:explicitBack;
+  const playableIds=collectionIds.filter(id=>!quarantine.has(id)&&!blocked.has(id));
+  const requestedOrder=req.cardOrder!==undefined?req.cardOrder:(req.plan.outputPolicy?.cardOrder??[]);
+  const layout:ReliquaryLayout|null=packageMode==='reliquary'?partitionCollection(playableIds,requestedOrder,effectiveBack):null;
   const byId=new Map(req.plan.sources.map(source=>[source.sourceId,source]));
-  const sequence=layout?layout.order.map(id=>{const item=byId.get(id);if(!item)throw new Error('Deck order named a photograph that is not in the plan.');return item;}):req.plan.sources;
+  const sequence=(layout?[...layout.order.map(id=>{const item=byId.get(id);if(!item)throw new Error('Deck order named a photograph that is not in the plan.');return item;}),...[...quarantine].map(id=>byId.get(id)).filter((item):item is FrozenPlan['sources'][number]=>!!item)]:req.plan.sources).filter(item=>!blocked.has(item.sourceId));
   try{
     if(!req.plan.sources.length)throw new Error('No sources in frozen plan.');
-    if(layout&&layout.faces.length===0)throw new Error('A deck needs at least one card face. The shared back is not a card. Clear the back, or add another photograph. Nothing was encoded.');
     if(imagePackage){
       const layers=req.plan.sources.reduce((sum,source)=>sum+(source.layers?.length??0),0);
       if(layers>0)throw new Error('Complementary layers are present. A clean image collection must not include them as extra cards, and they are not lossy-encoded. Use the Scriptorium archive. Image quality was not reduced and no card was dropped.');
@@ -107,7 +115,11 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         if(output.metadata.role!=='corrected-master')throw new Error('A deck archive received an extra image. Use the Scriptorium archive. Nothing was lossy-encoded.');
         const profileNow=req.plan.outputPolicy?.fidelity==='threshold'?thresholdProfile(req.plan.outputPolicy.thresholdProfile):null;
         const extension=!profileNow||profileNow.encoding==='png'?'png':'jpg';
-        const named=layout?reliquaryEntryName(layout,item.sourceId,extension):null;
+        const quarantined=quarantine.has(item.sourceId);
+        const safeStem=(info.filename.replace(/\.[^.]+$/,'').replace(/[\\/:*?"<>|]+/g,'-')||'back').slice(0,54);
+        const named=quarantined
+          ? {path:`review/back-candidates/${String(order).padStart(3,'0')}-${safeStem}.${extension}`,filename:`${String(order).padStart(3,'0')}-${safeStem}.${extension}`,role:'reserved-back' as const,faceNumber:null}
+          : layout?reliquaryEntryName(layout,item.sourceId,extension):null;
         const encodeStarted=performance.now();
         const delivery=await deckDelivery(req.plan,output.bytes,output.metadata,info.filename,named?.faceNumber??order,req.signal,named?.path,output.raster??null);
         const encodeMs=performance.now()-encodeStarted;
@@ -136,8 +148,9 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         throw new Error(exportFailure(order||completed+1,req.plan.sources.length,operation,cause));
       }
     }
-    guard();if(resamples!==req.plan.sources.length)throw new Error('Final resampling count does not match included masters.');
-    const json=async(name:string,data:unknown)=>{guard();await stage.zip.add(claimArchivePath(paths,name),new TextEncoder().encode(JSON.stringify(data,null,2)));};
+    guard();if(resamples!==sequence.length)throw new Error('Final resampling count does not match included masters.');
+    let sidecarBytes=0;
+    const json=async(name:string,data:unknown)=>{guard();const bytes=new TextEncoder().encode(JSON.stringify(data,null,2));sidecarBytes+=bytes.byteLength;await stage.zip.add(claimArchivePath(paths,name),bytes);};
     let deliveryNote:string|null=null;
     let diagnostic:Uint8Array|null=null;
     let importerCompatible:boolean|null=null;
@@ -145,14 +158,16 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       const faces=staged.filter(item=>item.role==='card-face').sort((a,b)=>(a.faceNumber??0)-(b.faceNumber??0));
       const backStaged=staged.find(item=>item.role==='shared-back')??null;
       if(layout&&faces.length!==layout.faces.length)throw new Error('Card face count does not match the export order.');
-      if(layout){
+      if(layout&&faces.length){
         const csv=cardsCsv(faces.map(face=>reliquaryCardRow(face.faceNumber??0,face.basename)));
         const deck=neutralDeckSettings(backStaged?.basename??null);
         guard();
-        await stage.zip.add(claimArchivePath(paths,'cards.csv'),new TextEncoder().encode(csv));
+        const csvBytes=new TextEncoder().encode(csv);
+        sidecarBytes+=csvBytes.byteLength;
+        await stage.zip.add(claimArchivePath(paths,'cards.csv'),csvBytes);
         await json('deck.json',deck);
-        const structure = reliquaryStructureIssues(['cards.csv', 'deck.json', ...staged.map((item) => item.filename)]);
-        if (faces.length && structure.length) throw new Error(`The deck archive is not importable. ${structure.join(' ')}`);
+        const structure = reliquaryStructureIssues(['cards.csv', 'deck.json', ...faces.map((item) => item.filename), ...(backStaged?[backStaged.filename]:[])]);
+        if (structure.length) throw new Error(`The deck archive is not importable. ${structure.join(' ')}`);
       }
       const profile=thresholdProfile(req.plan.outputPolicy?.fidelity==='threshold'?req.plan.outputPolicy.thresholdProfile:'standard');
       const paddingPolicy=req.plan.outputPolicy?.thresholdPadding==='color'||req.plan.outputPolicy?.thresholdPadding==='preserve'?req.plan.outputPolicy.thresholdPadding:'neutral';
@@ -160,9 +175,11 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       const summary=summarizeDeliveries(stats);
       const faceCount=layout?faces.length:deliveries.length;
       const decision=collectionDeliveryDecision(packageMode,faceCount,unpacked);
-      importerCompatible=decision.compatible;
+      const backStatus=backBlocked?'unavailable':(req.plan.outputPolicy?.backStatus??(effectiveBack?'designated':'absent'));
+      const deckShape=faceCount>0&&blocked.size===0&&quarantine.size===0&&(backStatus==='absent'||backStatus==='designated');
+      importerCompatible=decision.compatible&&deckShape;
       const splits=planArchiveSplits(deliveries.map(item=>({filename:item.filename,bytes:item.byteLength})),TTOS_CURRENT.maxUnpackedBytes);
-      const backId=layout?.backId??req.sharedBackSourceId??req.plan.outputPolicy?.sharedBackSourceId??null;
+      const backId=effectiveBack;
       const back=backId?req.plan.sources.find(source=>source.sourceId===backId)??null:null;
       const kept=!decision.compatible
         ? packageMode==='current'
@@ -181,9 +198,19 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
           : ` An ordered split under ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)} would be ${splits.length} archives (${splits.map(part=>`${part.filenames[0]} through ${part.filenames[part.filenames.length-1]}`).join('; ')}). Current TToS is not claimed to merge those archives. They were not written as separate files.`
         : '';
       const lead=packageMode==='reliquary'
-        ? `Encoding finished and the deck archive was verified. ${faceCount} playable card face${faceCount===1?'':'s'}${backStaged?' and 1 shared back':''}.`
+        ? faceCount
+          ? `Encoding finished and the deck archive was verified. ${faceCount} playable card face${faceCount===1?'':'s'}${backStaged?' and 1 shared back':backStatus==='absent'?' and the Reliquary default back':''}.`
+          : 'Encoding finished. No playable card face was written.'
         : 'Encoding finished and the archive was verified.';
-      deliveryNote=`${lead} ${summary.prose} Total ${formatBytes(unpacked)}.${kept}${splitNote} Preferred ranges are targets, not limits.`;
+      const shapeNote=backStatus==='ambiguous'
+        ? ' More than one photograph is named back. None was chosen as the shared back. Those photographs are in review/back-candidates and are not cards.'
+        : backStatus==='unavailable'
+          ? ' The photograph named back could not be used as the shared back. No custom back was invented.'
+          : backStatus==='designated'
+            ? ' The photograph named back.jpg is the shared card back. The name was matched exactly. The picture was not interpreted.'
+            : ' No photograph is named back. The Reliquary can use its own card back.';
+      const omittedNote=blocked.size?` ${blocked.size} photograph${blocked.size===1?'':'s'} had no safe outline and ${blocked.size===1?'was':'were'} not written as a card.`:'';
+      deliveryNote=`${lead} ${summary.prose} Total ${formatBytes(unpacked)}.${shapeNote}${omittedNote}${kept}${splitNote} Preferred ranges are targets, not limits.`;
       const archiveEntries=deliveries.length+(layout?3:1);
       const report={
         schema:'scriptorium-encoding-diagnostic/1',
@@ -209,7 +236,7 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         importerCompatible,
         importerLimit:decision.reason||(layout?`Within ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)} and ${TTOS_CURRENT.maxCards} card faces.`:`Within ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)} and ${TTOS_CURRENT.maxCards} cards.`),
         splitPlan:splits,
-        sharedBack:back?{sourceId:back.sourceId,filename:backStaged?.basename??null,path:backStaged?.filename??null,designatedBy:'user' as const,note:layout?'Written for the Reliquary as deck.json cardBack. It is not a row in cards.csv. It was not inferred from the picture, filename, or order.':'The current importer was not verified to use this designation. It was not inferred from the picture, filename, or order.'}:null,
+        sharedBack:back?{sourceId:back.sourceId,filename:backStaged?.basename??null,path:backStaged?.filename??null,designatedBy:'filename-exact' as const,note:'Written for the Reliquary as deck.json cardBack because the original archive entry was named back. It is not a row in cards.csv. It was not inferred from the picture or the order.'}:null,
         reportedObservation:'A reported 79-image export totaled 557,153,882 bytes, about 7.1 MB an image. That average matches PNG masters more than the earlier inspected JPEG average near 638 KB. The JPEG and PNG counts in this report are the measurement for the collection that produced it, not that reported export.',
         imagesDetail:staged.map(item=>{
           const source=req.plan.sources.find(entry=>entry.sourceId===item.sourceId);
@@ -273,6 +300,14 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         guard();
         await stage.zip.add(file.path,file.bytes);
       }
+    }
+    if(req.review?.batch.importCensus){
+      await json('review/import-census.json',{schema:'scriptorium-import-census/1',complete:req.review.batch.censusComplete!==false,stem:req.review.batch.archiveStem??null,entries:req.review.batch.importCensus});
+    }
+    const wholeArchive=unpacked+sidecarBytes;
+    if(imagePackage&&wholeArchive>TTOS_CURRENT.maxUnpackedBytes){
+      importerCompatible=false;
+      deliveryNote=`${deliveryNote??''} The whole archive is ${formatBytes(wholeArchive)} once the review ledger is included, above the current importer limit of ${formatBytes(TTOS_CURRENT.maxUnpackedBytes)}. The file was kept. Resolution was not reduced.`;
     }
     const elapsed=sourceTimings.map(item=>item.elapsedMs).sort((a,b)=>a-b);
     const sumSourceMs=sourceTimings.reduce((sum,item)=>sum+item.elapsedMs,0);

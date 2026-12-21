@@ -96,6 +96,8 @@ export type AutoMetrics = {
   researched: number;
   /** Autonomous diagnostic trace. Null outside that run. */
   autonomous: import("./autonomous-diagnostic.ts").AutonomousRun | null;
+  /** True only when the written archive is a complete, in-limit Reliquary deck. Null before export. */
+  importReady: boolean | null;
 };
 
 export type AutomaticStop = "continue" | "stop-resolved" | "stop-limit" | "stop-cancelled" | "stop-no-improvement";
@@ -143,6 +145,7 @@ export function emptyAuto(phase: AutoPhase = "not-started"): AutoMetrics {
     carried: 0,
     researched: 0,
     autonomous: null,
+    importReady: null,
   };
 }
 

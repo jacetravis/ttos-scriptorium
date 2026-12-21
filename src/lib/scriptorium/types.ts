@@ -212,6 +212,16 @@ export type Candidate = {
   warnings: string[];
 };
 
+export type ImportCensusEntry = {
+  entryId: string;
+  originalPath: string;
+  ordinal: number;
+  filename: string | null;
+  sourceId: string | null;
+  status: "imported" | "unpack-failed" | "decode-failed" | "limit";
+  reason: string | null;
+};
+
 export type SourceRecord = {
   id: string;
   filename: string;
@@ -225,6 +235,10 @@ export type SourceRecord = {
   viewTurns: 0 | 1 | 2 | 3;
   orientationPipeline: string;
   importOrder: number;
+  /** Original ZIP entry path, before a duplicate basename was renamed. Absent on a legacy session. */
+  originalPath?: string;
+  archiveOrdinal?: number;
+  entryId?: string;
 };
 
 export type Anchor = {
@@ -291,6 +305,8 @@ export type FrozenPlan = {
     sharedBackSourceId?: string | null;
     /** Empty keeps source collection order. Absent on older plans means the same. */
     cardOrder?: string[];
+    backStatus?: "absent" | "designated" | "ambiguous" | "unavailable";
+    reservedSourceIds?: string[];
   } | null;
 };
 
@@ -336,6 +352,11 @@ export type BatchState = {
   composition: LayerDef[] | null;
   /** Human-readable found-versus-expected note. Not a confidence score. */
   boundaryReport: string | null;
+  /** Eligible archive entries, including ones that never became a photograph. */
+  importCensus?: ImportCensusEntry[];
+  /** Upload name without .zip. Not guessed from a renamed photograph. */
+  archiveStem?: string | null;
+  censusComplete?: boolean;
   instrumentation: {
     analysisPasses: number;
     remeasures: number;

@@ -406,7 +406,7 @@ test("the diagnostic archive is the only output policy", () => {
   assert.equal(policy.fidelity, "threshold");
   assert.equal(policy.thresholdProfile, "standard");
   assert.equal(policy.dimensions, "grouped");
-  assert.equal(policy.includeOriginals, true);
+  assert.equal(policy.includeOriginals, false);
   assert.equal(policy.filename, "scriptorium-diagnostic.zip");
   assert.equal(policy.sharedBackSourceId, null);
 });

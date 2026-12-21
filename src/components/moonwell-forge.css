@@ -1,0 +1,75 @@
+/* Reference override for .ss-shell[data-theme="moonwell-forge"].
+   Mount on the existing shell, import after studio-shell.css.
+   Match TToS Moonwell; no selectors touch decoded/photo canvas pixels. */
+.ss-shell[data-theme="moonwell-forge"] {
+  --ss-bg:#070910; --ss-panel:#10141c; --ss-deep:#070910;
+  --ss-line:#303a4d; --ss-text:#e7edf6; --ss-muted:#a9b4c8;
+  --ss-brass:#b7c7de; --ss-brass-deep:#73809a;
+  --ss-good:#9cc9bd; --ss-warn:#e3aa81; --forge-ember:#cdac7d;
+  --forge-accent-fg:#10151e;
+  font-family:Figtree,system-ui,sans-serif;
+  background:radial-gradient(880px 420px at 50% -12%,rgb(46 78 132 / .42),transparent 64%),var(--ss-bg);
+}
+.ss-shell[data-theme="moonwell-forge"] .ss-header {
+  background:linear-gradient(180deg,#141c2a,#10141c);
+  border-color:#303a4d; padding:14px 18px; box-shadow:none;
+}
+.ss-shell[data-theme="moonwell-forge"] :is(.ss-brand strong,.ss-choice h1,.ss-instrument figcaption strong) {
+  font-family:"Cormorant Garamond",Georgia,serif; font-weight:600;
+}
+.ss-shell[data-theme="moonwell-forge"] .ss-brand strong {font-size:1.45rem;letter-spacing:.015em}
+.ss-shell[data-theme="moonwell-forge"] .ss-mark {
+  color:#b7c7de; background:radial-gradient(circle at 35% 20%,#27364c,#10141c 72%);
+  border:1px solid #596982; border-radius:50%; box-shadow:inset 0 0 0 4px #10141c;
+}
+.ss-shell[data-theme="moonwell-forge"] .ss-auto-body {overflow:auto; overscroll-behavior:contain}
+.ss-shell[data-theme="moonwell-forge"] .ss-choice {
+  width:min(100%,570px); align-self:center; margin-inline:auto;
+  overflow:visible; flex:none; padding:clamp(20px,5vw,34px) clamp(16px,5vw,28px);
+  gap:16px;
+}
+.ss-shell[data-theme="moonwell-forge"] .ss-choice h1 {font-size:clamp(1.9rem,6.8vw,2.6rem);line-height:1.04;letter-spacing:0}
+.ss-shell[data-theme="moonwell-forge"] :is(.ss-primary,.ss-secondary) {min-height:48px;border-radius:12px;box-shadow:none}
+.ss-shell[data-theme="moonwell-forge"] .ss-primary {
+  color:#10151e; background:linear-gradient(180deg,#d9e4f3,#b7c7de);
+  border:1px solid #dce5f1; font-weight:650;
+}
+.ss-shell[data-theme="moonwell-forge"] .ss-secondary {
+  color:#e7edf6;background:#1a2130;border:1px solid #39475c;
+}
+.ss-shell[data-theme="moonwell-forge"] .ss-footer {
+  background:#10141c;border-top:1px solid #303a4d; box-shadow:none;
+  padding:12px 16px calc(12px + env(safe-area-inset-bottom,0px));
+}
+.ss-shell[data-theme="moonwell-forge"] :is(.ss-card,.ss-disclosure,.ss-status,.ss-error,.ss-dialog) {
+  background:#10141c;border-color:#303a4d;box-shadow:none;
+}
+.ss-shell[data-theme="moonwell-forge"] .ss-error {border-color:#9c6f62}
+.ss-shell[data-theme="moonwell-forge"] :is(.ss-footer-text small,.ss-footer-text span,.ss-version) {color:#a9b4c8}
+.ss-shell[data-theme="moonwell-forge"] .ss-chamber {
+  pointer-events:none; border-radius:24px;box-shadow:0 14px 36px #0006;
+}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument :is(path,line,polygon,rect,circle) {stroke:#b7c7de}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-plate {fill:#090e17;stroke:#53647f}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-lip {fill:#10141c;stroke:#29374e}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-glass {stroke:#607898;fill:#0b1525!important}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument :is(.ss-scan,.ss-screw,.ss-sheen) {display:none}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-vignette {stroke:none}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument :is(.ss-solid polygon,.ss-solid line,.ss-beam) {stroke:#e7edf6}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-lamp {fill:#b7d3ff;stroke:none}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-ok {fill:#9cc9bd}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-warn {fill:#e3aa81;stroke:none}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-capsule {fill:#10141c;stroke:#53647f}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument :is(.ss-charge-on,.ss-charge-wave,.ss-charge-glint) {stroke:#b7d3ff}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument .ss-charge-bead {fill:#e7edf6;stroke:#b7d3ff}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument text {fill:#b7c7de;stroke:none}
+.ss-shell[data-theme="moonwell-forge"] .ss-readout {font-family:Figtree,system-ui,sans-serif;justify-content:space-between;color:#a9b4c8;font-size:.85rem;letter-spacing:0;font-variant-numeric:tabular-nums}
+.ss-shell[data-theme="moonwell-forge"] .ss-readout span:last-child {color:#e7edf6}
+.ss-shell[data-theme="moonwell-forge"] .ss-progress {height:6px;background:#1a2130;border:0;box-shadow:none}
+.ss-shell[data-theme="moonwell-forge"] .ss-progress span {background:linear-gradient(90deg,#748fae,#d8e7fa);box-shadow:none}
+.ss-shell[data-theme="moonwell-forge"] .ss-instrument[data-scene="export"] .ss-beam {stroke:var(--forge-ember)}
+.ss-shell[data-theme="moonwell-forge"] :is(button,input,summary,label):focus-visible,
+.ss-shell[data-theme="moonwell-forge"] label:focus-within {outline:2px solid #b7c7de;outline-offset:3px}
+@media(prefers-reduced-motion:reduce) {
+  .ss-shell[data-theme="moonwell-forge"] .ss-instrument * {animation:none!important;transition:none!important}
+}

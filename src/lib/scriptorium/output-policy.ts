@@ -1,4 +1,5 @@
 import type { FrozenSource, Quad } from "./types.ts";
+import { resolveNamedBack, type BackStatus } from "./automatic-deck-role.ts";
 import { capToLongEdge, FUTURE_KEEP_NOTE, isThresholdProfile, thresholdProfile, webpSupport, type ThresholdProfileId } from "./threshold.ts";
 import { NEUTRAL_PADDING_HEX, parsePaddingColor, type ThresholdCanvasPadding } from "./canvas-padding.ts";
 
@@ -28,10 +29,14 @@ export type OutputPolicy = {
   thresholdPadding: ThresholdCanvasPadding;
   /** #rrggbb. Used only when thresholdPadding is color. */
   thresholdPaddingColor: string;
-  /** User designation. Never inferred from filename, order, or appearance. */
+  /** Exact original filename `back`, or null. Never inferred from the picture or the order. */
   sharedBackSourceId: string | null;
   /** Empty keeps source collection order. Not a pixel change. */
   cardOrder: string[];
+  /** Filename-exact shared-back status. Legacy plans without it are absent, not guessed. */
+  backStatus: BackStatus;
+  /** Every successfully imported photograph whose original name was exactly back. */
+  reservedSourceIds: string[];
 };
 
 export type PlannedOutput = {
@@ -69,19 +74,47 @@ export function defaultOutputPolicy(): OutputPolicy {
     thresholdPaddingColor: NEUTRAL_PADDING_HEX,
     sharedBackSourceId: null,
     cardOrder: [],
+    backStatus: "absent",
+    reservedSourceIds: [],
   };
 }
 
-/** The only archive this session writes. Originals and the review ledger are included. Detection is unchanged. */
+/** Empty workspace default. A real upload replaces the name and the back role. Originals are not copied into the archive. */
 export function diagnosticOutputPolicy(): OutputPolicy {
   return normalizeOutputPolicy({
     fidelity: "threshold",
     thresholdProfile: "standard",
     dimensions: "grouped",
     package: "reliquary",
-    includeOriginals: true,
+    includeOriginals: false,
     filename: "scriptorium-diagnostic.zip",
     thresholdPadding: "neutral",
+  });
+}
+
+/** One policy for the photographs that were actually imported. Role comes only from the original archive name. */
+export function forgeOutputPolicy(input: {
+  sources: ReadonlyArray<{ id: string; originalPath?: string | null; entryId?: string | null }>;
+  stem?: string | null;
+}): OutputPolicy {
+  const resolved = resolveNamedBack(input.sources.map((source) => ({
+    entryId: source.entryId || source.id,
+    originalPath: source.originalPath || "",
+    sourceId: source.id,
+  })));
+  const stem = (input.stem || "").replace(/\.zip$/i, "").replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, "-").replace(/^\.+/, "").slice(0, 60);
+  return normalizeOutputPolicy({
+    fidelity: "threshold",
+    thresholdProfile: "standard",
+    dimensions: "grouped",
+    package: "reliquary",
+    includeOriginals: false,
+    filename: stem ? `${stem}-TToS.zip` : "scriptorium-deck-TToS.zip",
+    thresholdPadding: "neutral",
+    sharedBackSourceId: resolved.sharedBackSourceId,
+    cardOrder: input.sources.map((source) => source.id),
+    backStatus: resolved.status,
+    reservedSourceIds: resolved.reservedSourceIds,
   });
 }
 
@@ -127,6 +160,8 @@ export function normalizeOutputPolicy(value: (Partial<Omit<OutputPolicy, "packag
     thresholdPaddingColor: parsedColor ? value.thresholdPaddingColor!.trim().toLowerCase() : NEUTRAL_PADDING_HEX,
     sharedBackSourceId: back,
     cardOrder,
+    backStatus: value.backStatus === "designated" || value.backStatus === "ambiguous" || value.backStatus === "unavailable" ? value.backStatus : back ? "designated" : "absent",
+    reservedSourceIds: Array.isArray(value.reservedSourceIds) ? value.reservedSourceIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 500) : [],
   };
 }
 
