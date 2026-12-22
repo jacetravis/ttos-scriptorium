@@ -19,10 +19,70 @@ import { finalizeDiagnosticLedger } from "./reference/diagnostic-ledger.mjs";
 export const SILHOUETTE_MARK = "Independent silhouette diagnostic. Local contrast cues only. Not a confirmed boundary.";
 const ANALYSIS_LONG_EDGE = 960;
 
+export function emptyGeometryAudit(incumbent: Quad | null): GeometryAudit {
+  return {
+    incumbent,
+    selectedCue: null,
+    selectionReason: "",
+    envelope: false,
+    beforeRepair: null,
+    afterRepair: null,
+    repairReason: null,
+    beforeLend: null,
+    afterLend: null,
+    donorId: null,
+    lendReason: null,
+    frozen: null,
+    drift: null,
+  };
+}
+
+/** A strong agreeing outer cue is not a saved user lock. It only blocks this pass from borrowing another card. */
+export function protectedStrongAgreement(trace: Pick<AutonomousTrace, "adopted" | "status" | "comparison" | "sourceQuad" | "selectedCue">): boolean {
+  return !trace.adopted && trace.status === "advisory-candidate" && (trace.comparison?.iou ?? 0) >= 0.97 && !!trace.sourceQuad && (trace.selectedCue === "value" || trace.selectedCue === "inverted-value");
+}
+
+export function sealGeometryAudit(run: AutonomousRun, frozen: ReadonlyArray<{ sourceId: string; corners: Quad }>): void {
+  const frozenById = new Map(frozen.map((source) => [source.sourceId, source.corners]));
+  for (const trace of run.traces) {
+    const audit = trace.geometryAudit;
+    const corners = frozenById.get(trace.sourceId) ?? null;
+    audit.frozen = corners;
+    const last = audit.afterLend ?? audit.afterRepair ?? trace.sourceQuad ?? audit.incumbent;
+    if (!corners || !last) {
+      audit.drift = corners ? null : "No frozen outline was written.";
+      continue;
+    }
+    const compared = compareQuads(last, corners) as { iou: number } | null;
+    const moved = !compared || compared.iou < 0.98;
+    if (!moved) {
+      audit.drift = null;
+      continue;
+    }
+    audit.drift = audit.repairReason || audit.lendReason ? null : "The frozen outline moved without a recorded repair or loan.";
+  }
+}
+
 export type ObservedInteractions = {
   interactiveRequests: number;
   manualCornersApplied: number;
   userRoleHintsApplied: number;
+};
+
+export type GeometryAudit = {
+  incumbent: Quad | null;
+  selectedCue: string | null;
+  selectionReason: string;
+  envelope: boolean;
+  beforeRepair: Quad | null;
+  afterRepair: Quad | null;
+  repairReason: string | null;
+  beforeLend: Quad | null;
+  afterLend: Quad | null;
+  donorId: string | null;
+  lendReason: string | null;
+  frozen: Quad | null;
+  drift: string | null;
 };
 
 export type AutonomousTrace = {
@@ -40,6 +100,7 @@ export type AutonomousTrace = {
   attempts: unknown[];
   recoveryTrigger: string | null;
   selectedCue: string | null;
+  geometryAudit: GeometryAudit;
 };
 
 export type AutonomousRun = {
@@ -153,6 +214,7 @@ export async function applySilhouetteDiagnostics(
       attempts: [],
       recoveryTrigger: null,
       selectedCue: null,
+      geometryAudit: emptyGeometryAudit(existing),
     };
     try {
       if (!borrowed.raster || !revision || !primary || locked) {
@@ -226,6 +288,16 @@ export async function applySilhouetteDiagnostics(
           ? "Existing outline was missing or did not cover the card. The silhouette was adopted as best effort."
           : "Existing outline disagreed with the silhouette. The silhouette was adopted as best effort.";
       }
+      if (trace.findings.includes("supported-outer-envelope")) {
+        trace.reason = `${trace.reason} A supported outer outline contained the chroma outline, so the outer one was selected.`;
+      }
+      trace.geometryAudit = {
+        ...trace.geometryAudit,
+        incumbent: existing,
+        selectedCue: trace.selectedCue,
+        selectionReason: trace.reason,
+        envelope: trace.findings.includes("supported-outer-envelope"),
+      };
       }
     } finally {
       borrowed.done();

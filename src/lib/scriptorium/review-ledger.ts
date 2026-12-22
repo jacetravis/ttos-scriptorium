@@ -365,6 +365,7 @@ function photographDocument(
       alternateQuads: evidence?.alternateQuads ?? [],
       alternateQuadNote: "Up to three losing quadrilaterals. Their support and residual were not stored, so a missing score here is not a score of zero.",
     },
+    geometryAudit: metrics?.autonomous?.traces.find((trace) => trace.sourceId === frozen.sourceId)?.geometryAudit ?? null,
     edges: edgesOf(evidence),
     evidence: evidence
       ? {

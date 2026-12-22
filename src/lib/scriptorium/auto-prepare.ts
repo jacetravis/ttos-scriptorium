@@ -31,7 +31,7 @@ import {
 import type { BatchState, CalibrationRevision, Quad, Raster } from "./types.ts";
 import { EDGE_IDS } from "./types.ts";
 import { preparationFraction, type OutputPolicy, type PrepStage } from "./output-policy.ts";
-import { applySilhouetteDiagnostics, silhouetteLocked } from "./autonomous-diagnostic.ts";
+import { applySilhouetteDiagnostics, protectedStrongAgreement, sealGeometryAudit, silhouetteLocked } from "./autonomous-diagnostic.ts";
 
 export const AUTO_PASS_LIMIT = 5;
 /** Same split `clusterAspects` uses when grouping export sizes. */
@@ -393,10 +393,12 @@ function marginsOf(value: [number, number, number, number] | undefined) {
 async function repairMissingCorners(
   batch: BatchState,
   rasters: Map<string, Raster> | RasterPool,
+  protectedOutlines: ReadonlySet<string>,
   signal?: AbortSignal,
-): Promise<{ batch: BatchState; repaired: number }> {
+): Promise<{ batch: BatchState; repaired: number; changes: Array<{ sourceId: string; before: Quad; after: Quad; reason: string }> }> {
   const candidates = batch.candidates.slice();
   const evidence = batch.evidence.slice();
+  const changes: Array<{ sourceId: string; before: Quad; after: Quad; reason: string }> = [];
   let repaired = 0;
   for (const source of batch.sources) {
     if (batch.exclusions.includes(source.id)) continue;
@@ -405,7 +407,11 @@ async function repairMissingCorners(
     if (!revision) continue;
     const primary = primaryBoundary(revision);
     if (anchorFor(batch.anchors, source.id, primary.id, primary.id)?.userAdjusted) continue;
-    if (silhouetteLocked(batch, source.id)) continue;
+    if (protectedOutlines.has(source.id) || silhouetteLocked(batch, source.id)) {
+      const kept = latestCandidate(batch, source.id, primary.id)?.corners ?? null;
+      if (kept && protectedOutlines.has(source.id)) changes.push({ sourceId: source.id, before: kept, after: kept, reason: "protected-strong-agreement" });
+      continue;
+    }
     const support = primaryEdgeSupport(batch, source.id);
     const current = latestCandidate(batch, source.id, primary.id)?.corners ?? null;
     if (!support || !current) continue;
@@ -461,16 +467,17 @@ async function repairMissingCorners(
       if (index >= 0) candidates[index] = built.candidate;
       else candidates.push(built.candidate);
       evidence.push(built.evidence);
+      changes.push({ sourceId: source.id, before: current, after: best, reason: "completed-missing-corner" });
       repaired += 1;
     } finally {
       borrowed.done();
     }
   }
-  if (!repaired) return { batch, repaired };
+  if (!repaired) return { batch, repaired, changes };
   const next = sealMeasurements({ ...batch, candidates, evidence, frozen: null, exports: [] });
   next.detectionFingerprint = batchDetectionFingerprint(next);
   next.geometryFingerprint = batchGeometryFingerprint(next);
-  return { batch: next, repaired };
+  return { batch: next, repaired, changes };
 }
 
 
@@ -478,8 +485,10 @@ async function repairMissingCorners(
 async function lendStrongOutline(
   batch: BatchState,
   rasters: Map<string, Raster> | RasterPool,
+  protectedOutlines: ReadonlySet<string>,
   signal?: AbortSignal,
-): Promise<{ batch: BatchState; lent: number }> {
+): Promise<{ batch: BatchState; lent: number; donorId: string | null; changes: Array<{ sourceId: string; before: Quad | null; after: Quad; reason: string }> }> {
+  const changes: Array<{ sourceId: string; before: Quad | null; after: Quad; reason: string }> = [];
   const sane: Array<{ id: string; quad: Quad; width: number; height: number; min: number; frac: number }> = [];
   for (const source of batch.sources) {
     if (batch.exclusions.includes(source.id)) continue;
@@ -496,7 +505,7 @@ async function lendStrongOutline(
   }
   sane.sort((a, b) => b.min - a.min || Math.abs(a.frac - 0.5) - Math.abs(b.frac - 0.5));
   const donor = sane[0];
-  if (!donor) return { batch, lent: 0 };
+  if (!donor) return { batch, lent: 0, donorId: null, changes };
   const fraction = donor.quad.map((point) => ({ x: point.x / Math.max(1, donor.width), y: point.y / Math.max(1, donor.height) }));
   const candidates = batch.candidates.slice();
   const evidence = batch.evidence.slice();
@@ -508,8 +517,11 @@ async function lendStrongOutline(
     if (!revision) continue;
     const primary = primaryBoundary(revision);
     if (anchorFor(batch.anchors, source.id, primary.id, primary.id)?.userAdjusted) continue;
-    if (silhouetteLocked(batch, source.id)) continue;
     const current = latestCandidate(batch, source.id, primary.id)?.corners ?? null;
+    if (protectedOutlines.has(source.id) || silhouetteLocked(batch, source.id)) {
+      if (current && protectedOutlines.has(source.id)) changes.push({ sourceId: source.id, before: current, after: current, reason: "protected-strong-agreement" });
+      continue;
+    }
     const support = primaryEdgeSupport(batch, source.id);
     const currentMin = support ? Math.min(...support) : 0;
     const frac = current ? polygonArea(current) / Math.max(1, source.width * source.height) : 0;
@@ -554,14 +566,15 @@ async function lendStrongOutline(
       if (index >= 0) candidates[index] = built.candidate;
       else candidates.push(built.candidate);
       evidence.push(built.evidence);
+      changes.push({ sourceId: source.id, before: current, after: chosen, reason: `borrowed-from:${donor.id}` });
       lent += 1;
     } finally {
       borrowed.done();
     }
   }
-  if (!lent) return { batch, lent };
+  if (!lent) return { batch, lent, donorId: donor.id, changes };
   const next = sealMeasurements({ ...batch, candidates, evidence, frozen: null, exports: [] });
-  return { batch: next, lent };
+  return { batch: next, lent, donorId: donor.id, changes };
 }
 
 /** Usable card faces may be frozen. The rest stay in the ledger and are not written. */
@@ -1230,10 +1243,11 @@ export async function prepareAutomatically(args: {
       batch = silhouette.batch;
       metrics.autonomous = silhouette.run;
       if (silhouette.run.adopted) metrics.recovered += silhouette.run.adopted;
-      const corners = await repairMissingCorners(batch, args.rasters, args.signal);
+      const protectedOutlines = new Set(silhouette.run.traces.filter((trace) => protectedStrongAgreement(trace)).map((trace) => trace.sourceId));
+      const corners = await repairMissingCorners(batch, args.rasters, protectedOutlines, args.signal);
       batch = corners.batch;
       if (corners.repaired) metrics.recovered += corners.repaired;
-      const lent = await lendStrongOutline(batch, args.rasters, args.signal);
+      const lent = await lendStrongOutline(batch, args.rasters, protectedOutlines, args.signal);
       batch = lent.batch;
       const kept = await finishKeepingEveryPhotograph({
         batch,
@@ -1241,6 +1255,24 @@ export async function prepareAutomatically(args: {
         signal: args.signal,
         outputPolicy: args.outputPolicy,
       });
+      if (metrics.autonomous) {
+        for (const change of corners.changes) {
+          const trace = metrics.autonomous.traces.find((item) => item.sourceId === change.sourceId);
+          if (!trace) continue;
+          trace.geometryAudit.beforeRepair = change.before;
+          trace.geometryAudit.afterRepair = change.after;
+          trace.geometryAudit.repairReason = change.reason;
+        }
+        for (const change of lent.changes) {
+          const trace = metrics.autonomous.traces.find((item) => item.sourceId === change.sourceId);
+          if (!trace) continue;
+          trace.geometryAudit.beforeLend = change.before;
+          trace.geometryAudit.afterLend = change.after;
+          trace.geometryAudit.lendReason = change.reason;
+          trace.geometryAudit.donorId = lent.donorId;
+        }
+        sealGeometryAudit(metrics.autonomous, kept.batch.frozen?.sources ?? []);
+      }
       if (kept.decision === "hold") return finish("awaiting", kept.reason, kept.batch);
       const issues = releaseBlockers(kept.batch);
       const issueNote = issues.length

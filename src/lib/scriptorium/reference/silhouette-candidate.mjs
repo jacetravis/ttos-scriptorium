@@ -67,6 +67,9 @@ export function diagnoseSilhouette(pixels,w,h,{channels=4,maxArea=.88,minArea=.1
   // Preserve the original tested value -> chroma priority if locally supported.
   // Inverted-value adds dark-on-light recovery; it does not displace a valid baseline by score alone.
   let chosen=proposals.find(c=>c.advisoryPass)??proposals.reduce((a,b)=>!a||b.score>a.score?b:a,null);
+  const prior=chosen;
+  chosen=preferSupportedEnvelope(proposals,prior);
+  if(chosen!==prior)findings.push("supported-outer-envelope");
   if(!chosen)return {schema:"scriptorium-silhouette-diagnostic/2",analysisSize:[w,h],status:"no-candidate",
     selected:null,attempts,findings:[...findings,"no-supported-geometry"],decision:"Continue collection; retain original or diagnostic thumbnail. Never invent a quad."};
   const agreements=proposals.filter(c=>c!==chosen).map(c=>({cue:c.cue,advisoryPass:c.advisoryPass,
@@ -251,4 +254,22 @@ export function compareQuads(first,second){
   const pa=q=>q.length<3?0:Math.abs(q.reduce((s,p,i)=>s+cross(p,q[(i+1)%q.length]),0))/2;
   let intersection=pa(poly),areaA=pa(a),areaB=pa(b);
   return {iou:intersection/(areaA+areaB-intersection),fractionAWithinB:intersection/areaA,fractionBWithinA:intersection/areaB,maxCornerDeltaPx:Math.max(...a.map((p,i)=>Math.hypot(...sub(p,b[i]))))};
+}
+
+/** A chroma outline that sits inside a stronger outer cue is not the card edge.
+ * Size or score alone never wins. Disagreement stays recorded on the other cues.
+ */
+export function preferSupportedEnvelope(proposals, first) {
+  if (first?.cue !== "chroma" || !first.advisoryPass) return first;
+  const passing = proposals.filter(c=>c.advisoryPass);
+  if (passing.length !== 2) return first;
+  const outer = passing.find(c=>c.cue==="inverted-value" || c.cue==="value");
+  if (!outer || !(outer.score >= first.score + .05 && outer.maskIoU >= .97 &&
+      outer.signedSupport?.length === 4 && Math.min(...outer.signedSupport) >= .9 &&
+      outer.contrasts?.length === 4 && Math.min(...outer.contrasts) >= 55 &&
+      outer.maxNearCandidateCornerSpreadPx <= 4)) return first;
+  const fit = compareQuads(first.quad,outer.quad);
+  if (!fit || fit.fractionAWithinB < .995 || fit.fractionBWithinA < .45 ||
+      fit.fractionBWithinA > .94) return first;
+  return outer;
 }
