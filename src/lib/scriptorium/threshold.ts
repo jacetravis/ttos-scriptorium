@@ -1,6 +1,8 @@
 import { encodeStraightPng } from "./png-straight.ts";
 import { jpegFrameSize, jpegSignature } from "./jpeg-baseline.ts";
 import { encodeJpegOffThread } from "./jpeg-worker-client.ts";
+import { photographicShadow, type ShadowReport } from "./shadow-pass.ts";
+import type { WorkerObservation } from "./stall-trace.ts";
 import { sha256Hex } from "./io.ts";
 import { INSPECTED_STANDARD_EXPORT, inspectedStandardNote, prepareOpaquePadding, type ContentPlacement, type ThresholdCanvasPadding } from "./canvas-padding.ts";
 import type { Raster } from "./types.ts";
@@ -322,6 +324,8 @@ export type DeckDelivery = {
   census: import("./canvas-padding.ts").TransparencyCensus | null;
   jpegForwardMs: number;
   jpegAttempts: import("./jpeg-baseline.ts").JpegAttempt[];
+  photographic?: ShadowReport | null;
+  jpegWorker?: WorkerObservation | null;
 };
 
 /** Encodes the already resampled raster. It does not scale, sharpen, or resample again. */
@@ -377,6 +381,13 @@ export async function encodeDeckRaster(
       jpegAttempts: [],
     };
   }
+  let photographic: ShadowReport | null = null;
+  try {
+    photographic = photographicShadow(prepared.raster, signal);
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    photographic = null;
+  }
   const encoded = await encodeJpegOffThread(prepared.raster, profile.budget ? { min: profile.budget[0], max: profile.budget[1] } : null, signal);
   const frame = jpegFrameSize(encoded.bytes);
   if (!jpegSignature(encoded.bytes) || frame.width !== prepared.raster.width || frame.height !== prepared.raster.height) {
@@ -399,6 +410,8 @@ export async function encodeDeckRaster(
     census: prepared.census,
     jpegForwardMs: encoded.forwardMs,
     jpegAttempts: encoded.attempts,
+    photographic,
+    jpegWorker: encoded.worker ?? null,
   };
 }
 

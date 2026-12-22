@@ -6,6 +6,8 @@ import { decodeOriginal } from './decode.ts';
 import { decodeStraightPng } from './png-straight.ts';
 import { compatibilityNote, collectionDeliveryDecision, deckFilename, encodeDeckRaster, formatBytes, planArchiveSplits, summarizeDeliveries, thresholdProfile, TTOS_CURRENT, type DeckDelivery, type DeliveryStat } from './threshold.ts';
 import type { JpegAttempt } from './jpeg-baseline.ts';
+import type { WorkerObservation } from './stall-trace.ts';
+import type { ShadowReport } from './shadow-pass.ts';
 import { NEUTRAL_PADDING_HEX } from './canvas-padding.ts';
 import { cardsCsv, neutralDeckSettings, partitionCollection, reliquaryCardRow, reliquaryEntryName, reliquaryStructureIssues, type ReliquaryLayout } from './reliquary.ts';
 import { buildReviewPack, reviewBlockers, reviewPackActive, reviewRecordsFromBatch, type ReviewOutput } from './review-ledger.ts';
@@ -36,6 +38,9 @@ type SourceTiming={
   jpegForwardMs:number|null;
   jpegAttempts:JpegAttempt[]|null;
   pngRoundtrip:'verified'|'skipped-jpeg-master';
+  sourceWorker:WorkerObservation|null;
+  jpegWorker:WorkerObservation|null;
+  photographic:ShadowReport|null;
 };
 export type DeliveryRecord=Omit<DeckDelivery,'bytes'|'jpegForwardMs'|'jpegAttempts'>&{byteLength:number};
 
@@ -101,6 +106,7 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
       order+=1;
       if(imagePackage)req.progress(completed,req.plan.sources.length,`Encoding image ${order} of ${req.plan.sources.length}`);
       let stagedTiming:SourceTiming|null=null;
+      let sourceWorker:WorkerObservation|null=null;
       const count=await runSource({planId:req.plan.id,decision:req.plan.decision,item,filename:info.filename,raster:decoded.raster,directRaster:jpegPackage},async output=>{
         guard();
         if(!imagePackage){
@@ -109,7 +115,7 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
           await stage.zip.add(filename,output.bytes);guard();
           const zipMs=performance.now()-zipStarted;
           outputs.push({...output.metadata,filename});
-          stagedTiming={sourceId:item.sourceId,filename:info.filename,order,readMs,hashMs,decodeMs,resampleMs:output.resampleMs??0,pngMs:output.pngMs??0,encodeMs:0,zipMs,elapsedMs:performance.now()-sourceStarted,bytes:output.bytes.byteLength,format:'png',encoderSetting:null,jpegForwardMs:null,jpegAttempts:null,pngRoundtrip:'verified'};
+          stagedTiming={sourceId:item.sourceId,filename:info.filename,order,readMs,hashMs,decodeMs,resampleMs:output.resampleMs??0,pngMs:output.pngMs??0,encodeMs:0,zipMs,elapsedMs:performance.now()-sourceStarted,bytes:output.bytes.byteLength,format:'png',encoderSetting:null,jpegForwardMs:null,jpegAttempts:null,pngRoundtrip:'verified',sourceWorker,jpegWorker:null,photographic:null};
           return;
         }
         if(output.metadata.role!=='corrected-master')throw new Error('A deck archive received an extra image. Use the Scriptorium archive. Nothing was lossy-encoded.');
@@ -133,8 +139,10 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         const basename=filename.split('/').pop()??filename;
         staged.push({...record,sourceId:item.sourceId,role:named?.role??'collection',faceNumber:named?.faceNumber??null,basename,filename});
         outputs.push({planId:req.plan.id,sourceId:item.sourceId,role:'corrected-master',filename,width:record.width,height:record.height,sha256:record.sha256,status:'verified',uncertain:item.uncertain||req.plan.decision==='best-effort',warnings:[record.note],originX:0,originY:0});
-        stagedTiming={sourceId:item.sourceId,filename:info.filename,order,readMs,hashMs,decodeMs,resampleMs:output.resampleMs??0,pngMs:output.pngMs??0,encodeMs,zipMs,elapsedMs:performance.now()-sourceStarted,bytes:record.byteLength,format:record.format,encoderSetting:record.encoderSetting,jpegForwardMs:delivery.jpegForwardMs,jpegAttempts:delivery.jpegAttempts,pngRoundtrip:output.raster?'skipped-jpeg-master':'verified'};
-      },req.signal);
+        stagedTiming={sourceId:item.sourceId,filename:info.filename,order,readMs,hashMs,decodeMs,resampleMs:output.resampleMs??0,pngMs:output.pngMs??0,encodeMs,zipMs,elapsedMs:performance.now()-sourceStarted,bytes:record.byteLength,format:record.format,encoderSetting:record.encoderSetting,jpegForwardMs:delivery.jpegForwardMs,jpegAttempts:delivery.jpegAttempts,pngRoundtrip:output.raster?'skipped-jpeg-master':'verified',sourceWorker,jpegWorker:delivery.jpegWorker??null,photographic:delivery.photographic??null};
+      },req.signal,(stall)=>{sourceWorker=stall;});
+      const recorded=stagedTiming as SourceTiming|null;
+      if(recorded)recorded.sourceWorker=sourceWorker;
       guard();if(count!==1)throw new Error(`Unexpected resample count for ${info.filename}`);resamples+=count;
       if(stagedTiming)sourceTimings.push(stagedTiming);
       // Originals are never written into the diagnostic archive. Record a reference for the separate uploaded zip.
@@ -315,7 +323,7 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
     await json('review/export-timing.json',{
       schema:'scriptorium-export-timing/1',
       scope:'archive-creation',
-      note:'This file is archive creation only, after measurement has finished. review/collection.json durationMs is the measurement, not this stage. The blob read after the archive is closed is not in this file. It is included in the on-screen note. No detection or crop decision is recorded here.',
+      note:'This file is archive creation only, after measurement has finished. Each photograph includes source and JPEG worker observations: generation, queue delay, attempt, bytes, progress gaps, hidden-page overlap, cancellation, and a slow flag. A slow flag does not stop the export. CPU time is unknown. The photographic field is a diagnostic preview only. The packaged JPEG is the unenhanced raster.',
       sources:sourceTimings.length,
       sumSourceMs,
       medianMs:at(0.5),

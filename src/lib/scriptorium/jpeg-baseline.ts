@@ -166,9 +166,7 @@ function dct(spatial: Float64Array): Float64Array {
   return out;
 }
 
-function idct(freq: Float64Array): Float64Array {
-  const tmp = new Float64Array(64);
-  const out = new Float64Array(64);
+function idct(freq: Float64Array, tmp: Float64Array, out: Float64Array): Float64Array {
   for (let v = 0; v < 8; v++) {
     for (let x = 0; x < 8; x++) {
       let sum = 0;
@@ -382,7 +380,9 @@ function receive(magnitude: number, length: number): number {
   return magnitude < threshold ? magnitude - (1 << length) + 1 : magnitude;
 }
 
-export function decodeBaselineJpeg(bytes: Uint8Array): Raster {
+export type DecodeProgress = { blocksDone: number; blocks: number };
+
+export function decodeBaselineJpeg(bytes: Uint8Array, onProgress?: (progress: DecodeProgress) => void): Raster {
   const frame = jpegFrameSize(bytes);
   if (frame.components !== 3) throw new Error("Only 3-component baseline JPEG is decoded here.");
   let offset = 2;
@@ -406,6 +406,10 @@ export function decodeBaselineJpeg(bytes: Uint8Array): Raster {
   if (!scan) throw new Error("JPEG scan was missing.");
   const reader = new Reader(bytes, scan);
   const quant = readQuant(bytes);
+  const work = new Float64Array(64);
+  const lum = new Float64Array(64);
+  const blue = new Float64Array(64);
+  const red = new Float64Array(64);
   const width = frame.width;
   const height = frame.height;
   const data = new Uint8ClampedArray(width * height * 4);
@@ -424,9 +428,9 @@ export function decodeBaselineJpeg(bytes: Uint8Array): Raster {
       yDc = planes[0].dc;
       cbDc = planes[1].dc;
       crDc = planes[2].dc;
-      const yPix = idct(planes[0].spatial);
-      const cbPix = idct(planes[1].spatial);
-      const crPix = idct(planes[2].spatial);
+      const yPix = idct(planes[0].spatial, work, lum);
+      const cbPix = idct(planes[1].spatial, work, blue);
+      const crPix = idct(planes[2].spatial, work, red);
       for (let py = 0; py < 8; py++) {
         for (let px = 0; px < 8; px++) {
           const x = bx * 8 + px;
@@ -446,6 +450,8 @@ export function decodeBaselineJpeg(bytes: Uint8Array): Raster {
           data[o + 3] = 255;
         }
       }
+      const done = by * mw + bx + 1;
+      if (onProgress && (done === mw * mh || done % 256 === 0)) onProgress({ blocksDone: done, blocks: mw * mh });
     }
   }
   return { width, height, data };
@@ -551,6 +557,7 @@ export type JpegEncoding = {
   /** Forward color conversion and DCT, done once for the whole ladder. */
   forwardMs: number;
   attempts: JpegAttempt[];
+  worker?: import("./stall-trace.ts").WorkerObservation;
 };
 
 const LADDER = [92, 86, 80, 74, 68];
@@ -637,7 +644,11 @@ function encodeFromPlanes(width: number, height: number, planes: Float64Array, q
  * and the decoded raster still keeps color and contrast. Dimensions are never changed here.
  * The forward transform is computed once and reused for every setting.
  */
-export function encodeJpegForBudget(raster: Raster, budget: { min: number; max: number } | null): JpegEncoding {
+export function encodeJpegForBudget(
+  raster: Raster,
+  budget: { min: number; max: number } | null,
+  onDecodeProgress?: (setting: number, progress: DecodeProgress) => void,
+): JpegEncoding {
   if (raster.width < 1 || raster.height < 1) throw new Error("Cannot encode an empty raster.");
   for (let i = 3; i < raster.data.length; i += 4) {
     if (raster.data[i] !== 255) throw new Error("JPEG cannot carry transparency. Nothing was encoded.");
@@ -653,7 +664,7 @@ export function encodeJpegForBudget(raster: Raster, budget: { min: number; max: 
     const bytes = encodeFromPlanes(raster.width, raster.height, planes, setting);
     const encodeMs = performance.now() - encodeStarted;
     const decodeStarted = performance.now();
-    const decoded = decodeBaselineJpeg(bytes);
+    const decoded = decodeBaselineJpeg(bytes, onDecodeProgress ? (progress) => onDecodeProgress(setting, progress) : undefined);
     const decodeMs = performance.now() - decodeStarted;
     const meanAbs = meanAbsRgb(raster, decoded);
     const energy = contrastEnergy(decoded);

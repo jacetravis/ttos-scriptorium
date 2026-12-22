@@ -275,9 +275,13 @@ export function planOutputs(
     const groups = clusterAspects(scaled);
     outputs = [];
     for (const group of groups) {
-      outputs.push(...fitGroup(group, `group-${group[0] ? Math.round(group[0].aspect * 1000) : 0}`));
+      const tight = standardDeck(policy) ? tightDeckSize(group) : null;
+      outputs.push(...fitGroup(group, `group-${group[0] ? Math.round(group[0].aspect * 1000) : 0}`, tight));
     }
-    note = "Each compatible proportion group shares one size. Different proportions are not stretched onto one shape.";
+    const reduced = outputs.some((item) => item.group.startsWith("group-") && !item.padded && itemsWereReduced(scaled, item));
+    note = reduced
+      ? "Each group shares one canvas. Closely matched Standard deck images can be reduced together to avoid artificial margins. Check the recorded dimensions for each card."
+      : "Each compatible proportion group shares one size. Different proportions are not stretched onto one shape.";
   } else if (compatible(scaled.map((item) => item.aspect))) {
     outputs = fitGroup(scaled, "collection").map((item) => ({ ...item, group: "collection" }));
     note = "These objects are close in proportion, so they share one pixel size. Larger photographs are reduced to the smallest. None are enlarged.";
@@ -430,7 +434,31 @@ function box(item: { sourceId: string; width: number; height: number }, contentW
   };
 }
 
-function fitGroup(items: Array<{ sourceId: string; width: number; height: number; aspect: number }>, group: string): PlannedOutput[] {
+function standardDeck(policy: OutputPolicy): boolean {
+  return policy.package === "reliquary" && policy.fidelity === "threshold" && policy.thresholdProfile === "standard" && policy.thresholdPadding === "neutral";
+}
+
+function itemsWereReduced(scaled: Array<{ sourceId: string; width: number; height: number }>, item: PlannedOutput): boolean {
+  const native = scaled.find((entry) => entry.sourceId === item.sourceId);
+  return !!native && (item.canvas.width < native.width || item.canvas.height < native.height);
+}
+
+/** A shared frame only when every card rounds to the same short edge. An outlier keeps the older median canvas. */
+function tightDeckSize(items: Array<{ width: number; height: number; aspect: number }>): { width: number; height: number } | null {
+  if (items.length < 2) return null;
+  const width = Math.min(...items.map((item) => item.width));
+  const height = Math.min(...items.map((item) => item.height));
+  if (width < 0.9 * median(items.map((item) => item.width)) || height < 0.9 * median(items.map((item) => item.height))) return null;
+  if (height < width || width < 64) return null;
+  for (let edge = height; edge >= Math.max(height - 8, Math.ceil(height * 0.995)); edge--) {
+    const across = Math.round(items[0].aspect * edge);
+    if (across <= width && items.every((item) => Math.round(item.aspect * edge) === across)) return { width: across, height: edge };
+  }
+  return null;
+}
+
+function fitGroup(items: Array<{ sourceId: string; width: number; height: number; aspect: number }>, group: string, tight: { width: number; height: number } | null = null): PlannedOutput[] {
+  if (tight) return items.map((item) => box(item, tight.width, tight.height, tight.width, tight.height, 0, 0, false, group));
   const commonW = Math.max(1, Math.round(median(items.map((item) => item.width))));
   const commonH = Math.max(1, Math.round(median(items.map((item) => item.height))));
   return items.map((item) => {
