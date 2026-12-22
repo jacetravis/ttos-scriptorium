@@ -1,4 +1,5 @@
 import { crc32 } from "./io.ts";
+import { acceptDeckAbout } from "./deck-about.ts";
 import type { ImportCensusEntry } from "./types.ts";
 
 /**
@@ -18,7 +19,7 @@ const IMAGE_LIMIT = 2000;
 
 export type ZipImage = { name: string; type: string; data: Uint8Array; originalPath: string; ordinal: number; entryId: string };
 
-export type ZipRead = { images: ZipImage[]; skipped: number; failures: string[]; census: ImportCensusEntry[]; censusComplete: boolean };
+export type ZipRead = { images: ZipImage[]; skipped: number; failures: string[]; census: ImportCensusEntry[]; censusComplete: boolean; aboutText: string | null; aboutNote: string | null };
 
 export function isZipUpload(file: { name: string; type?: string }): boolean {
   const name = file.name.toLowerCase();
@@ -131,6 +132,8 @@ export async function imagesInZip(bytes: Uint8Array, onProgress?: (message: stri
   let skipped = 0;
   let unpacked = 0;
   let censusComplete = true;
+  let aboutText: string | null = null;
+  let aboutNote: string | null = null;
   let cursor = directoryOffset;
   for (let index = 0; index < count; index++) {
     if (cursor + 46 > bytes.length || u32(bytes, cursor) !== 0x02014b50) throw new Error("That zip is incomplete.");
@@ -147,6 +150,40 @@ export async function imagesInZip(bytes: Uint8Array, onProgress?: (message: stri
     const expectedCrc = u32(bytes, cursor + 16);
     cursor += 46 + nameLength + extraLength + commentLength;
     if (ignoredEntry(name)) continue;
+    const base = basenameOf(name);
+    if (base.toLowerCase() === "about.json") {
+      if (aboutText) {
+        aboutNote = "More than one about.json was found. The first note was kept.";
+        continue;
+      }
+      if ((flags & 1) !== 0) {
+        aboutNote = "about.json is encrypted and was not copied.";
+        continue;
+      }
+      if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff || uncompressedSize > 200_000 || (method === 0 && compressedSize > 200_000)) {
+        aboutNote = "about.json is too large and was not copied.";
+        continue;
+      }
+      if (method !== 0 && method !== 8) {
+        aboutNote = "about.json uses an unsupported zip method and was not copied.";
+        continue;
+      }
+      if (localOffset + 30 > bytes.length || u32(bytes, localOffset) !== 0x04034b50) throw new Error("That zip is incomplete.");
+      const noteName = u16(bytes, localOffset + 26);
+      const noteExtra = u16(bytes, localOffset + 28);
+      const noteStart = localOffset + 30 + noteName + noteExtra;
+      const noteEnd = noteStart + compressedSize;
+      if (noteEnd > bytes.length) throw new Error("That zip is incomplete.");
+      try {
+        const slice = bytes.subarray(noteStart, noteEnd);
+        const data = method === 0 ? slice.slice() : await inflateLimited(slice, 200_000);
+        if (data.byteLength > 200_000) aboutNote = "about.json is too large and was not copied.";
+        else aboutText = new TextDecoder().decode(data);
+      } catch {
+        aboutNote = "about.json could not be read. The cards were not changed.";
+      }
+      continue;
+    }
     const ext = extensionOf(name);
     if (!IMAGE_EXT.has(ext)) {
       skipped += 1;
@@ -232,10 +269,10 @@ export async function imagesInZip(bytes: Uint8Array, onProgress?: (message: stri
     census.push({ entryId, originalPath: name, ordinal: index, filename, sourceId: null, status: "imported", reason: null });
     images.push({ name: filename, type: mimeFor(ext), data, originalPath: name, ordinal: index, entryId });
   }
-  return { images, skipped, failures, census, censusComplete };
+  return { images, skipped, failures, census, censusComplete, aboutText, aboutNote };
 }
 
-export async function filesForImport(files: File[], onProgress?: (message: string) => void): Promise<{ files: File[]; notices: string[]; failures: string[]; census: ImportCensusEntry[]; origins: ImportCensusEntry[]; censusComplete: boolean; stem: string | null }> {
+export async function filesForImport(files: File[], onProgress?: (message: string) => void): Promise<{ files: File[]; notices: string[]; failures: string[]; census: ImportCensusEntry[]; origins: ImportCensusEntry[]; censusComplete: boolean; stem: string | null; aboutJson: string | null }> {
   const opened: File[] = [];
   const origins: ImportCensusEntry[] = [];
   const notices: string[] = [];
@@ -243,6 +280,7 @@ export async function filesForImport(files: File[], onProgress?: (message: strin
   const census: ImportCensusEntry[] = [];
   let censusComplete = true;
   let stem: string | null = null;
+  let aboutText: string | null = null;
   for (const file of files) {
     if (!isZipUpload(file)) {
       opened.push(file);
@@ -254,6 +292,11 @@ export async function filesForImport(files: File[], onProgress?: (message: strin
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const read = await imagesInZip(bytes, onProgress);
+      if (read.aboutNote) notices.push(`${file.name}: ${read.aboutNote}`);
+      if (read.aboutText) {
+        if (aboutText) notices.push(`${file.name}: another about.json was left out. The first note was kept.`);
+        else aboutText = read.aboutText;
+      }
       if (!read.censusComplete) censusComplete = false;
       if (!read.images.length && !read.failures.length) {
         failures.push(`${file.name} does not contain a JPEG, PNG, or WebP.`);
@@ -271,5 +314,8 @@ export async function filesForImport(files: File[], onProgress?: (message: strin
       censusComplete = false;
     }
   }
-  return { files: opened, notices, failures, census, origins, censusComplete, stem };
+  const accepted = aboutText ? acceptDeckAbout(aboutText) : { json: null, warning: null };
+  if (accepted.warning) notices.push(accepted.warning);
+  if (accepted.json) notices.push("about.json will be copied into the Reliquary deck. It was not rewritten.");
+  return { files: opened, notices, failures, census, origins, censusComplete, stem, aboutJson: accepted.json };
 }

@@ -10,6 +10,7 @@ import type { WorkerObservation } from './stall-trace.ts';
 import type { ShadowReport } from './shadow-pass.ts';
 import { NEUTRAL_PADDING_HEX } from './canvas-padding.ts';
 import { cardsCsv, neutralDeckSettings, partitionCollection, reliquaryCardRow, reliquaryEntryName, reliquaryStructureIssues, type ReliquaryLayout } from './reliquary.ts';
+import { reliquaryAboutEntry } from './deck-about.ts';
 import { buildReviewPack, reviewBlockers, reviewPackActive, reviewRecordsFromBatch, type ReviewOutput } from './review-ledger.ts';
 import { autonomousArchiveFiles } from './autonomous-diagnostic.ts';
 export { reviewPackActive };
@@ -17,7 +18,7 @@ import type { AutoMetrics } from './auto-prepare.ts';
 import type { BatchState, ExportResult, FrozenPlan } from './types.ts';
 
 export type ExportSourceInfo={id:string;filename:string;sha256:string;profileId:string|null;profileRevisionId:string|null;profileName:string|null};
-export type BatchExportRequest={plan:FrozenPlan;sources:ExportSourceInfo[];includeOriginals:boolean;packageMode?:'studio'|'deck'|'future'|'current'|'reliquary';sharedBackSourceId?:string|null;cardOrder?:string[];readBytes:(id:string)=>Promise<ArrayBuffer>;readRaster?:(id:string)=>Promise<{width:number;height:number;data:Uint8ClampedArray}|null>;signal:AbortSignal;assertCurrent:()=>void;progress:(completed:number,total:number,detail:string)=>void;review?:{batch:BatchState;metrics:AutoMetrics|null}|null};
+export type BatchExportRequest={plan:FrozenPlan;sources:ExportSourceInfo[];includeOriginals:boolean;packageMode?:'studio'|'deck'|'future'|'current'|'reliquary';sharedBackSourceId?:string|null;cardOrder?:string[];deckAboutJson?:string|null;readBytes:(id:string)=>Promise<ArrayBuffer>;readRaster?:(id:string)=>Promise<{width:number;height:number;data:Uint8ClampedArray}|null>;signal:AbortSignal;assertCurrent:()=>void;progress:(completed:number,total:number,detail:string)=>void;review?:{batch:BatchState;metrics:AutoMetrics|null}|null};
 export type BatchExportResult={stage:StagedArchive;blob:Blob;outputs:ExportResult[];resamples:number;deliveryNote:string|null;diagnostic:Uint8Array|null;importerCompatible:boolean|null};
 
 type SourceTiming={
@@ -158,6 +159,7 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
     }
     guard();if(resamples!==sequence.length)throw new Error('Final resampling count does not match included masters.');
     let sidecarBytes=0;
+    let aboutWritten = false;
     const json=async(name:string,data:unknown)=>{guard();const bytes=new TextEncoder().encode(JSON.stringify(data,null,2));sidecarBytes+=bytes.byteLength;await stage.zip.add(claimArchivePath(paths,name),bytes);};
     let deliveryNote:string|null=null;
     let diagnostic:Uint8Array|null=null;
@@ -174,6 +176,12 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
         sidecarBytes+=csvBytes.byteLength;
         await stage.zip.add(claimArchivePath(paths,'cards.csv'),csvBytes);
         await json('deck.json',deck);
+        const aboutEntry = packageMode === 'reliquary' ? reliquaryAboutEntry(req.deckAboutJson) : null;
+        if (aboutEntry) {
+          sidecarBytes += aboutEntry.bytes.byteLength;
+          await stage.zip.add(claimArchivePath(paths, aboutEntry.name), aboutEntry.bytes);
+          aboutWritten = true;
+        }
         const structure = reliquaryStructureIssues(['cards.csv', 'deck.json', ...faces.map((item) => item.filename), ...(backStaged?[backStaged.filename]:[])]);
         if (structure.length) throw new Error(`The deck archive is not importable. ${structure.join(' ')}`);
       }
@@ -218,8 +226,9 @@ export async function stageBatchExport(req:BatchExportRequest):Promise<BatchExpo
             ? ' The photograph named back.jpg is the shared card back. The name was matched exactly. The picture was not interpreted.'
             : ' No photograph is named back. The Reliquary can use its own card back.';
       const omittedNote=blocked.size?` ${blocked.size} photograph${blocked.size===1?'':'s'} had no safe outline and ${blocked.size===1?'was':'were'} not written as a card.`:'';
-      deliveryNote=`${lead} ${summary.prose} Total ${formatBytes(unpacked)}.${shapeNote}${omittedNote}${kept}${splitNote} Preferred ranges are targets, not limits.`;
-      const archiveEntries=deliveries.length+(layout?3:1);
+      const aboutNote = aboutWritten ? ' The creator note from about.json was copied. It was not rewritten.' : '';
+      deliveryNote=`${lead} ${summary.prose} Total ${formatBytes(unpacked)}.${shapeNote}${omittedNote}${kept}${splitNote}${aboutNote} Preferred ranges are targets, not limits.`;
+      const archiveEntries=deliveries.length+(layout?3:1)+(aboutWritten?1:0);
       const report={
         schema:'scriptorium-encoding-diagnostic/1',
         application:'The Scriptorium',

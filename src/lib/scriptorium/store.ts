@@ -2,6 +2,7 @@ import { checkedAcceptance } from "./rc2-review.ts";
 import { create } from "zustand";
 import { thumbnailJpeg, decodeOriginal } from "./decode.ts";
 import { filesForImport, isZipUpload } from "./import-sources.ts";
+import { acceptDeckAbout } from "./deck-about.ts";
 import { attachExports } from "./execute.ts";
 import { stageBatchExport, type BatchExportResult } from "./batch-export.ts";
 import { clearPrivateArchives } from "./archive-stage.ts";
@@ -96,6 +97,7 @@ let lastAutoPersist = { t: 0, stage: "" };
 let saveHandle: { name?: string; createWritable: () => Promise<WritableStream & { write?: (data: Blob) => Promise<void>; close?: () => Promise<void> }> } | null = null;
 let retainedArchive: { blob: Blob; filename: string; dispose: () => Promise<void> } | null = null;
 let encodingReport: Uint8Array | null = null;
+let carriedDeckAbout: string | null = null;
 const offeredArchives = new Map<string, () => Promise<void>>();
 async function readOriginalBytes(id: string): Promise<ArrayBuffer> {
   const bytes = await sessionGet<ArrayBuffer>(`bytes:${id}`);
@@ -439,6 +441,8 @@ async function discardPreviousCollection(): Promise<void> {
     retainedArchive = null;
   }
   encodingReport = null;
+  carriedDeckAbout = null;
+  void sessionDelete("deck-about");
   saveHandle = null;
   decoding.clear();
   decodedOrder.length = 0;
@@ -614,6 +618,11 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         restored: true,
         note: present.length ? "Session restored from this browser. Photographs are opened when needed. Original bytes were not modified." : null,
       });
+      if (present.length) {
+        const storedAbout = await sessionGet<string>("deck-about");
+        const accepted = typeof storedAbout === "string" ? acceptDeckAbout(storedAbout) : { json: null, warning: null };
+        if (gen === workspaceGeneration) carriedDeckAbout = accepted.json;
+      }
       }
     } catch {
       set({ restored: true, error: "The saved session could not be read. You can import again." });
@@ -1031,6 +1040,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       set({ busy: null, error: notices.join(" ") || "No images were imported." });
       return;
     }
+    carriedDeckAbout = opened.aboutJson;
+    if (opened.aboutJson) void sessionSet("deck-about", opened.aboutJson);
+    else void sessionDelete("deck-about");
     let replaced = false;
     if (await previousCollectionPresent()) {
       set({ busy: "Clearing the previous collection" });
@@ -1045,6 +1057,9 @@ export const useScriptorium = create<WorkState>((set, get) => ({
       }
       gen = workspaceGeneration;
       replaced = true;
+      carriedDeckAbout = opened.aboutJson;
+      if (opened.aboutJson) void sessionSet("deck-about", opened.aboutJson);
+      else void sessionDelete("deck-about");
     }
     const state = get();
     let batch = state.batch;
@@ -1744,7 +1759,7 @@ export const useScriptorium = create<WorkState>((set, get) => ({
         const reviewBatch = state.batch;
         const reviewMetrics = { ...state.auto };
         const reviewNote = imagePackage ? " The review ledger is in this archive and references the originals in the separate uploaded zip you will supply. Original image bytes are not included. The deck files were not replaced." : "";
-        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: false, packageMode: state.outputPolicy.package, sharedBackSourceId: state.outputPolicy.sharedBackSourceId, cardOrder: state.outputPolicy.cardOrder, readBytes: readOriginalBytes, readRaster: async (id) => originals.get(id)?.raster ?? null, signal: controller.signal, assertCurrent, review: imagePackage ? { batch: reviewBatch, metrics: reviewMetrics } : null,
+        result = await stageBatchExport({ plan: structuredClone(plan), sources: info, includeOriginals: false, packageMode: state.outputPolicy.package, sharedBackSourceId: state.outputPolicy.sharedBackSourceId, cardOrder: state.outputPolicy.cardOrder, deckAboutJson: carriedDeckAbout, readBytes: readOriginalBytes, readRaster: async (id) => originals.get(id)?.raster ?? null, signal: controller.signal, assertCurrent, review: imagePackage ? { batch: reviewBatch, metrics: reviewMetrics } : null,
           progress: (done, total, detail) => {
             assertCurrent();
             const fraction = total ? done / total : 0;
@@ -2110,6 +2125,8 @@ export const useScriptorium = create<WorkState>((set, get) => ({
     for (const cleanup of [...offeredArchives.values()]) await cleanup().catch(() => {});
     if (retainedArchive) { await retainedArchive.dispose().catch(() => {}); retainedArchive = null; }
     encodingReport = null;
+    carriedDeckAbout = null;
+    void sessionDelete("deck-about");
     saveHandle = null;
     decoding.clear();
     decodedOrder.length = 0;
